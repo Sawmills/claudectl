@@ -19,7 +19,7 @@ export const SceneOutro: React.FC = () => {
     32,
     2.4,
   );
-  const line3 = typeText("claudectl use && claude", frame, 60, 1.8);
+  const line3 = typeText("claudectl use && claudectl run", frame, 60, 1.8);
 
   return (
     <SceneShell accent={COLORS.coralBright}>

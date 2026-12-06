@@ -205,7 +205,8 @@ export const SceneShimFailover: React.FC = () => {
                   color: COLORS.amber,
                 }}
               >
-                ❯ claudectl hold start && deploy && claudectl hold end
+                ❯ claudectl hold start --reason &quot;deploy&quot; &amp;&amp;
+                deploy &amp;&amp; claudectl hold end
               </div>
               <div style={{ fontSize: 16, color: COLORS.textMuted }}>
                 Blocks token renewal, auth recovery, and failover until ended.

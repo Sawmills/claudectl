@@ -102,8 +102,8 @@ Download release archives for macOS and Linux from the [latest GitHub Release](h
 <summary>Shell completions (zsh, bash, fish)</summary>
 
 ```sh
-# zsh
-mkdir -p "${fpath[1]}" && claudectl completions zsh > "${fpath[1]}/_claudectl"
+# zsh (source after compinit)
+source <(claudectl completions zsh)
 
 # bash
 mkdir -p ~/.local/share/bash-completion/completions && claudectl completions bash > ~/.local/share/bash-completion/completions/claudectl
@@ -129,15 +129,17 @@ claudectl use
 claude
 ```
 
-`claudectl use` selects the default server account for new plain `claude` launches, installs or updates the PATH shim, and prints one `PATH` line if your shell needs it. `claudectl` never modifies shell startup files, and running sessions keep their existing account.
+`claudectl use` selects the default server account for new plain `claude` launches, installs or updates the PATH shim, and prints one `PATH` export line if your shell does not put `~/.local/claudectl/bin` first. Run that printed export command before launching `claude`; `claudectl` never modifies shell startup files, and running sessions keep their existing account.
 
-### Local Profiles (Single Machine)
+### Local Profiles (Single Machine, Without a Server Connection)
+
+On a machine not connected to an account server (when connected, bare `claudectl use` selects a server account):
 
 ```sh
 claudectl save work            # Save the currently signed-in Claude Code account
 claudectl login personal       # Sign in via OAuth, save, and activate a second profile
 claudectl status               # Inspect 5-hour, weekly, and model limits across profiles
-claudectl use                  # Auto-select the eligible profile with the earliest weekly reset
+claudectl use                  # Auto-select the eligible local profile with the earliest weekly reset
 ```
 
 ---
@@ -153,7 +155,7 @@ claudectl run work --failover          # Allow failover to another eligible acco
 claudectl run -- --resume SESSION_ID   # Forward arguments directly to Claude Code
 ```
 
-Automatic `use` and `run` prefer eligible accounts below 80% five-hour use ordered by earliest weekly reset, then most weekly headroom. They exclude accounts with 5% or less weekly headroom and any account that may bill extra usage.
+Automatic `use` and `run` choose an eligible account by earliest weekly reset, then most weekly headroom, excluding accounts with 5% or less weekly headroom or extra usage enabled (or unknown). Automatic `run` additionally prefers eligible accounts below 80% five-hour use when one is available.
 
 <details>
 <summary>Session restart, renewal, failover, and hold semantics</summary>
@@ -162,7 +164,7 @@ Automatic `use` and `run` prefer eligible accounts below 80% five-hour use order
 - **Post-cron cooldown:** Every automatic restart waits two minutes after the session's latest observed cron fire (`CLAUDECTL_RESTART_CRON_COOLDOWN_SECS`).
 - **Renewal window:** Ordinary token renewals become eligible only within five minutes of token expiry and retain workload and quiet admission. A new revision alone never triggers a restart.
 - **Account failover** requires ten continuous minutes of observed quiet (a confirmed full weekly window skips turn and observed-quiet delays while keeping workload, hold, and terminal-input checks).
-- **Production holds:** Run `claudectl hold start` inside a supervised run to block every automatic restart (including auth recovery and token expiry) until you run `claudectl hold end`. Stale holds are never cleared automatically.
+- **Production holds:** Run `claudectl hold start --reason "ticket and step"` inside a supervised run (verify exit status 0) to block every automatic restart (including auth recovery and token expiry) until you run `claudectl hold end`. Stale holds are never cleared automatically.
 - **Model preservation & shutdown grace:** Automatic restarts preserve the model ID from the last assistant turn (including after `/model` changes), or fall back to the launch `--model`. Claude receives twenty seconds after `SIGTERM` to save its session before `SIGKILL`.
 - **Residual risk:** Idle and quiet observations do not prove all inputs are closed. A hook or new prompt can arrive between the final sample and `SIGTERM` and be cut off; `claudectl` does not collect or replay prompts.
 
@@ -178,11 +180,11 @@ claudectl status --cached            # Read saved usage offline with zero networ
 claudectl status --details           # Show token expiry, stale data, and fetch diagnostics
 claudectl status --json              # Stable version 1 JSON report for scripts
 claudectl resets                     # List usable limit-reset offers (add --json for scripts)
-claudectl reset work --dry-run       # Preview the selected offer without redeeming
-claudectl reset work                 # Redeem the soonest-expiring offer after confirmation
+claudectl reset work --dry-run       # Preview the selected offer before redeeming
+claudectl reset work                 # Redeem the selected eligible offer after confirmation
 ```
 
-A reset requires fresh usage data and a usable offer (an exhausted window including Opus, Sonnet, or Fable weekly limits, or an explicit provider anytime grant). Server accounts redeem through the server's audited, idempotent Apply path; `reset` never runs automatically during session recovery. See [Usage & Capacity Reference](docs/cli-reference.md#check-usage-and-capacity).
+A reset requires fresh usage data and a usable offer (an exhausted window including Opus, Sonnet, or Fable weekly limits, or an explicit provider anytime grant). The selector prefers offers that clear an exhausted window over earlier-expiring anytime grants, then chooses the offer closest to expiry; run `--dry-run` first to inspect the exact selected offer. Server accounts redeem through the server's audited, idempotent Apply path; `reset` never runs automatically during session recovery. See [Usage & Capacity Reference](docs/cli-reference.md#check-usage-and-capacity).
 
 ### Manage Accounts, Machines, and Migrations
 
@@ -228,7 +230,7 @@ flowchart LR
 
 ### Safety & Credential Guarantees
 
-- **Access-only machine leases.** In account-server mode, refresh grants stay encrypted inside `claudectl-server` and never touch enrolled laptops.
+- **Access-only server leases.** During normal account-server operation, `claudectl-server` issues short-lived access tokens only and never sends refresh grants to enrolled machines. (During local-profile migration, a fenced local copy remains until the server migration receipt is saved; finish migration and log out any retired live login.)
 - **Active profile refresh discipline.** On local profiles, `claudectl` never auto-refreshes the active login so Claude Code retains sole refresh ownership.
 - **macOS Keychain preflight.** Before opening OAuth or writing live credentials, `claudectl` verifies Keychain unlock status and hands any prompt directly to `security(1)` without ever reading, passing, or logging your password.
 - **Qualified host-config launches.** `server run` hashes a private copy of the Claude build and verifies host-config isolation (`claudectl server qualify`) before passing server tokens.
@@ -239,7 +241,7 @@ flowchart LR
 
 - **Plain `claude` still uses your old host login?** Run `claudectl shim status` and ensure `~/.local/claudectl/bin` appears first in `PATH` (or bypass once with `CLAUDECTL_SHIM=off claude`).
 - **Usage table says `Usage check throttled` or stale?** Wait out the recorded HTTP 429 cooldown or read cached figures offline with `claudectl status --cached`. Inspect exact fetch errors with `claudectl status --details`.
-- **Automatic restart did not fire during a deployment or long turn?** Check whether a production hold is active (`claudectl hold end`), or tune wait windows with `CLAUDECTL_RESTART_MAX_WAIT_SECS` and `CLAUDECTL_RESTART_CRON_COOLDOWN_SECS`.
+- **Automatic restart did not fire during a deployment or long turn?** Check whether a production hold file exists under `~/.claudectl/server/holds/<run-id>.json` (only run `claudectl hold end` after the protected step and cleanup have finished), or tune wait windows with `CLAUDECTL_RESTART_MAX_WAIT_SECS` and `CLAUDECTL_RESTART_CRON_COOLDOWN_SECS`.
 - **Need to verify a newly updated Claude Code binary?** Check `claudectl shim status` for the real Claude binary path (the PATH shim itself is refused), then run `claudectl server qualify --claude /path/to/real/claude` to run the supervised host-config check and clear any prior qualification failure.
 
 <details>
