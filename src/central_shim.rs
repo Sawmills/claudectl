@@ -71,9 +71,62 @@ pub fn is_shim(path: &Path) -> bool {
         .any(|line| line == MARKER)
 }
 
+/// The dotfiles multi-call launcher invokes dotfiles-op and uses dotfiles-agent
+/// as the shell's argument zero. Its installation directory is configurable.
+pub(super) fn is_dotfiles_wrapper(path: &Path) -> bool {
+    if !path.is_file()
+        || !executable_magic(path).is_some_and(|magic| magic.starts_with(b"#!"))
+        || is_shim(path)
+    {
+        return false;
+    }
+    let mut script = String::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(32 * 1024).read_to_string(&mut script))
+        .is_ok()
+        && script.contains("dotfiles-op")
+        && script.contains("dotfiles-agent")
+}
+
+fn executable_magic(path: &Path) -> Option<[u8; 4]> {
+    let mut magic = [0; 4];
+    std::fs::File::open(path)
+        .ok()?
+        .read_exact(&mut magic)
+        .ok()?;
+    Some(magic)
+}
+
+/// Only native build bytes can stand in for the dotfiles launcher. A second
+/// script would pin the script's digest while delegating execution elsewhere.
+pub(super) fn has_native_executable_header(path: &Path) -> bool {
+    if !is_executable(path) {
+        return false;
+    }
+    let Some(magic) = executable_magic(path) else {
+        return false;
+    };
+    match std::env::consts::OS {
+        "linux" => magic == *b"\x7fELF",
+        // Mach-O and universal binaries, in either byte order.
+        "macos" => matches!(
+            u32::from_be_bytes(magic),
+            0xfeedface
+                | 0xcefaedfe
+                | 0xfeedfacf
+                | 0xcffaedfe
+                | 0xcafebabe
+                | 0xbebafeca
+                | 0xcafebabf
+                | 0xbfbafeca
+        ),
+        _ => false,
+    }
+}
+
 /// A regular file (through symlinks) that this process may execute (access(2) X_OK, the
 /// effective check, not only some class's mode bit).
-fn is_executable(path: &Path) -> bool {
+pub(super) fn is_executable(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     path.metadata().is_ok_and(|m| m.is_file())
         && std::ffi::CString::new(path.as_os_str().as_bytes())

@@ -334,16 +334,38 @@ pub const SERVER_RUN_ENV: &str = "CLAUDECTL_SERVER_RUN";
 
 pub(super) fn program(path: &Path) -> Result<PathBuf> {
     if path.components().count() > 1 {
-        return Ok(path.canonicalize()?);
+        let program = path.canonicalize()?;
+        #[cfg(unix)]
+        if super::shim::is_dotfiles_wrapper(&program) {
+            bail!(
+                "{} is a dotfiles wrapper; pass --claude /path/to/real/claude",
+                path.display()
+            );
+        }
+        return Ok(program);
     }
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|p| p.join(path))
-        .find(|p| p.is_file())
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    let mut candidates = std::env::split_paths(&search).map(|dir| dir.join(path));
+    #[cfg(unix)]
+    let first = candidates.find(|p| super::shim::is_executable(p));
+    #[cfg(not(unix))]
+    let first = candidates.find(|p| p.is_file());
+    let program = first
         .context(
             "Claude executable not found on PATH\nTry: claudectl run --claude /path/to/claude",
         )?
-        .canonicalize()
-        .map_err(Into::into)
+        .canonicalize()?;
+    #[cfg(unix)]
+    if path == Path::new("claude") && super::shim::is_dotfiles_wrapper(&program) {
+        let native = dirs::home_dir()
+            .map(|home| home.join(".local/bin/claude"))
+            .into_iter()
+            .chain(candidates)
+            .find(|p| super::shim::has_native_executable_header(p))
+            .context("no native Claude build found behind the dotfiles wrapper; pass --claude /path/to/real/claude")?;
+        return Ok(native.canonicalize()?);
+    }
+    Ok(program)
 }
 #[cfg(unix)]
 /// A private copy of the Claude build, made once before any server call. Its hash is what is

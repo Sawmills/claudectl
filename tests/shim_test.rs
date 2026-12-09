@@ -323,6 +323,83 @@ fn server_qualify_refuses_the_shim_as_its_claude() {
     assert!(stderr.contains("claudectl shim"), "{stderr}");
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn qualification_error(home: &Path, path: &std::ffi::OsStr, explicit: Option<&Path>) -> String {
+    // Without the harness tools on PATH the CLI reports the digest of the
+    // snapshot it attempted to qualify.
+    let mut command = Command::new(env!("CARGO_BIN_EXE_claudectl"));
+    command.args(["server", "qualify"]);
+    if let Some(program) = explicit {
+        command.arg("--claude").arg(program);
+    }
+    let output = command
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    String::from_utf8(output.stderr).unwrap()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn server_qualify_checks_the_installed_build_behind_a_dotfiles_wrapper() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join(".local/bin");
+    let wrappers = home.path().join(".local/share/dotfiles/bin");
+    let versions = home.path().join(".local/share/claude/versions");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&wrappers).unwrap();
+    std::fs::create_dir_all(&versions).unwrap();
+    let build = versions.join("2.1.339");
+    std::fs::copy("/bin/sh", &build).unwrap();
+    let installed = bin.join("claude");
+    std::os::unix::fs::symlink(&build, &installed).unwrap();
+    let wrapper = wrappers.join("claude");
+    std::fs::write(
+        &wrapper,
+        r#"#!/bin/bash
+exec "$HOME/.local/share/dotfiles/bin/dotfiles-op" run --no-masking -- \
+    /usr/bin/env /bin/sh -c 'exec "$@"' dotfiles-agent "$HOME/.local/bin/claude" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path = std::env::join_paths([&wrappers, &bin]).unwrap();
+    let digest = claudectl::exec::sha256_file(&installed).unwrap();
+    let stderr = qualification_error(home.path(), &path, None);
+    assert!(
+        stderr.contains(&format!("Claude build {digest} failed the launcher check")),
+        "{stderr}"
+    );
+
+    // A second launcher under the installer symlink cannot supply native bytes.
+    std::fs::remove_file(&build).unwrap();
+    std::fs::copy(&wrapper, &build).unwrap();
+    let stderr = qualification_error(home.path(), &path, None);
+    assert!(stderr.contains("no native Claude build"), "{stderr}");
+    assert!(stderr.contains("--claude"), "{stderr}");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn server_qualify_honors_other_scripts_in_the_dotfiles_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let wrappers = home.path().join(".local/share/dotfiles/bin");
+    std::fs::create_dir_all(&wrappers).unwrap();
+    let script = fake(&wrappers, "claude");
+    let digest = claudectl::exec::sha256_file(&script).unwrap();
+    for explicit in [None, Some(script.as_path())] {
+        let stderr = qualification_error(home.path(), wrappers.as_os_str(), explicit);
+        assert!(
+            stderr.contains(&format!("Claude build {digest} failed the launcher check")),
+            "{stderr}"
+        );
+    }
+}
+
 #[test]
 fn status_is_broken_when_the_recorded_claudectl_is_gone() {
     let f = Fixture::new();
