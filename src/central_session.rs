@@ -1,8 +1,8 @@
 //! One server account per Claude process. The process keeps the host Claude config (its
 //! conversations, skills, hooks and trust) and receives only a server access token in
 //! CLAUDE_CODE_OAUTH_TOKEN. The token cannot change inside a running Claude (see
-//! experiments/settings-renewal/host-config.py). Authentication recovery and unheld renewal
-//! wait at most ten minutes for quiet. Explicit holds and unknown SessionEnd intent
+//! experiments/settings-renewal/host-config.py). Authentication recovery skips quiet timing after a rejected grant.
+//! Renewal waits for quiet up to its deadline. Explicit holds and unknown SessionEnd intent
 //! veto every automatic restart.
 //! `session.json` records its expiry.
 use super::*;
@@ -514,6 +514,13 @@ impl Restart {
         Some(self)
     }
 }
+/// The signal cutoff used to distinguish a prior /exit from Claude's shutdown hook.
+#[cfg(unix)]
+fn restart_signal_at(deliver: impl FnOnce() -> bool) -> Option<i64> {
+    let at = now();
+    deliver().then_some(at)
+}
+
 /// Failover state that outlives one Claude process of the run.
 #[cfg(unix)]
 #[derive(Clone, Default)]
@@ -534,7 +541,7 @@ struct Outcome {
     notice: Option<String>,
 }
 /// Watches one Claude process and publishes workload/expiry status. Authentication recovery
-/// is immediate except for explicit holds/unknown exit intent; renewal has a deadline and failover preserves workload checks.
+/// skips quiet timing. Both recovery and renewal have a workload deadline.
 #[cfg(unix)]
 struct Monitor {
     client: Client,
@@ -851,7 +858,7 @@ impl Monitor {
                 continue;
             }
             no_session_reported = false;
-            if activity.idle.ended.is_some() || exec::signals::pending().is_some() {
+            if activity.idle.ended.is_some() || exec::signals::stop_request().is_some() {
                 continue;
             }
             if activity.successful_stops != last_successful_stops {
@@ -898,10 +905,10 @@ impl Monitor {
                     self.failover_target(&mut activity, &mut gate, &timing, &mut pending, failed_at)
             {
                 match self.stop_for_restart(&mut activity, &mut gate, &timing, cause) {
-                    Ok(Some(_)) => {
+                    Ok(Some((_, sent_at))) => {
                         signalled_at = Some(Instant::now());
                         sent = Some((
-                            now(),
+                            sent_at,
                             Restart {
                                 kind: RestartKind::Failover { account, access },
                                 session_id,
@@ -971,7 +978,7 @@ impl Monitor {
                 {
                     gate.unknown(&activity.idle, cause, self.held_expires_at);
                 }
-                if activity.idle.ended.is_some() || exec::signals::pending().is_some() {
+                if activity.idle.ended.is_some() || exec::signals::stop_request().is_some() {
                     continue;
                 }
                 if activity.idle.auth_failed.is_some() && activity.idle.auth_failed != request_auth
@@ -1067,10 +1074,10 @@ impl Monitor {
                     continue;
                 }
                 match self.stop_for_restart(&mut activity, &mut gate, &timing, cause) {
-                    Ok(Some(session_id)) => {
+                    Ok(Some((session_id, sent_at))) => {
                         signalled_at = Some(Instant::now());
                         sent = Some((
-                            now(),
+                            sent_at,
                             Restart {
                                 kind: RestartKind::Renew(
                                     next_access.take().expect("replacement checked"),
@@ -1120,7 +1127,9 @@ impl Monitor {
             cron_log_error = Some(format!("could not record cron recovery: {error:#}"));
         }
         outcome.restart = sent
-            .filter(|_| !ended_first && exit_intent.is_ok() && exec::signals::pending().is_none())
+            .filter(|_| {
+                !ended_first && exit_intent.is_ok() && exec::signals::stop_request().is_none()
+            })
             .and_then(|(_, restart)| {
                 // An in-flight /resume hook can finish while the child stops. The exit
                 // intent above was checked for this final observed conversation.
@@ -1144,7 +1153,7 @@ impl Monitor {
         gate: &mut super::restart_gate::Gate,
         timing: &super::renew::Timing,
         cause: super::restart_gate::Cause,
-    ) -> std::result::Result<Option<String>, ()> {
+    ) -> std::result::Result<Option<(String, i64)>, ()> {
         // Deferral must not publish renewing or signal before workload admission.
         // This guard and the locks do not close all input sources.
         let observed_auth = activity.idle.auth_failed;
@@ -1205,22 +1214,24 @@ impl Monitor {
         }
         // SIGTERM the leader; teardown of the rest of the group follows its exit. A leader
         // that already exited (not yet reaped, so kill would still succeed) left on its own.
-        if exec::has_exited(self.pid) || exec::signals::pending().is_some() {
+        if exec::has_exited(self.pid) || exec::signals::stop_request().is_some() {
             let mut status = self.status.clone();
             status["renewal"] = "on".into();
             let _ = atomic(&self.directory.join("session.json"), &status);
             return Ok(None);
         }
-        if unsafe { libc::kill(self.pid as i32, libc::SIGTERM) } != 0 {
+        let Some(sent_at) =
+            restart_signal_at(|| unsafe { libc::kill(self.pid as i32, libc::SIGTERM) == 0 })
+        else {
             gate.failed(
                 &activity.idle,
                 cause,
                 super::restart_gate::RecoveryFailure::Signal,
             );
             return Err(());
-        }
+        };
         gate.signalled(cause, Some(&session_id));
-        Ok(Some(session_id))
+        Ok(Some((session_id, sent_at)))
     }
     /// The account and token to move to for the limit a turn hit at `failed_at`, once a
     /// fresh usage read confirms it and Claude is idle. None: not yet, or `pending` records
@@ -1448,9 +1459,15 @@ pub fn run(
             // Before spawn: a failed write must not leave a Claude without its monitor.
             session.set_renewal("on")?;
         }
+        if let Some(signal) = exec::signals::stop_request() {
+            if let Some(attempt) = relaunch.take() {
+                attempt.disarm();
+            }
+            return Ok(128 + signal);
+        }
         let mut child = command.spawn().context("could not start Claude")?;
         if let Some(attempt) = relaunch.take() {
-            attempt.started();
+            attempt.disarm();
         }
         let pid = child.id();
         exec::signals::watch(pid);
@@ -1981,6 +1998,26 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn shutdown_hook_during_signal_delivery_follows_the_owned_stop() {
+        let mut ended = None;
+        let sent = restart_signal_at(|| {
+            // The child can finish its shutdown hook while the monitor is descheduled.
+            let delivered = now();
+            while now() <= delivered {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            ended = Some(now());
+            true
+        })
+        .unwrap();
+        assert!(
+            ended.unwrap() > sent,
+            "post-signal SessionEnd would discard the restart"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn option_b_final_signal_requires_a_completed_quiet_window() {
         let (_home, mut child, monitor, mut activity) = admission_fixture();
         activity.idle.since = Some(now() - 600_001);
@@ -1998,12 +2035,14 @@ mod tests {
             Instant::now() - Duration::from_secs(600)
         ));
         assert_eq!(
-            monitor.stop_for_restart(
-                &mut activity,
-                &mut gate,
-                &super::super::renew::timing(),
-                cause
-            ),
+            monitor
+                .stop_for_restart(
+                    &mut activity,
+                    &mut gate,
+                    &super::super::renew::timing(),
+                    cause
+                )
+                .map(|signal| signal.map(|(id, _)| id)),
             Ok(Some("s".into()))
         );
         let status: Value =
@@ -2133,21 +2172,26 @@ mod tests {
             );
             {
                 activity.idle.since = Some(now() - 600_001);
-                assert!(!gate.check_at(
-                    &activity.idle,
-                    cause,
-                    monitor.held_expires_at,
-                    Instant::now() - Duration::from_secs(601)
-                ));
+                assert_eq!(
+                    gate.check_at(
+                        &activity.idle,
+                        cause,
+                        monitor.held_expires_at,
+                        Instant::now() - Duration::from_secs(601)
+                    ),
+                    rejected
+                );
             }
             gate.request_at(cause, Instant::now(), monitor.held_expires_at);
             assert_eq!(
-                monitor.stop_for_restart(
-                    &mut activity,
-                    &mut gate,
-                    &super::super::renew::timing(),
-                    cause
-                ),
+                monitor
+                    .stop_for_restart(
+                        &mut activity,
+                        &mut gate,
+                        &super::super::renew::timing(),
+                        cause
+                    )
+                    .map(|signal| signal.map(|(id, _)| id)),
                 Ok(Some("s".into()))
             );
             assert!(!child.0.wait().unwrap().success());
@@ -2206,6 +2250,7 @@ mod tests {
                 "acquire-fails",
                 "expiry-observe-fails",
                 "held-current",
+                "wrapper-term",
             ] {
                 let output = Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -2215,7 +2260,7 @@ mod tests {
                 ])
                 .env(CHILD, scenario)
                 .env("CLAUDECTL_TEST_RENEW_FAST", "1")
-                .env("CLAUDECTL_RESTART_MAX_WAIT_SECS", "1")
+                .env("CLAUDECTL_RESTART_MAX_WAIT_SECS", if matches!(scenario, "current" | "held-current") { "0" } else { "1" })
                 .env("CLAUDECTL_ALLOW_INSECURE_LOOPBACK", "1")
                 .output()
                 .unwrap();
@@ -2249,6 +2294,11 @@ mod tests {
             - captured["fresh_auth"]["at"].as_i64().unwrap();
         if scenario == "expiry-observe-fails" {
             monitor.held_expires_at = now() + 1_000;
+        }
+        let wrapper_stop = scenario == "wrapper-term";
+        if wrapper_stop {
+            exec::signals::install();
+            exec::signals::watch(child.0.id());
         }
         let events = monitor.directory.join("events");
         std::fs::write(
@@ -2287,6 +2337,7 @@ mod tests {
                     }
                     Err(error) => panic!("synthetic server: {error}"),
                 };
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
@@ -2473,17 +2524,30 @@ mod tests {
             server.join().unwrap();
             return;
         }
-        while child.0.try_wait().unwrap().is_none() {
+        while !exec::has_exited(child.0.id()) {
             assert!(
                 Instant::now() < deadline,
                 "Monitor did not recover a rejected token"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        if wrapper_stop {
+            // A user stops the wrapper after its own TERM, before it drains the child.
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        }
         stop.send(()).unwrap();
         let outcome = watcher.join().unwrap();
         finished.store(true, Ordering::SeqCst);
         server.join().unwrap();
+        if wrapper_stop {
+            exec::signals::unwatch();
+            exec::signals::reset();
+            assert!(
+                outcome.restart.is_none(),
+                "wrapper SIGTERM must cancel an owned restart"
+            );
+            return;
+        }
         let RestartKind::Renew(access) = outcome.restart.unwrap().kind else {
             panic!("expected same-account recovery");
         };
@@ -2548,12 +2612,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            monitor.stop_for_restart(
-                &mut activity,
-                &mut gate,
-                &super::super::renew::timing(),
-                cause,
-            ),
+            monitor
+                .stop_for_restart(
+                    &mut activity,
+                    &mut gate,
+                    &super::super::renew::timing(),
+                    cause,
+                )
+                .map(|signal| signal.map(|(id, _)| id)),
             Ok(Some(live.into()))
         );
         drop(hook_lock);

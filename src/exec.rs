@@ -1738,9 +1738,11 @@ fn map_token_fd(_command: &mut Command, _reader: &std::io::PipeReader) {}
 #[cfg(unix)]
 #[doc(hidden)]
 pub mod signals {
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
     static CHILD: AtomicI32 = AtomicI32::new(0);
+    // A SIGTERM addressed to the wrapper ends supervision even after we forward it.
+    static TERMINATED: AtomicBool = AtomicBool::new(false);
     /// 1 when SIGCHLD was ignored before install(), so reset() restores it.
     static SAVED_SIGCHLD: AtomicI32 = AtomicI32::new(0);
     /// Signals received while no child was registered, one bit per signal.
@@ -1783,6 +1785,9 @@ pub mod signals {
 
     pub extern "C" fn forward(signal: libc::c_int) {
         IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        if signal == libc::SIGTERM {
+            TERMINATED.store(true, Ordering::SeqCst);
+        }
         let pid = CHILD.load(Ordering::SeqCst);
         if pid > 0 {
             send(pid, signal);
@@ -1802,6 +1807,7 @@ pub mod signals {
 
     /// Install the handlers for the whole run, before any private state exists.
     pub fn install() {
+        TERMINATED.store(false, Ordering::SeqCst);
         CHILD.store(0, Ordering::SeqCst);
         PENDING.store(0, Ordering::SeqCst);
         // An inherited "ignore SIGCHLD" makes the kernel reap the child on
@@ -1884,6 +1890,15 @@ pub mod signals {
     pub fn pending() -> Option<libc::c_int> {
         let bits = PENDING.load(Ordering::SeqCst);
         SIGNALS.into_iter().find(|&signal| bits & bit(signal) != 0)
+    }
+
+    /// A wrapper termination or an interruption still waiting for a child.
+    pub(crate) fn stop_request() -> Option<libc::c_int> {
+        if TERMINATED.load(Ordering::SeqCst) {
+            Some(libc::SIGTERM)
+        } else {
+            pending()
+        }
     }
 
     /// Register the child, then release held signals. Each held signal is

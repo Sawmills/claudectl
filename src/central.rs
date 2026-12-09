@@ -24,10 +24,11 @@ Token expiry alone follows renewal.
 A new revision alone does not restart a healthy session.
 Renewal becomes eligible within five minutes of the held token's expiry, and its
 deadline starts in that margin.
-Both wait for running turns and the quiet window. Recent typing can defer a restart.
+Authentication recovery skips the quiet window and post-cron cooldown.
+Running turns can still delay recovery. Renewal waits for running turns and the quiet window.
 After CLAUDECTL_RESTART_MAX_WAIT_SECS (600 seconds by default), either can force a
 restart if a replacement token is available.
-Every automatic restart honors the post-cron cooldown
+Renewal and failover honor the post-cron cooldown
 (CLAUDECTL_RESTART_CRON_COOLDOWN_SECS, 120 seconds by default).
 An explicit production hold blocks every restart until hold end, including auth recovery.
 Unknown SessionEnd intent also vetoes restart and records one recovery failure.

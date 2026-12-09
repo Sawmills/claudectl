@@ -308,7 +308,7 @@ impl RecoveryAttempt {
         self.stage = Some(stage);
     }
 
-    pub(super) fn started(mut self) {
+    pub(super) fn disarm(mut self) {
         self.stage = None;
     }
 }
@@ -828,7 +828,8 @@ impl Gate {
             .session
             .as_deref()
             .and_then(|session| self.cron_activity.last_fire(&self.directory, session));
-        if !self.cron_cooldown.is_zero()
+        if cause != Cause::AuthRecovery
+            && !self.cron_cooldown.is_zero()
             && self.last_cron_fire.is_some_and(|at| {
                 now().saturating_sub(at)
                     < i64::try_from(self.cron_cooldown.as_millis()).unwrap_or(i64::MAX)
@@ -902,6 +903,9 @@ impl Gate {
         let reason = if reason.is_some() {
             self.quiet = None;
             reason
+        } else if cause == Cause::AuthRecovery {
+            // The current session has already reported a rejected credential.
+            None
         } else {
             let input_at = input_at.expect("terminal evidence was checked");
             let terminal_quiet = input_at.is_none_or(|at| {
@@ -2090,47 +2094,76 @@ mod tests {
     }
 
     #[test]
-    fn auth_recovery_waits_for_running_turn_and_quiet_with_a_deadline() {
-        for running in [false, true] {
+    fn auth_recovery_waits_for_a_running_turn_until_its_deadline() {
+        let (_home, mut gate, mut idle) = setup();
+        idle.auth_failed = Some(now());
+        idle.since = None;
+        let start = Instant::now();
+        assert!(!gate.check_at(&idle, Cause::AuthRecovery, i64::MAX, start));
+        let status: Value = serde_json::from_slice(
+            &private_read(&gate.directory.join("restart-status.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status["reason"], "running_turn");
+        assert!(!gate.check_at(
+            &idle,
+            Cause::AuthRecovery,
+            i64::MAX,
+            start + Duration::from_secs(599)
+        ));
+        assert!(gate.check_at(
+            &idle,
+            Cause::AuthRecovery,
+            i64::MAX,
+            start + Duration::from_secs(600)
+        ));
+    }
+
+    #[test]
+    fn blocked_auth_recovery_admits_recent_input_with_or_without_a_cron_fire() {
+        for cron_fired in [false, true] {
             let (_home, mut gate, mut idle) = setup();
-            idle.auth_failed = Some(now());
-            idle.since = (!running).then_some(0);
-            let start = Instant::now();
-            assert!(!gate.check_at(&idle, Cause::AuthRecovery, i64::MAX, start));
-            let status: Value = serde_json::from_slice(
-                &private_read(&gate.directory.join("restart-status.json")).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(
-                status["reason"],
-                if running {
-                    "running_turn"
-                } else {
-                    "quiet_window"
-                }
+            let terminal = gate.directory.join("terminal");
+            File::create(&terminal).unwrap();
+            gate = gate.with_terminal(Some(terminal));
+            if cron_fired {
+                let transcript = gate.directory.join("transcript.jsonl");
+                atomic(
+                    &gate.directory.join("model-transcript.json"),
+                    &json!({"path":transcript,"session_id":idle.session}),
+                )
+                .unwrap();
+                let fire = json!({"type":"user","sessionId":idle.session,
+                    "wakeupSource":"schedule_wakeup","timestamp":chrono::Utc::now().to_rfc3339()});
+                std::fs::write(transcript, format!("{fire}\n")).unwrap();
+            }
+            idle.since = Some(now());
+            idle.auth_failed = idle.since;
+            assert!(
+                gate.admit(&idle, Cause::AuthRecovery, i64::MAX).is_ok(),
+                "confirmed authentication failure, cron_fired={cron_fired}"
             );
-            assert!(!gate.check_at(
-                &idle,
-                Cause::AuthRecovery,
-                i64::MAX,
-                start + Duration::from_secs(599)
-            ));
-            assert!(gate.check_at(
-                &idle,
-                Cause::AuthRecovery,
-                i64::MAX,
-                start + Duration::from_secs(600)
-            ));
+            assert_eq!(gate.forced(Cause::AuthRecovery), None);
         }
     }
 
     #[test]
-    fn cron_cooldown_vetoes_every_cause_even_after_the_forced_deadline() {
-        for cause in [Cause::AuthRecovery, Cause::Renewal, Cause::Failover] {
-            let (_home, mut gate, mut idle) = setup();
-            if cause == Cause::AuthRecovery {
-                idle.auth_failed = Some(now());
-            }
+    fn blocked_auth_recovery_requires_clear_session_end_intent() {
+        let (_home, mut gate, mut idle) = setup();
+        idle.auth_failed = Some(now());
+        let marker = gate.directory.join("session-end-intent.1");
+        atomic(&marker, &json!({"at":now(),"session_id":idle.session})).unwrap();
+        assert!(gate.admit(&idle, Cause::AuthRecovery, i64::MAX).is_err());
+        std::fs::write(&marker, b"{").unwrap();
+        assert!(gate.admit(&idle, Cause::AuthRecovery, i64::MAX).is_err());
+        std::fs::remove_file(marker).unwrap();
+        assert!(gate.admit(&idle, Cause::AuthRecovery, i64::MAX).is_ok());
+    }
+
+    #[test]
+    fn cron_cooldown_vetoes_renewal_and_failover_even_after_the_deadline() {
+        for cause in [Cause::Renewal, Cause::Failover] {
+            let (_home, mut gate, idle) = setup();
             let transcript = gate.directory.join("transcript.jsonl");
             atomic(
                 &gate.directory.join("model-transcript.json"),
@@ -2195,27 +2228,11 @@ mod tests {
     }
 
     #[test]
-    fn auth_recovery_can_finish_quiet_before_a_longer_deadline() {
-        let (_home, mut gate, mut idle) = setup();
-        gate.max_wait = Duration::from_secs(1200);
-        idle.auth_failed = Some(now());
-        let start = Instant::now();
-        assert!(!gate.check_at(&idle, Cause::AuthRecovery, now(), start));
-        assert!(gate.check_at(
-            &idle,
-            Cause::AuthRecovery,
-            now(),
-            start + Duration::from_secs(600)
-        ));
-        assert_eq!(gate.forced(Cause::AuthRecovery), None);
-    }
-
-    #[test]
     fn cron_cooldown_expires_at_the_configured_boundary() {
         for age in [119, 121] {
-            let (_home, mut gate, mut idle) = setup();
+            let (_home, mut gate, idle) = setup();
             gate.max_wait = Duration::ZERO;
-            idle.auth_failed = Some(now());
+            gate.request_at(Cause::Renewal, Instant::now(), now());
             let transcript = gate.directory.join("transcript.jsonl");
             atomic(
                 &gate.directory.join("model-transcript.json"),
@@ -2225,13 +2242,14 @@ mod tests {
             let fire = json!({"type":"user","sessionId":idle.session,
                 "wakeupSource":"loop_wakeup", "timestamp":(chrono::Utc::now() - chrono::Duration::seconds(age)).to_rfc3339()});
             std::fs::write(&transcript, format!("{fire}\n")).unwrap();
-            assert_eq!(gate.check(&idle, Cause::AuthRecovery, now()), age == 121);
+            assert_eq!(gate.check(&idle, Cause::Renewal, now()), age == 121);
         }
     }
 
     #[test]
     fn a_session_change_starts_its_own_auth_wait() {
         let (_home, mut gate, mut idle) = setup();
+        idle.since = None;
         idle.auth_failed = Some(now());
         let start = Instant::now();
         assert!(!gate.check_at(&idle, Cause::AuthRecovery, now(), start));
@@ -2462,7 +2480,7 @@ mod tests {
         File::create(&terminal).unwrap();
         gate = gate.with_terminal(Some(terminal.clone()));
         let start = Instant::now();
-        assert!(!gate.check_at(&idle, Cause::AuthRecovery, now() - 1, start));
+        assert!(gate.check_at(&idle, Cause::AuthRecovery, now() - 1, start));
         std::fs::remove_file(terminal).unwrap();
         assert!(!gate.check_at(
             &idle,

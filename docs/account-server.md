@@ -275,9 +275,9 @@ Entering authentication recovery or detecting expiry revalidates a cached succes
 authentication failure cannot use a candidate checked before that failure. Before
 signaling, reobserve any candidate retained through a long workload or hold wait.
 Account failover retains its ten-minute quiet requirement and has no forced deadline.
-Before their deadline, authentication recovery and renewal respect workload blockers and
-recent typing. Once the deadline passes, ordinary workload checks can be bypassed, but
-the post-cron cooldown still applies. Explicit production holds prevent every restart
+Before their deadline, authentication recovery and renewal respect workload blockers.
+Renewal also waits for quiet. Authentication recovery skips the quiet window and the
+post-cron cooldown. The cooldown still applies to renewal after its deadline. Explicit production holds prevent every restart
 until hold end. A missing normal exit-intent marker means no exit is pending. A known
 intent publication, read or parse failure is unknown lifecycle evidence and prevents both
 forced signaling and relaunch. It records one recovery failure while the uncertainty persists.
@@ -303,7 +303,7 @@ Claude status to the foreground native terminal.
 The monitor checks each session every five seconds. Ordinary deferrals warn five minutes
 before expiry. Expiry follows renewal; only that session's own authentication failure
 starts auth recovery. Both wait for workload admission until their configured maximum
-wait, and every restart honors the post-cron cooldown. A failed hook or unreadable event
+wait. Renewal and failover honor the post-cron cooldown. A failed hook or unreadable event
 log keeps ordinary admission closed; monitoring continues so the known session can still
 recover after its deadline. A missing session
 ID emits one failed-recovery notice until evidence changes.
@@ -420,13 +420,13 @@ token's recorded expiry. Authentication error details are normalized to the know
 clears a transient failure observed during a pending token read.
 
 Ordinary admission checks foreground turns, background tasks, production markers, pending
-hooks and explicit holds. Authentication recovery and renewal both wait for running
-turns and the quiet window, up to a maximum of ten minutes from their own restart request.
+hooks and explicit holds. Running turns can delay authentication recovery and renewal for up to ten minutes
+from their own restart request. Only renewal also waits for quiet.
 Set `CLAUDECTL_RESTART_MAX_WAIT_SECS` on the wrapper to change that maximum. Repeated
 failures and new prompts do not reset it. After the deadline, ordinary workload checks
 can be overridden; explicit production holds remain a veto until hold end.
 
-Every automatic restart, including a forced restart and weekly-limit failover, also waits
+Renewal and failover, including forced renewal and weekly-limit failover, also wait
 at least two minutes after the current session's latest observed cron fire. Set
 `CLAUDECTL_RESTART_CRON_COOLDOWN_SECS` to change this cooldown. A new fire extends it,
 even past the forced-restart deadline. The gate reads `schedule_wakeup`, `loop_wakeup`
@@ -491,7 +491,7 @@ digits, `:`, `_`, `-`, and internal `/` or `.` qualifiers; other internal punctu
 Unicode makes an ID unusable. Supplied IDs that cannot identify a lane report unknown
 evidence. A standalone session with neither ID and no goal file skips lane outboxes. An open marker defers admission even when Claude has no local task-output child. Missing or unreadable marker evidence is reported as
 `evidence_unknown` and keeps admission closed. Restoring clear workload evidence starts a
-new admission check and, except for a confirmed weekly-limit failover, a new quiet window. It does
+new admission check. Renewal and ordinary failover also start a new quiet window. It does
 not provide input-admission proof. Explicit holds remain the preferred production boundary.
 
 Marker history is tracked independently in each source. The ticket and full step label
