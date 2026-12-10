@@ -281,6 +281,22 @@ fn status_resolves_the_short_name_of_a_server_account() {
             .any(|l| l.contains("amir2") && l.contains("ready")),
         "{stdout}"
     );
+    let report = env.claudectl(&["status", "amir2", "--json"]);
+    let report: Value = serde_json::from_slice(&report.stdout).unwrap();
+    let alias = report["server"]["accounts"][0]["alias"].as_str().unwrap();
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.contains(alias) && line.contains("ready")),
+        "focused status must show the selectable full alias"
+    );
+    let command = format!("claudectl run {alias}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == format!("Next: {command}"))
+    );
+    assert_eq!(report["next"].as_str(), Some(command.as_str()));
     // The cached view, from the usage the live read saved, resolves the same name.
     let output = env.claudectl(&["status", "amir2", "--cached"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -441,6 +457,26 @@ fn use_a_local_profile_restores_local_plain_claude_after_a_server_selection() {
         claudectl::central::shim::status(&paths.home.join(".local/claudectl/bin"), &path)
             .unwrap()
             .local
+    );
+}
+
+#[test]
+fn use_selects_a_displayed_local_name_before_a_server_prefix() {
+    use claudectl::{config::Paths, profile};
+
+    let env = Env::new();
+    let path = env.claude_path(true);
+    let paths = Paths::from_home(env.home.path().into());
+    let creds =
+        serde_json::from_value(json!({"claudeAiOauth":{"accessToken":"local-fixture"}})).unwrap();
+    for alias in ["ami@example.org", "other@example.org"] {
+        profile::save_profile_to(&paths, alias, &creds, None).unwrap();
+    }
+    let output = env.with_path(&["use", "ami"], &path);
+    assert!(output.status.success());
+    assert_eq!(
+        profile::get_active_from(&paths).unwrap().as_deref(),
+        Some("ami@example.org")
     );
 }
 

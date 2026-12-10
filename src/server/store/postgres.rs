@@ -388,21 +388,6 @@ impl PostgresStore {
             )
             .await?
             .map(|r| (r.get(0), r.get(1)));
-        let conflict = tx
-            .query_opt(
-                "SELECT 1 FROM accounts WHERE account_id <> $1 AND NOT deleted AND (
-                    (account_uuid = $2 AND organization_uuid = $3)
-                    OR (user_id = $4 AND lower(alias) = lower($5)))",
-                &[
-                    &a.id,
-                    &a.account_uuid,
-                    &a.organization_uuid,
-                    &a.user,
-                    &a.alias,
-                ],
-            )
-            .await?
-            .is_some();
         let same = match &current {
             // A renewal writes over the live incarnation it read.
             Some((revision, incarnation)) => {
@@ -410,7 +395,7 @@ impl PostgresStore {
             }
             None => admission.expected_revision.is_none(),
         };
-        if !same || conflict {
+        if !same {
             return Ok(AdmitOutcome::Conflict);
         }
         let written = if current.is_some() {
@@ -452,8 +437,10 @@ impl PostgresStore {
         match written {
             Ok(1) => {}
             Ok(_) => return Ok(AdmitOutcome::Conflict),
-            // A concurrent admission of the same identity under another alias.
             Err(e) if e.code() == Some(&SqlState::UNIQUE_VIOLATION) => {
+                if e.as_db_error().and_then(|db| db.constraint()) == Some("accounts_identity") {
+                    return Ok(AdmitOutcome::IdentityTaken);
+                }
                 return Ok(AdmitOutcome::Conflict);
             }
             Err(e) => return Err(e.into()),

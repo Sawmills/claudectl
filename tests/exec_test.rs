@@ -2079,6 +2079,76 @@ fn a_different_build_has_a_different_build_uuid() {
 }
 
 #[test]
+fn exec_requires_distinct_workspaces_for_logins_of_the_same_account() {
+    use claudectl::profile::{ProfileIdentity, save_profile_to, set_active_from};
+
+    struct Provider {
+        saved: Option<&'static str>,
+        live: Option<&'static str>,
+    }
+    impl IdentitySource for Provider {
+        fn account_uuid(&self, _: &str) -> anyhow::Result<Option<String>> {
+            Ok(Some("member".into()))
+        }
+        fn profile_identity(&self, token: &str) -> anyhow::Result<Option<ProfileIdentity>> {
+            let org = if token == "saved" {
+                self.saved
+            } else {
+                self.live
+            };
+            Ok(Some(ProfileIdentity {
+                account_uuid: "member".into(),
+                organization_uuid: org.map(str::to_owned),
+            }))
+        }
+    }
+    let personal = Some("personal");
+    let work = Some("work");
+    for (saved, active, live_file, provider_saved, provider_live, allowed) in [
+        (personal, work, work, personal, work, true),
+        (personal, personal, work, personal, work, false),
+        (personal, work, personal, personal, work, false),
+        (personal, work, work, personal, personal, false),
+        (personal, work, work, work, work, false),
+        (None, work, work, personal, work, false),
+        (personal, None, work, personal, work, false),
+        (personal, work, None, personal, work, false),
+        (personal, work, work, None, work, false),
+        (personal, work, work, personal, None, false),
+    ] {
+        let (home, paths, store) = setup();
+        let meta = |org: Option<&str>| {
+            serde_json::json!({
+                "accountUuid":"member", "organizationUuid":org, "emailAddress":"member@example.org"
+            })
+        };
+        let live = creds("live", "live-refresh", 2 * HOUR_MS);
+        save_profile_to(&paths, "work", &live, Some(meta(active))).unwrap();
+        save_profile_to(
+            &paths,
+            "personal",
+            &creds("saved", "saved-refresh", 2 * HOUR_MS),
+            Some(meta(saved)),
+        )
+        .unwrap();
+        set_active_from(&paths, "work").unwrap();
+        write_live(&paths, &live);
+        store.write_oauth_account(&meta(live_file)).unwrap();
+        let result = prepare(
+            &paths,
+            &store,
+            &request("personal", &fake_child(home.path(), home.path(), 0)),
+            &Provider {
+                saved: provider_saved,
+                live: provider_live,
+            },
+            self_identity(),
+        );
+        assert_eq!(result.is_ok(), allowed, "workspace ownership decision");
+    }
+}
+
+#[test]
 fn a_profile_of_the_live_account_is_refused_after_save() {
     let (home, paths, store) = setup();
     let original = creds("a-shared", "r-shared", 2 * HOUR_MS);

@@ -13,6 +13,11 @@ claudectl save                 # alias defaults to the account email
 claudectl save work-main       # custom alias
 ```
 
+If two workspaces share an email, give each a distinct alias. Run
+`claudectl login personal`, then choose your personal workspace during Claude sign-in.
+If you already signed in through Claude Code, `claudectl save personal` saves
+that login. A default save asks for an alias when the email names a different workspace.
+
 Add more accounts without touching the live login:
 
 ```bash
@@ -307,13 +312,13 @@ as given, so do not pass `--settings` with such values.
 
 `exec` never refreshes a token. It refuses, and starts no child, when:
 
-- the profile is the active profile, shares its refresh grant with the live login, or is the same account as the live login (exit 5);
+- the profile is active, shares a grant with the live login, or belongs to the same Claude account and workspace (exit 5). Running a second workspace on that account requires distinct, verified workspace identities.
 - claudectl cannot tell which account the live login uses, or the live login changes while `exec` prepares the run (exit 5);
 - the saved credentials are unreadable, have no access token, or change while `exec` prepares the run (exit 5);
 - a settings file Claude Code would load sets a credential, provider or endpoint, sets `CLAUDE_CONFIG_DIR` or the token descriptor variable, or cannot be read or parsed (exit 5);
 - the token has expired (run `claudectl status <alias>` to refresh it), or expires within `--min-valid` (default `30m`). claudectl refreshes a saved token only after it expires, so retry after it expires and run `claudectl status <alias>`. `claudectl login <alias>` also gives a fresh token, but it makes that profile active; switch back with `claudectl use` before running `exec` (exit 5);
 - another `exec` run is active in the same process, or the auth state stays locked (exit 5);
-- the profile has no saved `accountUuid`, the token's account differs from it or from `--expect-account`, or the account lookup fails (exit 3);
+- the saved account is missing, the token fails to confirm the saved account and workspace or `--expect-account`, or the account lookup fails (exit 3).
 - the executable's SHA-256 differs from `--expect-sha256`, the executable changes after it is hashed, or the running claudectl does not match its own path (exit 4);
 - a receipt record cannot be written (exit 6);
 - the token pipe, the private config directory or the child process cannot be created (exit 7).

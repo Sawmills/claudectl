@@ -494,10 +494,14 @@ impl Engine {
         let field = |path| {
             value
                 .pointer(path)
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+                .and_then(crate::profile::identity_field)
                 .map(str::to_owned)
-                .context("Claude identity is incomplete")
+                .ok_or_else(|| {
+                    refused(
+                        "login_identity_lookup_failed",
+                        "Claude identity is incomplete",
+                    )
+                })
         };
         Ok(Identity {
             account_uuid: field("/account/uuid")?,
@@ -697,6 +701,10 @@ impl Engine {
                 migration_id: admission_id.into(),
             }),
             AdmitOutcome::Cancelled => Err(cancelled()),
+            AdmitOutcome::IdentityTaken => Err(refused(
+                "login_identity_already_exists",
+                "This Claude account and workspace are already added. Choose the other workspace or account in Claude before signing in again.",
+            )),
             AdmitOutcome::Conflict => bail!("Claude identity or alias already reserved"),
         }
     }

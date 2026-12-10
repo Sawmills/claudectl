@@ -215,26 +215,45 @@ fn local_part(name: &str) -> &str {
     name.split_once('@').map_or(name, |(local, _)| local)
 }
 
-/// Names without their domain when every name has the same one; else unchanged.
+/// Combine local and server aliases for selection. A migrated profile can appear in both lists.
+pub fn combined_aliases(
+    mut local: Vec<String>,
+    server: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    for alias in server {
+        if !local.iter().any(|name| name.eq_ignore_ascii_case(&alias)) {
+            local.push(alias);
+        }
+    }
+    local
+}
+
+/// Omit a shared email domain only when the local part still selects this alias.
 pub fn short_names<S: AsRef<str>>(names: &[S]) -> Vec<String> {
-    let domains: Vec<_> = names
-        .iter()
-        .map(|n| {
-            n.as_ref()
-                .split_once('@')
-                .map(|(_, d)| d.to_ascii_lowercase())
-        })
-        .collect();
-    let shared = domains.first().cloned().flatten().is_some()
-        && domains.windows(2).all(|pair| pair[0] == pair[1]);
+    let mut domains = std::collections::HashMap::new();
+    let mut locals = std::collections::HashMap::new();
+    for name in names.iter().map(AsRef::as_ref) {
+        *locals
+            .entry(local_part(name).to_ascii_lowercase())
+            .or_insert(0) += 1;
+        if let Some((_, domain)) = name.split_once('@') {
+            *domains.entry(domain.to_ascii_lowercase()).or_insert(0) += 1;
+        }
+    }
     names
         .iter()
-        .map(|n| {
-            if shared {
-                local_part(n.as_ref()).to_owned()
-            } else {
-                n.as_ref().to_owned()
+        .map(AsRef::as_ref)
+        .map(|name| {
+            if let Some((local, domain)) = name.split_once('@')
+                && !local.is_empty()
+                && local.trim() == local
+                && !domain.is_empty()
+                && (names.len() == 1 || domains[&domain.to_ascii_lowercase()] > 1)
+                && locals[&local.to_ascii_lowercase()] == 1
+            {
+                return local.to_owned();
             }
+            name.to_owned()
         })
         .collect()
 }

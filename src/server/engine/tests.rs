@@ -98,6 +98,50 @@ fn profile() -> Json<Value> {
 }
 
 #[tokio::test]
+async fn incomplete_workspace_identity_cannot_admit_a_personal_account() {
+    let response = Arc::new(StdMutex::new(Value::Null));
+    let served = response.clone();
+    let app = Router::new().route(
+        "/api/oauth/profile",
+        get(move || {
+            let value = served.lock().unwrap().clone();
+            async move { Json(value) }
+        }),
+    );
+    let fixture = Fixture::new(app).await;
+    let engine = fixture.engine().await;
+    for (index, org) in [
+        None,
+        Some(Value::Null),
+        Some(json!({"uuid":""})),
+        Some(json!({"uuid":"  "})),
+        Some(json!({"uuid":" workspace "})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut body = json!({"account":{"uuid":"member","email":"member@example.org"}});
+        if let Some(org) = org {
+            body["organization"] = org;
+        }
+        *response.lock().unwrap() = body;
+        let error = engine
+            .admit(
+                "user",
+                "personal",
+                &format!("attempt-{index}"),
+                grant_until("fixture", now() + 3_600_000),
+                None,
+            )
+            .await
+            .err()
+            .expect("incomplete identity was admitted");
+        assert_eq!(login_reason(&error), "login_identity_lookup_failed");
+    }
+    assert!(engine.accounts("user").await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn subscription_plan_is_projected_into_usage_and_survives_cached_restart() {
     for (organization_type, expected) in [
         ("claude_max", Some("max")),

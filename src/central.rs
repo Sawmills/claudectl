@@ -636,6 +636,7 @@ fn seen_text(last_seen_at: Option<i64>, now: i64) -> String {
 fn login_failure(reason: &str, id: &str) -> Option<String> {
     Some(match reason {
         "login_identity_changed" => "this sign-in is a different Claude account or organization than the saved one (a plan change can move the account to a new organization). Renewal never changes identity: run claudectl server remove <alias>, then claudectl server login <alias>".into(),
+        "login_identity_already_exists" => "This Claude account and workspace are already added. Choose the other workspace or account in Claude, then run claudectl add <distinct-alias> again.".into(),
         "login_exchange_rejected" => "Claude rejected the sign-in code. Start again and paste the newest code#state within a few minutes".into(),
         "login_state_mismatch" => "the pasted code belongs to another sign-in. Paste the code#state shown for this login".into(),
         "login_expired" => "this sign-in expired. Start the login again".into(),
@@ -659,6 +660,9 @@ pub fn login(client: &Client, alias: &str, renew: bool, no_browser: bool) -> Res
         bail!(
             "invalid Claude login challenge from the account server\nTry: claudectl add <name> again in a minute; if it repeats, check claudectl status"
         );
+    }
+    if !renew {
+        eprintln!("Choose the Claude workspace or account to save under '{alias}' during sign-in.");
     }
     println!("Claude sign-in: {}", login.authorize_url);
     if !no_browser {

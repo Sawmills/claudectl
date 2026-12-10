@@ -113,6 +113,35 @@ async fn reset_cli_replays_pending_requests_and_enforces_local_authority() {
     assert!(!failed.status.success());
     let pending = profile.dir.join("reset-pending.json");
     assert!(pending.exists());
+    let original = std::fs::read(&pending).unwrap();
+    let mut other = profile.meta.oauth_account.clone().unwrap();
+    other["organizationUuid"] = json!("another-workspace");
+    claudectl::profile::save_profile_to(&paths, "work", &credentials, Some(other)).unwrap();
+    let moved = cli(home.path(), &origin, &["reset", "work", "--yes"]).await;
+    assert!(!moved.status.success());
+    assert!(std::fs::read(&pending).unwrap() == original);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    let mut legacy: Value = serde_json::from_slice(&original).unwrap();
+    legacy.as_object_mut().unwrap().remove("identity");
+    let legacy = serde_json::to_vec(&legacy).unwrap();
+    std::fs::write(&pending, &legacy).unwrap();
+    for mode in ["--dry-run", "--yes"] {
+        let retry = cli(home.path(), &origin, &["reset", "work", mode]).await;
+        assert!(
+            !retry.status.success(),
+            "unbound request followed a reused alias"
+        );
+        assert!(std::fs::read(&pending).unwrap() == legacy);
+    }
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    std::fs::write(&pending, &original).unwrap();
+    claudectl::profile::save_profile_to(
+        &paths,
+        "work",
+        &credentials,
+        profile.meta.oauth_account.clone(),
+    )
+    .unwrap();
     full.store(false, Ordering::SeqCst);
     status.store(200, Ordering::SeqCst);
     let resumed = cli(home.path(), &origin, &["reset", "work", "--yes"]).await;
@@ -133,6 +162,30 @@ async fn reset_cli_replays_pending_requests_and_enforces_local_authority() {
     let rejected = cli(home.path(), &origin, &["reset", "work", "--yes"]).await;
     assert!(!rejected.status.success());
     assert!(!pending.exists());
+    let mut malformed = profile.meta.oauth_account.clone().unwrap();
+    malformed["organizationUuid"] = json!(" padded ");
+    claudectl::profile::save_profile_to(&paths, "work", &credentials, Some(malformed)).unwrap();
+    let dry = cli(home.path(), &origin, &["reset", "work", "--dry-run"]).await;
+    assert!(
+        !dry.status.success(),
+        "a reset destination needs a verified workspace"
+    );
+    claudectl::profile::save_profile_to(
+        &paths,
+        "work",
+        &credentials,
+        profile.meta.oauth_account.clone(),
+    )
+    .unwrap();
+    let store = claudectl::auth_store::AuthStore::file_only(paths.clone());
+    let switching = store.lock_auth_state().unwrap();
+    let preview = cli(home.path(), &origin, &["reset", "work", "--dry-run"]).await;
+    assert!(
+        !preview.status.success(),
+        "reset preview read credentials during a switch"
+    );
+    assert!(String::from_utf8_lossy(&preview.stderr).contains("account update in progress"));
+    drop(switching);
     let lock = std::fs::File::options()
         .read(true)
         .write(true)
@@ -161,6 +214,19 @@ async fn reset_cli_replays_pending_requests_and_enforces_local_authority() {
     assert!(!mismatch.status.success());
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains("does not match"));
     assert_eq!(requests.lock().unwrap().len(), 3);
+    let mut other_workspace = profile.meta.oauth_account.clone().unwrap();
+    other_workspace["organizationUuid"] = json!("personal");
+    std::fs::write(
+        paths.claude_json(),
+        json!({"oauthAccount":other_workspace}).to_string(),
+    )
+    .unwrap();
+    for mode in ["--dry-run", "--yes"] {
+        let refusal = cli(home.path(), &origin, &["reset", "work", mode]).await;
+        assert!(!refusal.status.success());
+        assert!(String::from_utf8_lossy(&refusal.stderr).contains("does not match"));
+        assert_eq!(requests.lock().unwrap().len(), 3);
+    }
     let mut service = Command::new(env!("CARGO_BIN_EXE_claudectl"));
     service
         .env("HOME", home.path())

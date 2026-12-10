@@ -66,6 +66,28 @@ impl AuthStore {
         Ok(lock)
     }
 
+    /// Read a consistent snapshot without creating any files on a read-only command.
+    pub fn read_auth_state<T>(&self, read: impl FnOnce() -> Result<T>) -> Result<T> {
+        let path = self.paths.claudectl_dir().join("auth-state.lock");
+        match std::fs::File::open(&path) {
+            Ok(lock) => {
+                lock.try_lock_shared()
+                    .context("account update in progress; retry after it finishes")?;
+                read()
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // The first writer creates this persistent file before touching any credentials.
+                let snapshot = read()?;
+                anyhow::ensure!(
+                    !path.try_exists()?,
+                    "account update in progress; retry after it finishes"
+                );
+                Ok(snapshot)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub fn read_credentials(&self) -> Result<CredentialsFile> {
         if self.keychain
             && let Some(raw) = keychain_read()
@@ -192,6 +214,10 @@ impl AuthStore {
     /// Replace only the `oauthAccount` key in ~/.claude.json, preserving every
     /// other key. Errors on a malformed file rather than clobbering it.
     pub fn write_oauth_account(&self, account: &serde_json::Value) -> Result<()> {
+        self.replace_oauth_account(Some(account))
+    }
+
+    pub(crate) fn replace_oauth_account(&self, account: Option<&serde_json::Value>) -> Result<()> {
         let path = self.paths.claude_json();
         let mut root = if path.exists() {
             let contents = std::fs::read_to_string(&path)
@@ -204,7 +230,13 @@ impl AuthStore {
         let serde_json::Value::Object(obj) = &mut root else {
             bail!("refusing to modify {}: not a JSON object", path.display());
         };
-        obj.insert("oauthAccount".to_string(), account.clone());
+        match account {
+            Some(account) => {
+                obj.insert("oauthAccount".to_string(), account.clone());
+            }
+            None if obj.remove("oauthAccount").is_none() => return Ok(()),
+            None => {}
+        }
         write_atomic_0600(&path, &serde_json::to_string_pretty(&root)?)
     }
 
@@ -239,19 +271,25 @@ impl AuthStore {
         Ok(keychain)
     }
 
-    pub(crate) fn preflight_oauth_account_write(&self) -> Result<()> {
+    pub(crate) fn oauth_account_before_switch(
+        &self,
+        target_has_identity: bool,
+    ) -> Result<Option<serde_json::Value>> {
         let path = self.paths.claude_json();
-        if !path.exists() {
-            return Ok(());
+        if !path.try_exists()? {
+            return Ok(None);
         }
         let contents = std::fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        let root: serde_json::Value = serde_json::from_str(&contents)
-            .with_context(|| format!("failed to parse {}", path.display()))?;
-        let serde_json::Value::Object(_) = root else {
-            bail!("refusing to modify {}: not a JSON object", path.display());
+        let root: serde_json::Value = match serde_json::from_str(&contents) {
+            // An unidentified target has nothing to write into malformed settings.
+            Err(_) if !target_has_identity => return Ok(None),
+            result => result.with_context(|| format!("failed to parse {}", path.display()))?,
         };
-        Ok(())
+        if target_has_identity && !root.is_object() {
+            bail!("refusing to modify {}: not a JSON object", path.display());
+        }
+        Ok(root.get("oauthAccount").cloned())
     }
 }
 

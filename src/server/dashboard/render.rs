@@ -229,10 +229,7 @@ fn answer(accounts: &[Account], names: &[String], now: i64) -> String {
             return format!(
                 r#"<div class="panel hero-card"><div class="hero-main"><div class="hero-heading"><h1 id="answer-title">No account without billing has room</h1></div><p class="hero-meta">{} has room but may use extra usage billing, so it is never picked automatically.</p>{summary_bar}</div><div class="hero-side">{}</div></div>"#,
                 escape(&names[i]),
-                command(
-                    "cmd-run",
-                    &format!("claudectl run {}", crate::shell::arg(&names[i]))
-                ),
+                command("cmd-run", &crate::shell::run_command(&names[i])),
             );
         }
         return format!(
@@ -255,10 +252,7 @@ fn answer(accounts: &[Account], names: &[String], now: i64) -> String {
         r#"<div class="panel hero-card"><div class="hero-main"><div class="hero-heading"><h1 id="answer-title">Use {name}</h1><span class="hero-meta">{} of the 5-hour window and {} of the week left{next}.</span></div>{summary_bar}</div><div class="hero-side">{}</div></div>"#,
         left(five),
         left(a.window("week")),
-        command(
-            "cmd-run",
-            &format!("claudectl run {}", crate::shell::arg(&names[best]))
-        ),
+        command("cmd-run", &crate::shell::run_command(&names[best])),
     )
 }
 fn resets_cell(a: &Account, offers: &[crate::limit_resets::Offer], now: i64) -> String {
@@ -526,7 +520,7 @@ pub(super) fn add_page(email: &str, csrf: &str) -> String {
         email,
         "Add a Claude account",
         &format!(
-            r#"<p>Name the account (for example amir8), then sign in to Claude with it.</p><form class="form" method="post" action="/accounts/add">{}<label for="alias">Account name</label><input id="alias" name="alias" required maxlength="64" autocomplete="off" spellcheck="false" placeholder="amir8"><button class="button primary" type="submit">Continue to Claude sign-in</button></form>"#,
+            r#"<p>Choose a distinct name, such as personal or work2. To add another account under the same email, choose its workspace or account during Claude sign-in.</p><form class="form" method="post" action="/accounts/add">{}<label for="alias">Account name</label><input id="alias" name="alias" required maxlength="64" autocomplete="off" spellcheck="false" placeholder="personal"><button class="button primary" type="submit">Continue to Claude sign-in</button></form>"#,
             csrf_field(csrf)
         ),
     )

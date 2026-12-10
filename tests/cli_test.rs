@@ -169,6 +169,59 @@ fn saved_profile(home: &std::path::Path, alias: &str) {
     claudectl::profile::save_profile_to(&paths, alias, &creds, None).unwrap();
 }
 
+// The local CLI uses the file-backed live store on Linux.
+#[cfg(target_os = "linux")]
+#[test]
+fn save_prompts_for_a_distinct_alias_when_the_default_email_has_another_workspace() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = claudectl::config::Paths::from_home(home.path().to_owned());
+    let store = claudectl::auth_store::AuthStore::file_only(paths.clone());
+    let email = "member@example.org";
+    let login = |workspace| {
+        store
+            .write_oauth_account(&serde_json::json!({
+                "accountUuid":"member", "emailAddress":email, "organizationUuid":workspace
+            }))
+            .unwrap();
+        let creds =
+            serde_json::from_value(serde_json::json!({"claudeAiOauth":{"accessToken":workspace}}))
+                .unwrap();
+        store.write_credentials(&creds).unwrap();
+    };
+    let save = |alias: Option<&str>| {
+        Command::cargo_bin("claudectl")
+            .unwrap()
+            .env_clear()
+            .env("HOME", home.path())
+            .arg("save")
+            .args(alias)
+            .output()
+            .unwrap()
+    };
+    login("work");
+    assert!(save(None).status.success());
+    login("personal");
+    let collision = save(None);
+    assert!(!collision.status.success());
+    assert!(
+        String::from_utf8(collision.stderr)
+            .unwrap()
+            .contains("claudectl save <distinct-alias>")
+    );
+    assert!(save(Some("personal")).status.success());
+    for (alias, workspace) in [(email, "work"), ("personal", "personal")] {
+        let saved = claudectl::profile::get_profile_from(&paths, alias).unwrap();
+        assert!(
+            saved
+                .read_credentials()
+                .unwrap()
+                .claude_ai_oauth
+                .access_token
+                == workspace
+        );
+    }
+}
+
 #[test]
 fn cached_status_filters_before_loading_other_profiles() {
     let home = tempfile::tempdir().unwrap();
@@ -185,6 +238,47 @@ fn cached_status_filters_before_loading_other_profiles() {
     assert!(output.status.success());
     assert!(stdout.contains("chosen"));
     assert!(!stdout.contains("other"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recovery_save_keeps_rotated_credentials_without_a_stale_workspace() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = claudectl::config::Paths::from_home(home.path().to_owned());
+    let store = claudectl::auth_store::AuthStore::file_only(paths.clone());
+    saved_profile(home.path(), "legacy");
+    claudectl::profile::set_active_from(&paths, "legacy").unwrap();
+    store
+        .write_oauth_account(&serde_json::json!({
+            "emailAddress": "member@example.org", "accountUuid": "member", "organizationUuid": "old"
+        }))
+        .unwrap();
+    let rotated = serde_json::from_value(serde_json::json!({
+        "claudeAiOauth": {"accessToken": "rotated-fixture"}
+    }))
+    .unwrap();
+    store.write_credentials(&rotated).unwrap();
+
+    Command::cargo_bin("claudectl")
+        .unwrap()
+        .env_clear()
+        .env("HOME", home.path())
+        .args(["save", "recovered"])
+        .assert()
+        .success();
+    let saved = claudectl::profile::get_profile_from(&paths, "recovered").unwrap();
+    assert!(
+        saved.meta.oauth_account.is_none(),
+        "the previous workspace cannot identify these credentials"
+    );
+    assert!(
+        saved
+            .read_credentials()
+            .unwrap()
+            .claude_ai_oauth
+            .access_token
+            == rotated.claude_ai_oauth.access_token
+    );
 }
 
 #[test]

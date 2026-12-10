@@ -14,6 +14,16 @@ pub fn arg(value: &str) -> String {
     }
 }
 
+/// A copyable run command. Its positional name must not be mistaken for a claudectl option.
+pub fn run_command(alias: &str) -> String {
+    let selector = if alias.starts_with('-') {
+        "--account="
+    } else {
+        ""
+    };
+    format!("claudectl run {selector}{}", arg(alias))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
