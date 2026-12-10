@@ -648,7 +648,11 @@ fn read_event_batch(path: &Path, activity: &mut Activity) -> std::io::Result<()>
     use std::io::{Read, Seek, SeekFrom};
     let mut file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && activity.offset == 0 => {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && activity.offset == 0
+                && !activity.idle.incomplete_history =>
+        {
             return Ok(());
         }
         Err(error) => return Err(error),
