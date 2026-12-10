@@ -38,7 +38,7 @@ impl Engine {
         alias: &str,
         renew: bool,
     ) -> Result<Login> {
-        let alias = validate_alias(alias)?;
+        let alias = validate_alias(alias).context(LoginRefused("login_alias_unavailable"))?;
         let existing = self
             .store
             .accounts(user)
@@ -46,7 +46,10 @@ impl Engine {
             .into_iter()
             .find(|a| a.alias.eq_ignore_ascii_case(alias));
         if existing.is_some() != renew {
-            bail!("use login renewal for an existing alias, or a new alias for login");
+            return Err(super::refused(
+                "login_alias_unavailable",
+                "use login renewal for an existing alias, or a new alias for login",
+            ));
         }
         let target = match &existing {
             Some(a) => store::FlowTarget::Renew {
@@ -147,17 +150,13 @@ impl Engine {
                 if flow.expires_at < now() {
                     return Err(super::refused("login_expired", "login expired"));
                 }
-                let (code, state) = pasted
-                    .trim()
-                    .split_once('#')
-                    .filter(|(code, state)| !code.is_empty() && !state.is_empty())
-                    .ok_or_else(|| {
-                        super::refused(
-                            "login_invalid_code",
-                            "paste code#state from the Claude sign-in page",
-                        )
-                    })?;
-                if state != flow.state {
+                let (code, state) = pasted.trim().split_once('#').ok_or_else(|| {
+                    super::refused(
+                        "login_invalid_code",
+                        "paste code#state from the Claude sign-in page",
+                    )
+                })?;
+                if code.is_empty() || state != flow.state {
                     return Err(super::refused(
                         "login_state_mismatch",
                         "login state mismatch: paste the code#state of this login",

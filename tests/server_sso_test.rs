@@ -236,6 +236,9 @@ impl Drop for Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
+        Self::with_database(claudectl::server::testing::fresh_database().await.unwrap()).await
+    }
+    async fn with_database(database: Option<String>) -> Self {
         let (issuer, issuer_task) = issuer().await;
         let root = tempfile::tempdir().unwrap();
         let (state, key) = (root.path().join("state"), root.path().join("key"));
@@ -257,7 +260,7 @@ impl Fixture {
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
-        let store = match claudectl::server::testing::fresh_database().await.unwrap() {
+        let store = match database {
             Some(url) => app::StoreConfig::Postgres(url),
             None => app::StoreConfig::File(state),
         };

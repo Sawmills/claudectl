@@ -24,17 +24,89 @@ fn capture_stderr() -> Option<PathBuf> {
         .stderr(file.reopen().unwrap())
         .output()
         .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        std::fs::read_to_string(file.path()).unwrap()
-    );
+    if !result.status.success() {
+        let stderr = std::fs::read_to_string(file.path()).unwrap();
+        let failure: Vec<_> = stderr
+            .lines()
+            .skip_while(|line| !line.starts_with("thread '"))
+            .take(2)
+            .collect();
+        panic!("dashboard login fixture failed: {}", failure.join("\n"));
+    }
     assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
     None
 }
 
 fn grant(access: &str) -> Value {
     json!({"access_token":access, "refresh_token":REFRESH, "expires_in":3600, "scope":"user:profile user:inference"})
+}
+
+#[tokio::test]
+async fn a_valid_renewal_can_retry_after_a_store_write_failure() {
+    let f = Fixture::with_database(None).await;
+    let email = "amir@sawmills.ai";
+    let user = f.user_id(email);
+    f.seed(&user, "saved").await;
+    let id = f.account_id(&user, "saved").await.unwrap();
+    let session = f.session(email).await;
+    let page = f
+        .get("/accounts/add", Some(&session))
+        .await
+        .text()
+        .await
+        .unwrap();
+    let csrf = hidden(&page, "csrf");
+    // Reads still work from memory. Only the write of the new login flow fails.
+    let state = f._root.path().join("state/state.enc");
+    std::fs::rename(&state, state.with_extension("offline")).unwrap();
+    std::fs::create_dir(state).unwrap();
+    let response = f
+        .post_form(
+            "/accounts/renew",
+            &session,
+            Some(&f.origin),
+            &[("csrf", &csrf), ("account", &id)],
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let html = response.text().await.unwrap();
+    assert!(html.contains("Claude sign-in could not start"));
+    assert!(html.contains("try starting the sign-in or renewal again"));
+    assert!(html.contains(r#"<a href="/accounts">Back to accounts</a>"#));
+    assert!(!html.contains("new alias") && !html.contains("/accounts/sign-in"));
+}
+
+#[tokio::test]
+async fn machine_login_keeps_its_published_failure_reasons() {
+    let f = Fixture::new().await;
+    let user = f.user_id("amir@sawmills.ai");
+    let machine = "test-machine";
+    let _session = f.session("amir@sawmills.ai").await;
+    f.machine(&user, machine).await;
+    let login = f
+        .server
+        .engine()
+        .start_login(&user, machine, "work", false)
+        .await
+        .unwrap();
+    for (id, code, expected) in [
+        ("invalid", CODE, "login_incomplete_grant_retained"),
+        (&"0".repeat(64), CODE, "login_incomplete_grant_retained"),
+        (login.id.as_str(), CODE, "login_incomplete_grant_retained"),
+        (&login.id, "#wrong", "login_state_mismatch"),
+        (&login.id, "code#", "login_state_mismatch"),
+    ] {
+        let response = f
+            .http
+            .post(format!("{}/v2/anthropic/login/complete", f.origin))
+            .bearer_auth(machine)
+            .json(&json!({"id":id, "code":code}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.json::<Value>().await.unwrap()["error"], expected);
+    }
 }
 
 // Seed a past deadline using the store shared by both test backends. A distinct ID
@@ -75,54 +147,82 @@ async fn login_failures() {
     );
     let origin = Some(f.origin.as_str());
 
-    for (reason, title, detail) in [
+    enum Attempt {
+        AddExisting,
+        MissingLogin,
+        Paste(String),
+        Expired,
+        Exchange(StatusCode, Value),
+        Renew(Value),
+    }
+    let wrong_state = format!("{CODE}#{OTHER_STATE}");
+    for (attempt, reason, title, detail, diagnostic) in [
         (
-            "login_not_started",
-            "Claude sign-in could not start",
+            Attempt::AddExisting,
+            "login_alias_unavailable",
+            "Check the server account alias",
             "renew its sign-in",
+            "existing alias",
         ),
         (
+            Attempt::MissingLogin,
             "login_not_completed",
             "Claude sign-in could not finish",
             "start a new Claude sign-in",
+            "login not found",
         ),
         (
+            Attempt::Paste(CODE.into()),
             "login_invalid_code",
             "The sign-in code is incomplete",
             "full code#state",
+            "paste code#state",
         ),
         (
+            Attempt::Paste(wrong_state),
             "login_state_mismatch",
-            "The code belongs to another sign-in",
+            "The code does not match this sign-in",
             "same Claude sign-in tab",
+            "state mismatch",
         ),
         (
+            Attempt::Expired,
             "login_expired",
             "The Claude sign-in expired",
             "five minutes",
+            "login expired",
         ),
         (
+            Attempt::Exchange(StatusCode::BAD_REQUEST, json!({"error":REFRESH})),
             "login_exchange_rejected",
             "Claude rejected the sign-in code",
             "start a new Claude sign-in",
+            "HTTP 400",
         ),
         (
+            Attempt::Exchange(StatusCode::OK, grant(UNRECOGNIZED_ACCESS)),
             "login_identity_lookup_failed",
             "Claude could not confirm the account",
-            "submit the form again",
+            "reload this page",
+            "identity lookup rejected",
         ),
         (
+            Attempt::Renew(grant(ACCESS)),
             "login_identity_changed",
             "The Claude account or organization changed",
             "remove the server account and add it again",
+            "changed Claude identity",
         ),
         (
+            Attempt::Exchange(StatusCode::OK, json!({"access_token":ACCESS})),
             "login_incomplete_grant_retained",
             "Claude sign-in needs another check",
             "check whether the account was saved",
+            "login response invalid",
         ),
     ] {
-        let renew = reason == "login_identity_changed";
+        let renew = matches!(attempt, Attempt::Renew(_));
+        let starting = matches!(attempt, Attempt::AddExisting);
         let login = f
             .server
             .engine()
@@ -143,24 +243,18 @@ async fn login_failures() {
             .into_owned();
         let mut id = login.id;
         let mut code = format!("{CODE}#{state}");
-        let exchange = match reason {
-            "login_exchange_rejected" => Some((StatusCode::BAD_REQUEST, json!({"error":REFRESH}))),
-            "login_identity_changed" => Some((StatusCode::OK, grant(ACCESS))),
-            "login_identity_lookup_failed" => Some((StatusCode::OK, grant(UNRECOGNIZED_ACCESS))),
-            "login_incomplete_grant_retained" => {
-                Some((StatusCode::OK, json!({"access_token":ACCESS})))
+        match attempt {
+            Attempt::Expired => id = expired_login(&f, &user, &id).await,
+            Attempt::MissingLogin => id = "0".repeat(64),
+            Attempt::Paste(pasted) => code = pasted,
+            Attempt::Exchange(status, body) => {
+                *f.issuer.claude_exchange.lock().unwrap() = Some((status, body))
             }
-            _ => None,
-        };
-        *f.issuer.claude_exchange.lock().unwrap() = exchange;
-        match reason {
-            "login_expired" => id = expired_login(&f, &user, &id).await,
-            "login_not_completed" => id = "0".repeat(64),
-            "login_invalid_code" => code = CODE.into(),
-            "login_state_mismatch" => code = format!("{CODE}#{OTHER_STATE}"),
-            _ => {}
+            Attempt::Renew(body) => {
+                *f.issuer.claude_exchange.lock().unwrap() = Some((StatusCode::OK, body))
+            }
+            Attempt::AddExisting => {}
         }
-        let starting = reason == "login_not_started";
         let response = if starting {
             f.post_form(
                 "/accounts/add",
@@ -220,12 +314,9 @@ async fn login_failures() {
             .find(|event| event["operation"] == operation && event["reason"] == reason)
             .unwrap_or_else(|| panic!("{reason}: missing {operation} log"));
         let error = event["error"].as_str().expect("formatted engine error");
-        assert!(!error.is_empty());
-        match reason {
-            "login_not_started" => assert!(error.contains("existing alias")),
-            "login_exchange_rejected" => assert!(error.contains("HTTP 400")),
-            "login_incomplete_grant_retained" => assert!(error.contains("login response invalid")),
-            _ => {}
-        }
+        assert!(
+            error.contains(diagnostic),
+            "{reason}: missing engine diagnostic"
+        );
     }
 }

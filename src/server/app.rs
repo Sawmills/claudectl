@@ -927,7 +927,12 @@ async fn login_complete(
         })
         .await?
         .map_err(|error| {
-            let reason = engine::login_reason(&error);
+            // Keep the v2 machine protocol's fallback for incomplete input and a
+            // missing flow. The browser can offer more specific recovery steps.
+            let reason = match engine::login_reason(&error) {
+                "login_invalid_code" | "login_not_completed" => "login_incomplete_grant_retained",
+                reason => reason,
+            };
             server.login_error(StatusCode::CONFLICT, "login_complete", reason, &error)
         })?;
     server.authorize(&headers).await?;

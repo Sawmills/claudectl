@@ -380,7 +380,12 @@ fn dashboard_error_page(error: HttpError, fallback_link: &str) -> Response {
         ),
         "login_not_started" => (
             "Claude sign-in could not start",
-            "Choose a new alias to add an account. If the alias already exists, open that account and renew its sign-in.",
+            "Return to Accounts and try starting the sign-in or renewal again. If it keeps failing, contact your server administrator.",
+            BACK_TO_ACCOUNTS,
+        ),
+        "login_alias_unavailable" => (
+            "Check the server account alias",
+            "To add an account, enter a new alias without a slash or backslash. If the alias already exists, open that account and renew its sign-in.",
             BACK_TO_ACCOUNTS,
         ),
         "login_not_completed" => (
@@ -394,7 +399,7 @@ fn dashboard_error_page(error: HttpError, fallback_link: &str) -> Response {
             BACK_TO_ACCOUNTS,
         ),
         "login_state_mismatch" => (
-            "The code belongs to another sign-in",
+            "The code does not match this sign-in",
             "Return to the form and copy the full code#state value from the same Claude sign-in tab you opened for it.",
             BACK_TO_ACCOUNTS,
         ),
@@ -410,7 +415,7 @@ fn dashboard_error_page(error: HttpError, fallback_link: &str) -> Response {
         ),
         "login_identity_lookup_failed" => (
             "Claude could not confirm the account",
-            "The server kept the sign-in result. Go back in your browser and submit the form again to retry verification.",
+            "The server kept the sign-in result. To retry verification, reload this page and confirm that your browser can resubmit the form.",
             BACK_TO_ACCOUNTS,
         ),
         "login_identity_changed" => (
