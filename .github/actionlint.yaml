@@ -8,4 +8,4 @@ paths:
   .github/workflows/server-image.yml:
     ignore:
       # GitHub supports queue: max. actionlint 1.7.7 predates this concurrency key.
-      - '^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'
+      - ^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$
