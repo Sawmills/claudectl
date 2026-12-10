@@ -38,6 +38,7 @@ struct Fake {
     start_accounts: Option<Value>,
     start_usage: HashMap<String, Value>,
     post_start_usage: Option<Value>,
+    completed_cron: Option<std::path::PathBuf>,
     target_barrier: Option<(std::path::PathBuf, std::path::PathBuf)>,
 }
 type Shared = Arc<Mutex<Fake>>;
@@ -66,6 +67,11 @@ async fn usage(
     let id = q.get("account_id").cloned().unwrap_or_default();
     fake.usage_reads
         .push((id.clone(), q.get("cached").cloned().unwrap_or_default()));
+    // The provider confirms the weekly limit after the scripted cron turn has
+    // finished. A host process scan can then take as long as it needs.
+    if id == WORK && fake.work_used && fake.completed_cron.as_ref().is_some_and(|p| !p.exists()) {
+        return Json(json!({"data": null, "stale": true}));
+    }
     if id == WORK
         && fake.work_used
         && let Some(usage) = &fake.post_start_usage
@@ -250,7 +256,7 @@ while time.time() < deadline:
                        "error_details": "You've hit your weekly limit · resets 9pm"}):
             subprocess.run(["/bin/sh", "-c", command], input=json.dumps(event).encode(), check=True)
         limit_turns += 1
-        next_limit = time.monotonic() + .25
+        next_limit = time.monotonic() + .25 if os.environ["FAKE_LIMIT_CRONS"] == "repeat" else float("inf")
         with open(os.environ["FAKE_LOG"] + ".limit-turns", "w") as out:
             out.write(str(limit_turns))
     time.sleep(0.05)
@@ -594,7 +600,14 @@ impl Env {
             command.env("FAKE_START_ONLY", "1");
         }
         if self.limit_crons {
-            command.env("FAKE_LIMIT_CRONS", "1");
+            if self.delay_limit {
+                // Stale evidence keeps this run deferred across successive cron turns.
+                command.env("FAKE_LIMIT_CRONS", "repeat");
+            } else {
+                self.fake.lock().unwrap().completed_cron =
+                    Some(self.log.with_extension("log.limit-turns"));
+                command.env("FAKE_LIMIT_CRONS", "once");
+            }
         }
         if self.delay_limit {
             command.env("FAKE_DELAY_LIMIT", "1");
@@ -836,6 +849,7 @@ fn weekly_limited_idle_cron_turns_failover_within_two_minutes() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(120));
+    assert_eq!(turns.unwrap(), "2");
     let runs = env.runs();
     assert_eq!(runs.len(), 2);
     assert_eq!(runs[1]["token"], "token-spare");

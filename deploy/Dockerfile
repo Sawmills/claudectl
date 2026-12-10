@@ -2,6 +2,14 @@
 FROM rust:1.89-bookworm@sha256:948f9b08a66e7fe01b03a98ef1c7568292e07ec2e4fe90d88c07bb14563c84ff AS build
 WORKDIR /source
 COPY Cargo.toml Cargo.lock ./
+# Cache dependencies across source edits. Remove the placeholder package's
+# artifacts so Cargo always builds the real server after COPY, even on a cache hit.
+RUN mkdir -p src/bin \
+    && touch src/lib.rs \
+    && printf 'fn main() {}\n' > src/main.rs \
+    && cp src/main.rs src/bin/claudectl-server.rs \
+    && cargo build --release --locked --features server --bin claudectl-server \
+    && cargo clean --release --package claudectl
 COPY src ./src
 # The client library embeds the build qualification harness.
 COPY experiments/settings-renewal/*.py ./experiments/settings-renewal/

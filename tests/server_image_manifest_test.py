@@ -56,6 +56,7 @@ class ServerImageManifestTests(unittest.TestCase):
                 "IMAGE": IMAGE,
                 "GITHUB_SHA": "d" * 40,
                 "GITHUB_STEP_SUMMARY": str(root / "summary"),
+                "GITHUB_OUTPUT": str(root / "outputs"),
                 "MANIFEST": json.dumps(manifest),
             }
             if fail:
@@ -63,6 +64,11 @@ class ServerImageManifestTests(unittest.TestCase):
             result = subprocess.run(["bash", "-c", body], cwd=root, env=environment,
                                     capture_output=True, text=True, timeout=10)
             artifact = root / "server-image.txt"
+            outputs = root / "outputs"
+            if result.returncode == 0:
+                self.assertEqual(outputs.read_text(), f"digest={DIGEST}\n")
+            else:
+                self.assertFalse(outputs.exists())
             return result, artifact.read_text() if artifact.exists() else None
 
     def test_buildx_032_manifest_contract_publishes_the_immutable_reference(self):
