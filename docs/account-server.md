@@ -283,8 +283,9 @@ intent publication, read or parse failure is unknown lifecycle evidence and prev
 forced signaling and relaunch. It records one recovery failure while the uncertainty persists.
 
 Forced restarts can discard a running turn, background task or draft input. An explicit
-session exit and user interruption still end the run; claudectl does not invent a session
-ID when none was recorded. Failed recovery attempts are counted and retried at the existing
+session exit or SIGTERM to the wrapper ends supervision. Before a replacement runs,
+the wrapper registers its process group so it can receive a stop. Resumption requires
+a recorded session ID. Failed recovery attempts are counted and retried at the existing
 thirty-second interval. There is no hourly cap on authentication recovery or eligible deadline renewals.
 
 **Residual race:** command hooks cannot acknowledge that all input sources are closed and

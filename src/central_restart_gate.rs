@@ -1,5 +1,5 @@
 //! Admission for automatic renewal/failover and session-local authentication recovery.
-//! Forced recovery waits for quiet up to its deadline; holds and exit intent remain vetoes.
+//! A rejected grant bypasses quiet timing. Holds and exit intent veto automatic restarts.
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -17,6 +17,12 @@ pub(super) fn admission(directory: &Path) -> Result<File> {
 
 pub(super) fn try_admission(directory: &Path) -> Result<File> {
     admission_lock(directory, "restart.lock", false)
+}
+
+/// Order native SessionEnd publication with signal delivery. No holder reads hook input
+/// or waits for workload admission under this lock. A nonempty file marks an owned stop.
+pub(super) fn signal_order(directory: &Path, wait: bool) -> Result<File> {
+    admission_lock(directory, "restart-signal.lock", wait)
 }
 
 fn try_hook_admission(directory: &Path) -> Result<File> {
@@ -308,7 +314,7 @@ impl RecoveryAttempt {
         self.stage = Some(stage);
     }
 
-    pub(super) fn disarm(mut self) {
+    pub(super) fn disarm(&mut self) {
         self.stage = None;
     }
 }

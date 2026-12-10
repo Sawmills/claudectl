@@ -256,7 +256,7 @@ flowchart LR
 | `CLAUDECTL_SHIM=off`                               | Bypass the PATH shim and invoke real `claude` directly             |
 | `CLAUDECTL_SERVICE_TOKEN` / `CLAUDECTL_SERVER_URL` | Unattended service-account credentials for headless jobs           |
 | `CLAUDECTL_RESTART_MAX_WAIT_SECS`                  | Maximum wait before forced auth/renewal restart (default `600`)    |
-| `CLAUDECTL_RESTART_CRON_COOLDOWN_SECS`             | Cooldown after a cron fire for renewal and failover (default `120`)   |
+| `CLAUDECTL_RESTART_CRON_COOLDOWN_SECS`             | Post-cron cooldown for renewal and failover (default `120`)        |
 | `NO_COLOR`                                         | Any non-empty value disables ANSI colors in terminal tables        |
 
 </details>

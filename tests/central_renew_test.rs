@@ -1580,6 +1580,34 @@ fn a_revoked_idle_child_automatically_resumes_the_same_session_and_account() {
 }
 
 #[test]
+fn rejected_grant_resumes_with_an_equal_or_shorter_lived_successor() {
+    for expiry_delta in [0, -60_000] {
+        let mut f = Fixture::with_restart_deadline(
+            "auth_recovery",
+            600_000,
+            false,
+            &["--resume", "s"],
+            None,
+        );
+        f.wait("quiet_window", "deferred");
+        let old_expiry = f.run()["session"]["expires_at"].as_i64().unwrap();
+        {
+            let mut server = f.state.lock().unwrap();
+            server.generation += 1;
+            server.expires_at = old_expiry + expiry_delta;
+        }
+        std::fs::write(f.home.path().join("provider-probe"), "").unwrap();
+        let runs = f.wait_recovered();
+        assert_eq!(runs[1]["session"]["expires_at"], old_expiry + expiry_delta);
+        assert_eq!(
+            runs[1]["session"]["account_id"],
+            runs[0]["session"]["account_id"]
+        );
+        f.finish_recovered();
+    }
+}
+
+#[test]
 fn blocked_auth_recovery_resumes_despite_a_recent_cron_fire() {
     let mut f =
         Fixture::with_restart_deadline("auth_recovery", 600_000, false, &["--resume", "s"], None);

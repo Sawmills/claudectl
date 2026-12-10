@@ -31,6 +31,81 @@ fn account_for(access: &Access) -> Account {
 }
 
 #[cfg(unix)]
+#[test]
+fn private_launcher_requires_a_permit_and_reports_exec_failure() {
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::{fs::PermissionsExt, net::UnixStream, process::CommandExt};
+    use std::process::Command;
+    let home = tempfile::tempdir().unwrap();
+    let access = grant("fixture", 1);
+    let session = Session::new(
+        &Paths::from_home(home.path().into()),
+        &account_for(&access),
+        access,
+    )
+    .unwrap();
+    let dir = session.directory();
+    let hook = dir.join("claudectl-hook");
+    std::fs::copy(env!("CARGO_BIN_EXE_claudectl"), &hook).unwrap();
+    let target = dir.join("claude");
+    std::fs::write(&target, "#!/bin/sh\nprintf '%s' \"$1\" > \"$2\"\nexit 23\n").unwrap();
+    let output = dir.join("launched");
+    for (permit, executable, code) in [(false, true, 143), (true, false, 1), (true, true, 23)] {
+        std::fs::set_permissions(
+            &target,
+            std::fs::Permissions::from_mode(if executable { 0o700 } else { 0o600 }),
+        )
+        .unwrap();
+        let (mut parent, child_socket) = UnixStream::pair().unwrap();
+        let fd = child_socket.as_raw_fd();
+        let mut command = Command::new(&hook);
+        command
+            .env_clear()
+            .env("HOME", home.path())
+            .env("CLAUDECTL_SERVER_RUN", dir)
+            .args(["server", "resume-child"])
+            .arg(fd.to_string())
+            .args(["--", "--literal"])
+            .arg(&output);
+        // SAFETY: child_socket is a fixture-owned descriptor. Only the forked copy changes.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(child_socket.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        if permit {
+            parent.write_all(b"G").unwrap();
+        }
+        parent.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(code));
+        let mut report = Vec::new();
+        parent.read_to_end(&mut report).unwrap();
+        match (permit, executable) {
+            (false, _) => assert!(report.is_empty()),
+            (true, false) => {
+                assert_eq!(report.first(), Some(&b'R'));
+                assert_eq!(
+                    i32::from_ne_bytes(report[1..].try_into().unwrap()),
+                    libc::EACCES
+                );
+            }
+            (true, true) => {
+                assert_eq!(report, b"R");
+                assert_eq!(std::fs::read_to_string(&output).unwrap(), "--literal");
+            }
+        }
+        assert_eq!(output.exists(), permit && executable);
+    }
+}
+
+#[cfg(unix)]
 fn hold_command(session: &Session, args: &[&str]) -> std::process::Output {
     let home = session
         .directory()

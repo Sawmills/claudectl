@@ -131,9 +131,9 @@ machine holds a retired grant: run `claude auth logout` there; claudectl never d
    original-task or missed-fire replay. Check warning journal/metric/status five minutes
    before expiry and blocked attention for each busy or unknown workload. Damaged/missing
    evidence stays blocked.
-   For a terminal, keep typing across its coarse timestamps and confirm recovery stays
-   blocked until the workload deadline; after typing ends, ordinary admission requires
-   ten minutes of unchanged idle/input samples.
+   Keep typing in the test terminal. Confirm that a session with a rejected grant
+   can resume as soon as its workload permits. For renewal, typing defers admission
+   until the deadline or ten minutes of unchanged idle and input samples.
    Do not start a test session on a shared account or force a shared account refresh.
    Quiet does not close all inputs: a late or invisible hook can still lose a prompt at
    SIGTERM. No prompt collection/replay is provided. Live acceptance

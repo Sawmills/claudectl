@@ -55,6 +55,9 @@ mod renew;
 #[cfg(unix)]
 #[path = "central_restart_gate.rs"]
 pub mod restart_gate;
+#[cfg(unix)]
+#[path = "central_resume_launch.rs"]
+mod resume_launch;
 #[path = "service_account.rs"]
 pub mod service_account;
 #[path = "central_session.rs"]
@@ -1223,6 +1226,14 @@ pub enum Command {
     /// Read the local session usage cache without network access
     #[command(hide = true)]
     Statusline { account_id: String },
+    /// Wait for wrapper registration before replacing this private hook process with Claude.
+    #[cfg(unix)]
+    #[command(hide = true)]
+    ResumeChild {
+        fd: i32,
+        #[arg(last = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// Record a Claude hook event for a running server session (internal; never fails)
     #[command(hide = true)]
     Hook {
@@ -1337,6 +1348,8 @@ pub fn dispatch(command: Command) -> Result<()> {
             json,
         } => status(&paths, &alias, cached, json),
         Command::Statusline { account_id } => statusline(&paths, &account_id),
+        #[cfg(unix)]
+        Command::ResumeChild { fd, args } => resume_launch::exec_child(fd, args),
         Command::Hook { dir, session_end } => {
             // A hook never blocks or talks to Claude: no output, exit 0 whatever happens. A
             // failure leaves the session's error marker, so renewal stops (fail closed).
