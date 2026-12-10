@@ -165,18 +165,12 @@ jobs:
       contents: read
       checks: write
     name: Trunk Check
-    needs: changes
-    runs-on: ${{ needs.changes.outputs.full == 'true' && 'namespace-profile-sawmills-runner' || 'ubuntu-slim' }}
+    runs-on: namespace-profile-sawmills-runner
     steps:
-      - name: Documentation or deployment manifests only
-        if: needs.changes.outputs.full == 'false'
-        run: echo "No build inputs changed."
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: needs.changes.outputs.full == 'true'
         with:
           fetch-depth: 2
       - name: Fetch Trunk baseline
-        if: needs.changes.outputs.full == 'true'
         id: baseline
         timeout-minutes: 2
         env:
@@ -204,24 +198,17 @@ jobs:
           done
           echo "base=$base" >> "$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
-        if: needs.changes.outputs.full == 'true'
-        with:
-          components: rustfmt, clippy
       - name: Cache Trunk tools
-        if: needs.changes.outputs.full == 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/trunk
           key: trunk-${{ runner.os }}-${{ hashFiles('.trunk/trunk.yaml') }}
           restore-keys: trunk-${{ runner.os }}-
       - name: Set up Trunk
-        if: needs.changes.outputs.full == 'true'
         timeout-minutes: 2
         uses: trunk-io/trunk-action/setup@04ba50e7658c81db7356da96657e6e77f220bfa3 # v1
 
       - name: Trunk Check
-        if: needs.changes.outputs.full == 'true'
         timeout-minutes: 10
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -256,7 +243,7 @@ jobs:
           fi
 
       - name: Save fork annotations
-        if: always() && needs.changes.outputs.full == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: trunk-annotations
