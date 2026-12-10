@@ -56,24 +56,30 @@ async fn a_valid_renewal_can_retry_after_a_store_write_failure() {
         .await
         .unwrap();
     let csrf = hidden(&page, "csrf");
+    let fields = [("csrf", csrf.as_str()), ("account", id.as_str())];
+    let renew = || f.post_form("/accounts/renew", &session, Some(&f.origin), &fields);
     // Reads still work from memory. Only the write of the new login flow fails.
     let state = f._root.path().join("state/state.enc");
     std::fs::rename(&state, state.with_extension("offline")).unwrap();
-    std::fs::create_dir(state).unwrap();
-    let response = f
-        .post_form(
-            "/accounts/renew",
-            &session,
-            Some(&f.origin),
-            &[("csrf", &csrf), ("account", &id)],
-        )
-        .await;
+    std::fs::create_dir(&state).unwrap();
+    let response = renew().await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let html = response.text().await.unwrap();
     assert!(html.contains("Claude sign-in could not start"));
     assert!(html.contains("try starting the sign-in or renewal again"));
     assert!(html.contains(r#"<a href="/accounts">Back to accounts</a>"#));
     assert!(!html.contains("new alias") && !html.contains("/accounts/sign-in"));
+    std::fs::remove_dir(&state).unwrap();
+    std::fs::rename(state.with_extension("offline"), &state).unwrap();
+    let retry = renew().await;
+    assert_eq!(retry.status(), StatusCode::OK);
+    assert!(
+        retry
+            .text()
+            .await
+            .unwrap()
+            .contains(r#"action="/accounts/login""#)
+    );
 }
 
 #[tokio::test]
