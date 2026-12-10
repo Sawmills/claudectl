@@ -648,7 +648,7 @@ fn read_event_batch(path: &Path, activity: &mut Activity) -> std::io::Result<()>
     use std::io::{Read, Seek, SeekFrom};
     let mut file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !activity.seen_start => {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && activity.offset == 0 => {
             return Ok(());
         }
         Err(error) => return Err(error),
@@ -3365,6 +3365,39 @@ if os.read(int(sys.argv[3]), 1) == b"G":
         };
         let session = Session::new(&paths, &account, access).unwrap();
         (home, session)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_identifies_the_session_before_a_missing_log_and_another_sessions_exit() {
+        let (_home, session) = session_fixture();
+        let dir = session.directory();
+        let log = dir.join("events");
+        std::fs::write(
+            &log,
+            "{\"at\":1,\"event\":\"UserPromptSubmit\",\"session_id\":\"a\"}\n",
+        )
+        .unwrap();
+        let mut outcome = Outcome {
+            restart: Some(Restart {
+                kind: RestartKind::Renew(session.current.clone()),
+                session_id: "a".into(),
+                cause: super::super::restart_gate::Cause::AuthRecovery,
+                revisions: Default::default(),
+            }),
+            ..Default::default()
+        };
+        read_new_events(&log, &mut outcome.activity).unwrap();
+        assert_eq!(outcome.activity.idle.session.as_deref(), Some("a"));
+        super::super::renew::record_hook(
+            dir.parent().unwrap(),
+            dir,
+            r#"{"hook_event_name":"SessionEnd","session_id":"b","reason":"prompt_input_exit"}"#,
+            2,
+        )
+        .unwrap();
+        std::fs::remove_file(log).unwrap();
+        assert!(!outcome.restart_after_teardown(dir).unwrap());
     }
 
     #[cfg(unix)]
