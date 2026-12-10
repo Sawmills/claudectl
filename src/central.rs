@@ -24,10 +24,11 @@ Token expiry alone follows renewal.
 A new revision alone does not restart a healthy session.
 Renewal becomes eligible within five minutes of the held token's expiry, and its
 deadline starts in that margin.
-Both wait for running turns and the quiet window. Recent typing can defer a restart.
+Authentication recovery skips the quiet window and post-cron cooldown.
+Running turns can still delay recovery. Renewal waits for running turns and the quiet window.
 After CLAUDECTL_RESTART_MAX_WAIT_SECS (600 seconds by default), either can force a
 restart if a replacement token is available.
-Every automatic restart honors the post-cron cooldown
+Renewal and failover honor the post-cron cooldown
 (CLAUDECTL_RESTART_CRON_COOLDOWN_SECS, 120 seconds by default).
 An explicit production hold blocks every restart until hold end, including auth recovery.
 Unknown SessionEnd intent also vetoes restart and records one recovery failure.
@@ -54,6 +55,9 @@ mod renew;
 #[cfg(unix)]
 #[path = "central_restart_gate.rs"]
 pub mod restart_gate;
+#[cfg(unix)]
+#[path = "central_resume_launch.rs"]
+mod resume_launch;
 #[path = "service_account.rs"]
 pub mod service_account;
 #[path = "central_session.rs"]
@@ -1222,6 +1226,14 @@ pub enum Command {
     /// Read the local session usage cache without network access
     #[command(hide = true)]
     Statusline { account_id: String },
+    /// Wait for wrapper registration before replacing this private hook process with Claude.
+    #[cfg(unix)]
+    #[command(hide = true)]
+    ResumeChild {
+        fd: i32,
+        #[arg(last = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// Record a Claude hook event for a running server session (internal; never fails)
     #[command(hide = true)]
     Hook {
@@ -1336,6 +1348,8 @@ pub fn dispatch(command: Command) -> Result<()> {
             json,
         } => status(&paths, &alias, cached, json),
         Command::Statusline { account_id } => statusline(&paths, &account_id),
+        #[cfg(unix)]
+        Command::ResumeChild { fd, args } => resume_launch::exec_child(fd, args),
         Command::Hook { dir, session_end } => {
             // A hook never blocks or talks to Claude: no output, exit 0 whatever happens. A
             // failure leaves the session's error marker, so renewal stops (fail closed).

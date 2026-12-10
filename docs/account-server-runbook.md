@@ -120,10 +120,10 @@ machine holds a retired grant: run `claude auth logout` there; claudectl never d
    a restart deadline while the held token has more than five minutes left.
    Eligible near-expiry renewal retains quiet admission. Account failover still requires
    ten continuous minutes of observed quiet.
-   Only a session's own authentication failure starts auth recovery; expiry follows
-   renewal. Both wait for running turns and quiet up to `CLAUDECTL_RESTART_MAX_WAIT_SECS`
-   (600 seconds by default), preserving an earlier pending renewal deadline. Every
-   automatic restart honors the post-fire cron cooldown (120 seconds by default,
+   Only a session's own authentication failure starts auth recovery. It skips quiet timing
+   and the post-fire cron cooldown. Running turns can defer it up to
+   `CLAUDECTL_RESTART_MAX_WAIT_SECS` (600 seconds by default). An earlier pending
+   renewal keeps its deadline. Renewal and failover honor the post-fire cron cooldown (120 seconds by default,
    `CLAUDECTL_RESTART_CRON_COOLDOWN_SECS`). Explicit holds and unknown SessionEnd intent
    veto every restart. Replacement-token observations and account selection stay unchanged.
    Exercise hooks that wait for input or a lock. Verify
@@ -131,9 +131,9 @@ machine holds a retired grant: run `claude auth logout` there; claudectl never d
    original-task or missed-fire replay. Check warning journal/metric/status five minutes
    before expiry and blocked attention for each busy or unknown workload. Damaged/missing
    evidence stays blocked.
-   For a terminal, keep typing across its coarse timestamps and confirm recovery stays
-   blocked until the workload deadline; after typing ends, ordinary admission requires
-   ten minutes of unchanged idle/input samples.
+   Keep typing in the test terminal. Confirm that a session with a rejected grant
+   can resume as soon as its workload permits. For renewal, typing defers admission
+   until the deadline or ten minutes of unchanged idle and input samples.
    Do not start a test session on a shared account or force a shared account refresh.
    Quiet does not close all inputs: a late or invisible hook can still lose a prompt at
    SIGTERM. No prompt collection/replay is provided. Live acceptance

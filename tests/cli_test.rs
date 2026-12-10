@@ -393,7 +393,9 @@ fn run_help_discloses_quiet_window_and_residual_race() {
         assert!(help.contains("A new revision alone does not restart a healthy session"));
         assert!(help.contains("five minutes of the held token's expiry"));
         assert!(help.contains("running turns and the quiet window"));
-        assert!(help.contains("Recent typing can defer a restart"));
+        assert!(
+            help.contains("Authentication recovery skips the quiet window and post-cron cooldown")
+        );
         assert!(help.contains("CLAUDECTL_RESTART_MAX_WAIT_SECS (600 seconds by default)"));
         assert!(help.contains("post-cron cooldown"));
         assert!(!help.contains("restarts immediately"));

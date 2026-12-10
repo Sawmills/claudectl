@@ -35,8 +35,7 @@ The log contains no tokens or saved prompt contents.
 Authentication recovery requires this conversation's own authentication failure and tries
 to resume it on the same account with a replacement token. Expiry alone follows renewal,
 which becomes eligible only within five minutes of the held token's expiry. A new revision
-alone starts neither a restart nor its deadline. Running turns, background tasks, typing
-and the quiet window can defer recovery and renewal until their configured deadline
+alone starts neither a restart nor its deadline. Running turns and background tasks can defer recovery and renewal until their deadline
 (`CLAUDECTL_RESTART_MAX_WAIT_SECS`, 600 seconds by default).
 Explicit production holds block every restart until hold end. Unknown SessionEnd intent
 also prevents restart, with one failure record while that uncertainty persists. Ordinary
@@ -59,8 +58,9 @@ Renewal and failover also write deferred restart decisions to
 child or explicit run hold prevents ordinary restart admission. `claudectl status`, `status --json` and
 the session's status line show the reason. Five minutes before token expiry the wrapper
 warns. Expiry follows renewal; that session's own authentication failure starts auth
-recovery. Both wait for running turns and quiet up to the configured maximum. Every
-restart honors the post-cron cooldown, explicit holds and unknown SessionEnd intent.
+recovery. Authentication recovery skips the quiet window and post-cron cooldown.
+Renewal and failover retain those timing checks. Explicit holds and unknown SessionEnd
+intent block every restart.
 See [production holds and deferred restarts](account-server.md#production-holds-and-deferred-restarts).
 
 Most failures name the next command on a last line that starts with `Try:`. Setup

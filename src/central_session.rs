@@ -1,8 +1,8 @@
 //! One server account per Claude process. The process keeps the host Claude config (its
 //! conversations, skills, hooks and trust) and receives only a server access token in
 //! CLAUDE_CODE_OAUTH_TOKEN. The token cannot change inside a running Claude (see
-//! experiments/settings-renewal/host-config.py). Authentication recovery and unheld renewal
-//! wait at most ten minutes for quiet. Explicit holds and unknown SessionEnd intent
+//! experiments/settings-renewal/host-config.py). Authentication recovery skips quiet timing after a rejected grant.
+//! Renewal waits for quiet up to its deadline. Explicit holds and unknown SessionEnd intent
 //! veto every automatic restart.
 //! `session.json` records its expiry.
 use super::*;
@@ -142,16 +142,60 @@ impl Session {
         self.renewal = state.into();
         self.write()
     }
-    /// Adopt a newer token of the same account (after the server refreshed it).
-    pub(super) fn renew(&mut self, access: Access) -> Result<()> {
-        validate(&self.account, &access)?;
-        if access.account_id != self.current.account_id
-            || access.expires_at <= self.current.expires_at
-        {
-            bail!("the new token is not a newer token of this account");
+    fn check_successor(&self, access: &Access, rejected: bool) -> Result<()> {
+        validate(&self.account, access)?;
+        if !super::renew::usable_successor(
+            (&self.current.revision, self.current.expires_at),
+            (&access.revision, access.expires_at),
+            rejected,
+            now(),
+        ) {
+            bail!("the new token is not a usable replacement for the held grant");
         }
-        self.current = access;
-        self.write()
+        Ok(())
+    }
+    /// A short-lived successor may expire while the old child saves. Observe this
+    /// account again using the ordinary retry interval, with the terminal interruptible.
+    #[cfg(unix)]
+    fn renew_after_stop(
+        &mut self,
+        access: Access,
+        rejected: bool,
+        mut observe: impl FnMut(&str) -> Result<Access>,
+        attempt: &mut super::restart_gate::RecoveryAttempt,
+    ) -> Result<Option<i32>> {
+        use super::restart_gate::RecoveryFailure;
+        let timing = super::renew::timing();
+        let interval = Duration::from_millis((timing.retry_ms as u64).max(timing.tick_ms));
+        let mut admitted = Some(access);
+        let mut next_observation = Instant::now();
+        loop {
+            if let Some(signal) = exec::signals::stop_request() {
+                attempt.disarm();
+                return Ok(Some(signal));
+            }
+            let remaining = next_observation.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                std::thread::sleep(remaining.min(Duration::from_millis(100)));
+                continue;
+            }
+            let was_admitted = admitted.is_some();
+            let grant = admitted
+                .take()
+                .map_or_else(|| observe(&self.account.account_id), Ok);
+            let failure = match grant {
+                Ok(grant) if self.check_successor(&grant, rejected).is_ok() => {
+                    self.current = grant;
+                    self.write()?;
+                    return Ok(None);
+                }
+                Ok(_) if was_admitted => continue, // Reobserve the account immediately.
+                Ok(_) => RecoveryFailure::UnusableReplacement,
+                Err(_) => RecoveryFailure::Observe,
+            };
+            attempt.record_failure(failure);
+            next_observation = Instant::now() + interval;
+        }
     }
     pub(super) fn revision(&self) -> &str {
         &self.current.revision
@@ -528,18 +572,40 @@ struct Failover {
 struct Outcome {
     /// Set only after the monitor itself sent SIGTERM for a renewal.
     restart: Option<Restart>,
+    /// Also used to drain hooks that finish while the old process group is stopping.
+    activity: Activity,
     /// A renewal state change to record (for example, hooks missing).
     note: Option<String>,
     /// A failover notice for stderr once Claude no longer owns the terminal.
     notice: Option<String>,
 }
+#[cfg(unix)]
+impl Outcome {
+    fn restart_after_teardown(&mut self, directory: &Path) -> Result<bool> {
+        // All descendants have stopped. Salvage the last conversation even from a
+        // damaged workload log. Native exit intent has its own durable record.
+        let _ = read_new_events(&directory.join("events"), &mut self.activity);
+        let idle = &self.activity.idle;
+        let pending = super::renew::session_end_intent(directory, idle)?;
+        if pending.max(idle.ended.map(|(intent, _)| intent)) == Some(super::renew::SessionEnd::Stop)
+        {
+            return Ok(false);
+        }
+        self.restart = self
+            .restart
+            .take()
+            .and_then(|restart| restart.with_current_session(idle.session.as_deref()));
+        Ok(self.restart.is_some())
+    }
+}
+
 /// Watches one Claude process and publishes workload/expiry status. Authentication recovery
-/// is immediate except for explicit holds/unknown exit intent; renewal has a deadline and failover preserves workload checks.
+/// skips quiet timing. Both recovery and renewal have a workload deadline.
 #[cfg(unix)]
 struct Monitor {
     client: Client,
     paths: Paths,
-    account_id: String,
+    account: Account,
     directory: PathBuf,
     held_revision: String,
     held_expires_at: i64,
@@ -550,8 +616,7 @@ struct Monitor {
     tty: Option<PathBuf>,
     /// The session.json content, to mark the session renewing before SIGTERM.
     status: serde_json::Value,
-    /// The account's alias, and the failover state when this run may move accounts.
-    alias: String,
+    /// Failover state when this run may move accounts.
     failover: Option<Failover>,
     crons: Option<super::crons::Recovery>,
 }
@@ -571,10 +636,23 @@ struct Pending {
 /// auth failure and session exit remain visible; corruption blocks ordinary admission.
 #[cfg(unix)]
 fn read_new_events(path: &Path, activity: &mut Activity) -> std::io::Result<()> {
+    activity.idle.incomplete_history |= path
+        .with_file_name("hook-error")
+        .try_exists()
+        .unwrap_or(true);
+    read_event_batch(path, activity).inspect_err(|_| activity.idle.incomplete_history = true)
+}
+
+#[cfg(unix)]
+fn read_event_batch(path: &Path, activity: &mut Activity) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !activity.seen_start => {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && activity.offset == 0
+                && !activity.idle.incomplete_history =>
+        {
             return Ok(());
         }
         Err(error) => return Err(error),
@@ -605,9 +683,10 @@ fn read_new_events(path: &Path, activity: &mut Activity) -> std::io::Result<()> 
         let valid = record.as_ref().is_ok_and(|record| {
             record["at"].as_i64().is_some()
                 && record["event"].as_str().is_some()
-                && record["session_id"]
-                    .as_str()
-                    .is_some_and(|id| !id.is_empty())
+                && (record["event"] == "SessionEnd"
+                    || record["session_id"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty()))
         });
         if !valid {
             failure = Some(std::io::Error::new(
@@ -619,6 +698,9 @@ fn read_new_events(path: &Path, activity: &mut Activity) -> std::io::Result<()> 
         valid_records.push_str(std::str::from_utf8(line).map_err(std::io::Error::other)?);
     }
     activity.offset += consumed as u64;
+    // A damaged record in this batch may have named a different conversation.
+    // Preserve every explicit exit, including those salvaged after the damage.
+    activity.idle.incomplete_history |= failure.is_some();
     if !valid_records.is_empty() {
         let events = super::renew::parse_events(&valid_records);
         activity.seen_start |= events
@@ -745,19 +827,41 @@ impl Monitor {
         let mut no_session_reported = false;
         let mut replacement_backoff: Option<Instant> = None;
         let mut last_successful_stops = 0;
-        let mut sent: Option<(i64, Restart)> = None;
+        let mut sent: Option<Restart> = None;
         let mut pending = Pending::default();
         let mut cron_log_error = None;
         let mut gate = super::restart_gate::Gate::new(
             &self.paths.home,
             &self.directory,
             self.pid,
-            &self.alias,
+            &self.account.alias,
         )
         .with_terminal(self.tty.clone());
         while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
             stopped.recv_timeout(Duration::from_millis(timing.tick_ms))
         {
+            let wrapper_stopping = exec::signals::stop_request() == Some(libc::SIGTERM);
+            if sent.is_some() || wrapper_stopping {
+                // A user stop and an owned restart both give the leader time to save.
+                // Only an owned stop carries a restart into the post-exit drain.
+                let since = signalled_at.get_or_insert_with(Instant::now);
+                if since.elapsed() >= exec::STOP_GRACE && !exec::has_exited(self.pid) {
+                    if unsafe { libc::kill(self.pid as i32, libc::SIGKILL) } != 0 {
+                        if let Some(restart) = &sent {
+                            gate.failed(
+                                &activity.idle,
+                                restart.cause,
+                                super::restart_gate::RecoveryFailure::Signal,
+                            );
+                        } else {
+                            outcome.note =
+                                Some("could not stop child after wrapper termination".into());
+                        }
+                    }
+                    signalled_at = Some(Instant::now());
+                }
+                continue;
+            }
             if let Err(error) = self.check_crons(false) {
                 // Stderr is Claude's terminal until it exits. Defer only the log failure.
                 cron_log_error = Some(format!("could not record cron recovery: {error:#}"));
@@ -770,7 +874,7 @@ impl Monitor {
             }
             if usage_worker.is_none() && now() - last_usage >= 300_000 {
                 let client = self.client.clone();
-                let account_id = self.account_id.clone();
+                let account_id = self.account.account_id.clone();
                 let path = usage_path(&self.paths, &client.connection, &account_id);
                 // Optional usage I/O must never hold recovery or child shutdown.
                 usage_worker = std::thread::Builder::new()
@@ -782,23 +886,6 @@ impl Monitor {
                     })
                     .ok();
                 last_usage = now();
-            }
-            if let Some((_, restart)) = &sent {
-                // The owned leader gets the same save grace as other Claude launchers.
-                // Never read hooks or wait for admission while this deadline runs.
-                if signalled_at.is_some_and(|at| at.elapsed() >= exec::STOP_GRACE)
-                    && !exec::has_exited(self.pid)
-                {
-                    if unsafe { libc::kill(self.pid as i32, libc::SIGKILL) } != 0 {
-                        gate.failed(
-                            &activity.idle,
-                            restart.cause,
-                            super::restart_gate::RecoveryFailure::Signal,
-                        );
-                    }
-                    signalled_at = None;
-                }
-                continue;
             }
             if !self.renewable {
                 continue;
@@ -851,7 +938,7 @@ impl Monitor {
                 continue;
             }
             no_session_reported = false;
-            if activity.idle.ended.is_some() || exec::signals::pending().is_some() {
+            if activity.idle.ended.is_some() || exec::signals::stop_request().is_some() {
                 continue;
             }
             if activity.successful_stops != last_successful_stops {
@@ -900,15 +987,12 @@ impl Monitor {
                 match self.stop_for_restart(&mut activity, &mut gate, &timing, cause) {
                     Ok(Some(_)) => {
                         signalled_at = Some(Instant::now());
-                        sent = Some((
-                            now(),
-                            Restart {
-                                kind: RestartKind::Failover { account, access },
-                                session_id,
-                                cause,
-                                revisions: gate.recovery_context(),
-                            },
-                        ));
+                        sent = Some(Restart {
+                            kind: RestartKind::Failover { account, access },
+                            session_id,
+                            cause,
+                            revisions: gate.recovery_context(),
+                        });
                         continue;
                     }
                     Ok(None) => break,
@@ -950,7 +1034,7 @@ impl Monitor {
                     self.held_expires_at,
                     request_auth,
                 );
-                let mut access = match self.client.observe(&self.account_id) {
+                let mut access = match self.client.observe(&self.account.account_id) {
                     Ok(access) => access,
                     Err(_) => {
                         if token_dead || next_access.is_some() {
@@ -971,7 +1055,7 @@ impl Monitor {
                 {
                     gate.unknown(&activity.idle, cause, self.held_expires_at);
                 }
-                if activity.idle.ended.is_some() || exec::signals::pending().is_some() {
+                if activity.idle.ended.is_some() || exec::signals::stop_request().is_some() {
                     continue;
                 }
                 if activity.idle.auth_failed.is_some() && activity.idle.auth_failed != request_auth
@@ -1000,7 +1084,7 @@ impl Monitor {
                     );
                     access = match self
                         .client
-                        .acquire(&self.account_id, Some(&self.held_revision))
+                        .acquire(&self.account.account_id, Some(&self.held_revision))
                     {
                         Ok(access) => access,
                         Err(_) => {
@@ -1029,7 +1113,8 @@ impl Monitor {
                     self.held_expires_at,
                     activity.idle.auth_failed,
                 );
-                if access.revision != self.held_revision && access.expires_at > now() {
+                if access.revision != self.held_revision && validate(&self.account, &access).is_ok()
+                {
                     next_access = Some(access);
                     checked_auth = request_auth;
                     checked_at = now();
@@ -1069,17 +1154,14 @@ impl Monitor {
                 match self.stop_for_restart(&mut activity, &mut gate, &timing, cause) {
                     Ok(Some(session_id)) => {
                         signalled_at = Some(Instant::now());
-                        sent = Some((
-                            now(),
-                            Restart {
-                                kind: RestartKind::Renew(
-                                    next_access.take().expect("replacement checked"),
-                                ),
-                                session_id,
-                                cause,
-                                revisions: gate.recovery_context(),
-                            },
-                        ));
+                        sent = Some(Restart {
+                            kind: RestartKind::Renew(
+                                next_access.take().expect("replacement checked"),
+                            ),
+                            session_id,
+                            cause,
+                            revisions: gate.recovery_context(),
+                        });
                     }
                     Ok(None) => break,
                     Err(()) => {}
@@ -1102,30 +1184,13 @@ impl Monitor {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let exit_intent =
-            super::renew::session_end_intent(&self.directory, activity.idle.session.as_deref());
-        if exit_intent.is_err()
-            && let Some((_, restart)) = &sent
-        {
-            gate.exit_intent_unknown(&activity.idle, restart.cause, self.held_expires_at);
-        }
-        let ended = activity
-            .idle
-            .ended
-            .into_iter()
-            .chain(exit_intent.as_ref().ok().copied().flatten())
-            .min();
-        let ended_first = matches!((&sent, ended), (Some((at, _)), Some(end)) if end <= *at);
         if let Err(error) = self.check_crons(true) {
             cron_log_error = Some(format!("could not record cron recovery: {error:#}"));
         }
-        outcome.restart = sent
-            .filter(|_| !ended_first && exit_intent.is_ok() && exec::signals::pending().is_none())
-            .and_then(|(_, restart)| {
-                // An in-flight /resume hook can finish while the child stops. The exit
-                // intent above was checked for this final observed conversation.
-                restart.with_current_session(activity.idle.session.as_deref())
-            });
+        // A pending SessionEnd can still identify this as our shutdown during teardown.
+        // The wrapper makes the exit-intent decision after the process group has stopped.
+        outcome.restart = sent.filter(|_| exec::signals::stop_request().is_none());
+        outcome.activity = activity;
         outcome.notice = match (pending.notice.take(), cron_log_error) {
             (Some(notice), Some(error)) => Some(format!("{notice}\n{error}")),
             (notice, error) => notice.or(error),
@@ -1155,8 +1220,8 @@ impl Monitor {
         }
         let _admission = gate.admit(&activity.idle, cause, self.held_expires_at)?;
         let forced = gate.forced(cause).is_some();
-        if self.directory.join("hook-error").exists()
-            || read_new_events(&self.directory.join("events"), activity).is_err()
+        if read_new_events(&self.directory.join("events"), activity).is_err()
+            || self.directory.join("hook-error").exists()
         {
             gate.unknown(&activity.idle, cause, self.held_expires_at);
             if !forced {
@@ -1183,6 +1248,16 @@ impl Monitor {
             return Err(());
         }
         let session_id = activity.idle.session.clone().ok_or(())?;
+        // Either the hook publishes first and vetoes this stop, or it observes the
+        // delivered signal. Only the native "other" reason can describe our shutdown.
+        let order = super::restart_gate::signal_order(&self.directory, false).map_err(|error| {
+            if !error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+            {
+                gate.signal_order_health(false, &activity.idle, cause, self.held_expires_at);
+            }
+        })?;
         let mut status = self.status.clone();
         status["renewal"] = "renewing".into();
         if atomic(&self.directory.join("session.json"), &status).is_err() {
@@ -1205,13 +1280,23 @@ impl Monitor {
         }
         // SIGTERM the leader; teardown of the rest of the group follows its exit. A leader
         // that already exited (not yet reaped, so kill would still succeed) left on its own.
-        if exec::has_exited(self.pid) || exec::signals::pending().is_some() {
+        let exited = exec::has_exited(self.pid);
+        if exited || exec::signals::stop_request().is_some() {
             let mut status = self.status.clone();
             status["renewal"] = "on".into();
             let _ = atomic(&self.directory.join("session.json"), &status);
-            return Ok(None);
+            // Keep watching a live, cancelled leader through its save grace.
+            return if exited { Ok(None) } else { Err(()) };
+        }
+        let marked = order.set_len(1).is_ok();
+        gate.signal_order_health(marked, &activity.idle, cause, self.held_expires_at);
+        if !marked {
+            let _ = atomic(&self.directory.join("session.json"), &self.status);
+            return Err(());
         }
         if unsafe { libc::kill(self.pid as i32, libc::SIGTERM) } != 0 {
+            let _ = order.set_len(0);
+            let _ = atomic(&self.directory.join("session.json"), &self.status);
             gate.failed(
                 &activity.idle,
                 cause,
@@ -1219,6 +1304,7 @@ impl Monitor {
             );
             return Err(());
         }
+        drop(order);
         gate.signalled(cause, Some(&session_id));
         Ok(Some(session_id))
     }
@@ -1263,7 +1349,7 @@ impl Monitor {
         }
         pending.last_read = now();
         // A fresh read, not this machine's copy: only a current full window is a limit.
-        let usage = self.client.usage(&self.account_id, false).ok()?;
+        let usage = self.client.usage(&self.account.account_id, false).ok()?;
         let confirmation = failover::confirm(&usage, failed_at);
         gate.confirm_weekly_limit(inputs.idle, &confirmation);
         if !gate.check(
@@ -1298,7 +1384,7 @@ impl Monitor {
         let taken = failover::reserve(
             &self.paths,
             &rows,
-            &self.alias,
+            &self.account.alias,
             &state.tried,
             &self.directory,
             &session_id,
@@ -1351,7 +1437,7 @@ impl Monitor {
                 // Never printed over Claude's screen: session.json now, stderr at exit.
                 let notice = format!(
                     "{} reached its usage limit and no other account has room now\nTry: claudectl status",
-                    self.alias
+                    self.account.alias
                 );
                 let mut status = self.status.clone();
                 status["failover"] = notice.clone().into();
@@ -1427,7 +1513,7 @@ pub fn run(
         if let Some(attempt) = relaunch.as_mut() {
             attempt.at(super::restart_gate::RecoveryFailure::Spawn);
         }
-        let mut command = session.command(&snapshot, &[])?;
+        let (mut command, launch_gate) = super::resume_launch::prepare(&session, &snapshot, first)?;
         if let Some(settings) = &settings {
             command.arg("--settings").arg(settings);
         }
@@ -1448,12 +1534,20 @@ pub fn run(
             // Before spawn: a failed write must not leave a Claude without its monitor.
             session.set_renewal("on")?;
         }
+        if let Some(signal) = exec::signals::stop_request() {
+            if let Some(mut attempt) = relaunch.take() {
+                attempt.disarm();
+            }
+            return Ok(128 + signal);
+        }
         let mut child = command.spawn().context("could not start Claude")?;
-        if let Some(attempt) = relaunch.take() {
-            attempt.started();
+        drop(command);
+        let mut starting = relaunch.take();
+        if let Some(attempt) = &mut starting {
+            attempt.disarm();
         }
         let pid = child.id();
-        exec::signals::watch(pid);
+        let launch = super::resume_launch::register(pid, launch_gate);
         // A relaunch got the foreground before exec; give it back to claudectl's own group.
         let foreground = if first {
             Foreground::take(pid)
@@ -1464,7 +1558,7 @@ pub fn run(
         let monitor = Monitor {
             client: client.clone(),
             paths: paths.clone(),
-            account_id: session.account().account_id.clone(),
+            account: session.account().clone(),
             directory: session.directory().to_path_buf(),
             held_revision: session.revision().to_string(),
             held_expires_at: session.expires_at(),
@@ -1479,7 +1573,6 @@ pub fn run(
                 .count(),
             tty: terminal.as_ref().and_then(|t| t.path.clone()),
             status: session.status(),
-            alias: session.account().alias.clone(),
             failover: (failover && hooks.is_some()).then(|| Failover {
                 tried: tried.clone(),
                 last_hour: failovers
@@ -1492,7 +1585,7 @@ pub fn run(
         let watcher = std::thread::spawn(move || monitor.watch(stopped));
         let waited = exec::wait_exit_no_reap(pid, terminal.is_some());
         let _ = stop.send(());
-        let outcome = watcher
+        let mut outcome = watcher
             .join()
             .map_err(|_| anyhow::anyhow!("session monitor stopped unexpectedly"))?;
         if let Some(restart) = &outcome.restart {
@@ -1521,7 +1614,33 @@ pub fn run(
         ) {
             bail!("Claude descendants could not be confirmed stopped");
         }
+        if exec::signals::stop_request().is_some() {
+            if let Some(mut attempt) = relaunch {
+                attempt.disarm();
+            }
+            return Ok(exec::exit_code_of(&status));
+        }
+        if let Some(launch) = launch {
+            use std::os::unix::process::ExitStatusExt;
+            if let Err(error) = launch.verify(status.signal().is_some()) {
+                if let Some(attempt) = &mut starting {
+                    attempt.at(super::restart_gate::RecoveryFailure::Spawn);
+                }
+                return Err(error).context("could not start Claude");
+            }
+        }
         if let Some(attempt) = relaunch.as_mut() {
+            match outcome.restart_after_teardown(session.directory()) {
+                Ok(true) => {}
+                Ok(false) => {
+                    attempt.disarm();
+                    return Ok(exec::exit_code_of(&status));
+                }
+                Err(_) => {
+                    attempt.at(super::restart_gate::RecoveryFailure::SessionEndIntent);
+                    return Ok(exec::exit_code_of(&status));
+                }
+            }
             attempt.at(super::restart_gate::RecoveryFailure::Persist);
         }
         if let Some(note) = &outcome.note {
@@ -1605,7 +1724,16 @@ pub fn run(
                     super::failover::prompted_resume(args, &session_id, super::renew::CRON_NOTE)
                         .context("building renewal arguments")?
                 };
-                session.renew(access)?;
+                if let Some(signal) = session.renew_after_stop(
+                    access,
+                    cause == super::restart_gate::Cause::AuthRecovery,
+                    |id| client.observe(id),
+                    relaunch
+                        .as_mut()
+                        .expect("owned restart has a recovery attempt"),
+                )? {
+                    return Ok(128 + signal);
+                }
                 restarts.push(now());
                 eprintln!("claudectl: server token renewed; resuming session {session_id}");
                 false
@@ -1865,7 +1993,16 @@ mod tests {
             paths,
             directory,
             pid: child.0.id(),
-            account_id: "a".repeat(64),
+            account: Account {
+                provider: "anthropic".into(),
+                account_id: "a".repeat(64),
+                alias: "work".into(),
+                identity: Identity {
+                    account_uuid: "synthetic".into(),
+                    organization_uuid: "synthetic".into(),
+                },
+                available: true,
+            },
             held_revision: "old".into(),
             held_expires_at: now() + 240_000,
             renewable: true,
@@ -1873,7 +2010,6 @@ mod tests {
             restarts: 1,
             tty: None,
             status,
-            alias: "work".into(),
             failover: Some(Failover {
                 tried: vec![],
                 last_hour: 1,
@@ -1988,7 +2124,7 @@ mod tests {
             &monitor.paths.home,
             &monitor.directory,
             monitor.pid,
-            &monitor.alias,
+            &monitor.account.alias,
         );
         let cause = super::super::restart_gate::Cause::Renewal;
         assert!(!gate.check_at(
@@ -2030,7 +2166,7 @@ mod tests {
                 &monitor.paths.home,
                 &monitor.directory,
                 monitor.pid,
-                &monitor.alias,
+                &monitor.account.alias,
             );
             let cause = super::super::restart_gate::Cause::Renewal;
             gate.request_at(
@@ -2067,7 +2203,7 @@ mod tests {
             &monitor.paths.home,
             &monitor.directory,
             monitor.pid,
-            &monitor.alias,
+            &monitor.account.alias,
         );
         let hold = admission_hold(&monitor.paths.home, monitor.pid);
         let start = Instant::now() - Duration::from_secs(601);
@@ -2129,16 +2265,19 @@ mod tests {
                 &monitor.paths.home,
                 &monitor.directory,
                 monitor.pid,
-                &monitor.alias,
+                &monitor.account.alias,
             );
             {
                 activity.idle.since = Some(now() - 600_001);
-                assert!(!gate.check_at(
-                    &activity.idle,
-                    cause,
-                    monitor.held_expires_at,
-                    Instant::now() - Duration::from_secs(601)
-                ));
+                assert_eq!(
+                    gate.check_at(
+                        &activity.idle,
+                        cause,
+                        monitor.held_expires_at,
+                        Instant::now() - Duration::from_secs(601)
+                    ),
+                    rejected
+                );
             }
             gate.request_at(cause, Instant::now(), monitor.held_expires_at);
             assert_eq!(
@@ -2177,7 +2316,7 @@ mod tests {
             &monitor.paths.home,
             &monitor.directory,
             monitor.pid,
-            &monitor.alias,
+            &monitor.account.alias,
         );
         assert_eq!(
             monitor.stop_for_restart(
@@ -2197,6 +2336,166 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn stop_between_fork_and_registration_never_executes_the_replacement() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt;
+        const CHILD: &str = "CLAUDECTL_TEST_RELAUNCH_FORK";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "central::session::tests::stop_between_fork_and_registration_never_executes_the_replacement", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let (_home, session) = session_fixture();
+        let snapshot = session.directory().join("claude");
+        let launched = session.directory().join("replacement-started");
+        std::fs::write(&snapshot, "#!/bin/sh\nprintf started > \"$1\"\n").unwrap();
+        std::fs::set_permissions(&snapshot, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // This fixture ignores forwarded TERM. Receiving a launch permit would exec the
+        // replacement and leave its marker, even under that adverse disposition.
+        let hook = session.directory().join("claudectl-hook");
+        std::fs::write(
+            &hook,
+            r#"#!/usr/bin/env python3
+import os, sys
+if os.read(int(sys.argv[3]), 1) == b"G":
+    target = os.path.join(os.environ["CLAUDECTL_SERVER_RUN"], "claude")
+    os.execv(target, [target, *sys.argv[5:]])
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (mut command, gate) =
+            super::super::resume_launch::prepare(&session, &snapshot, false).unwrap();
+        command.arg(&launched).process_group(0);
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
+        exec::signals::install();
+        let parent = std::process::id() as i32;
+        // SAFETY: the forked fixture uses only signal, kill and read before exec.
+        unsafe {
+            command.pre_exec(move || {
+                libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                if libc::kill(parent, libc::SIGTERM) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let mut ack = 0u8;
+                if libc::read(receiver.as_raw_fd(), (&mut ack as *mut u8).cast(), 1) != 1 {
+                    return Err(std::io::Error::other("wrapper did not observe the signal"));
+                }
+                Ok(())
+            });
+        }
+        let ready = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while exec::signals::stop_request().is_none() && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert_eq!(exec::signals::stop_request(), Some(libc::SIGTERM));
+            sender.write_all(b"x").unwrap();
+        });
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        let _launch = super::super::resume_launch::register(child.id(), gate);
+        ready.join().unwrap();
+        exec::wait_exit_no_reap(child.id(), false).unwrap();
+        exec::signals::unwatch();
+        child.wait().unwrap();
+        exec::signals::reset();
+        assert!(
+            !launched.exists(),
+            "replacement ran after the wrapper received SIGTERM"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrapper_term_stops_a_leader_which_ignores_the_forwarded_signal() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        const ISOLATED: &str = "CLAUDECTL_TEST_WRAPPER_TERM_GRACE";
+        if std::env::var_os(ISOLATED).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "central::session::tests::wrapper_term_stops_a_leader_which_ignores_the_forwarded_signal", "--nocapture"])
+                .env(ISOLATED, "1")
+                .env("CLAUDECTL_TEST_RENEW_FAST", "1")
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let (_home, original, mut monitor, mut activity) = admission_fixture();
+        drop(original);
+        let mut child = WaitingChild(
+            Command::new("/bin/sh")
+                .args(["-c", "trap '' TERM; echo ready; exec /bin/cat"])
+                .process_group(0)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut ready = String::new();
+        BufReader::new(child.0.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready.trim(), "ready");
+        monitor.pid = child.0.id();
+        exec::signals::install();
+        exec::signals::watch(monitor.pid);
+        activity.idle.auth_failed = Some(now());
+        let cause = super::super::restart_gate::Cause::AuthRecovery;
+        let mut gate = super::super::restart_gate::Gate::new(
+            &monitor.paths.home,
+            &monitor.directory,
+            monitor.pid,
+            &monitor.account.alias,
+        );
+        assert!(gate.check(&activity.idle, cause, monitor.held_expires_at));
+        let start = Instant::now();
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        assert!(
+            monitor
+                .stop_for_restart(
+                    &mut activity,
+                    &mut gate,
+                    &super::super::renew::timing(),
+                    cause
+                )
+                .is_err(),
+            "a live cancelled child still needs the monitor's save grace"
+        );
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let watcher = std::thread::spawn(move || monitor.watch(stopped));
+        while !exec::has_exited(child.0.id())
+            && start.elapsed() < exec::STOP_GRACE + Duration::from_secs(3)
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let stopped_in_time = exec::has_exited(child.0.id());
+        stop.send(()).unwrap();
+        assert!(watcher.join().unwrap().restart.is_none());
+        exec::signals::unwatch();
+        exec::signals::reset();
+        assert!(start.elapsed() >= exec::STOP_GRACE);
+        assert!(
+            stopped_in_time,
+            "wrapper termination never escalated after the save grace"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn captured_auth_failure_revalidates_cached_candidate_in_monitor() {
         const CHILD: &str = "CLAUDECTL_TEST_CADENCE_CANDIDATE";
         if std::env::var_os(CHILD).is_none() {
@@ -2206,6 +2505,11 @@ mod tests {
                 "acquire-fails",
                 "expiry-observe-fails",
                 "held-current",
+                "wrapper-term",
+                "hook-user-exit",
+                "hook-shutdown",
+                "hook-unknown",
+                "late-hook-exit",
             ] {
                 let output = Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -2215,7 +2519,7 @@ mod tests {
                 ])
                 .env(CHILD, scenario)
                 .env("CLAUDECTL_TEST_RENEW_FAST", "1")
-                .env("CLAUDECTL_RESTART_MAX_WAIT_SECS", "1")
+                .env("CLAUDECTL_RESTART_MAX_WAIT_SECS", if matches!(scenario, "current" | "held-current" | "hook-user-exit" | "hook-shutdown" | "hook-unknown") { "0" } else { "1" })
                 .env("CLAUDECTL_ALLOW_INSECURE_LOOPBACK", "1")
                 .output()
                 .unwrap();
@@ -2249,6 +2553,11 @@ mod tests {
             - captured["fresh_auth"]["at"].as_i64().unwrap();
         if scenario == "expiry-observe-fails" {
             monitor.held_expires_at = now() + 1_000;
+        }
+        let wrapper_stop = scenario == "wrapper-term";
+        if wrapper_stop {
+            exec::signals::install();
+            exec::signals::watch(child.0.id());
         }
         let events = monitor.directory.join("events");
         std::fs::write(
@@ -2287,6 +2596,7 @@ mod tests {
                     }
                     Err(error) => panic!("synthetic server: {error}"),
                 };
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
@@ -2341,7 +2651,7 @@ mod tests {
                         ("200 OK", json!({"provider":"anthropic","account_id":"a".repeat(64),
                         "user_id":"offline","identity":{"account_uuid":"synthetic","organization_uuid":"synthetic"},
                         "access_token":"synthetic-only","expires_at":now()+28_800_000,
-                        "scopes":[],"revision":revision,"generation":2}).to_string())
+                        "scopes":["user:inference"],"revision":revision,"generation":2}).to_string())
                     }
                 } else {
                     ("503 Unavailable", "{}".into())
@@ -2473,17 +2783,132 @@ mod tests {
             server.join().unwrap();
             return;
         }
-        while child.0.try_wait().unwrap().is_none() {
+        while !exec::has_exited(child.0.id()) {
             assert!(
                 Instant::now() < deadline,
                 "Monitor did not recover a rejected token"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        let hook_exit = match scenario.as_str() {
+            "hook-user-exit" => Some(("prompt_input_exit", now() + 5_000)),
+            "hook-shutdown" => Some(("other", 1)),
+            "hook-unknown" => Some(("unknown", now() + 5_000)),
+            _ => None,
+        };
+        if let Some((reason, hook_clock)) = hook_exit {
+            // The child's exit proves delivery. Its hook clock can lag, or an explicit
+            // user exit can publish after signal delivery.
+            super::super::renew::record_hook(
+                directory.parent().unwrap(),
+                &directory,
+                &json!({"hook_event_name":"SessionEnd","session_id":"s","reason":reason})
+                    .to_string(),
+                hook_clock,
+            )
+            .unwrap();
+        }
+        if wrapper_stop {
+            // A user stops the wrapper after its own TERM, before it drains the child.
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        }
+        if scenario == "late-hook-exit" {
+            // The native hook starts before the leader exits, then reads its reason
+            // and finishes during group teardown.
+            atomic(
+                &directory.join(format!("session-end-intent.{}", std::process::id())),
+                &json!({"at":now(),"session_id":null}),
+            )
+            .unwrap();
+        }
         stop.send(()).unwrap();
-        let outcome = watcher.join().unwrap();
+        let mut outcome = watcher.join().unwrap();
         finished.store(true, Ordering::SeqCst);
         server.join().unwrap();
+        if wrapper_stop {
+            exec::signals::unwatch();
+            exec::signals::reset();
+            assert!(
+                outcome.restart.is_none(),
+                "wrapper SIGTERM must cancel an owned restart"
+            );
+            return;
+        }
+        if scenario == "late-hook-exit" {
+            assert!(outcome.restart.is_some());
+            let record = |event, session, reason| {
+                super::super::renew::record_hook(
+                    directory.parent().unwrap(),
+                    &directory,
+                    &json!({"hook_event_name":event,"session_id":session,"reason":reason})
+                        .to_string(),
+                    now(),
+                )
+                .unwrap();
+            };
+            record("SessionEnd", "s", "other");
+            assert!(outcome.restart_after_teardown(&directory).unwrap());
+            record("SessionStart", "next", "resume");
+            record("SessionEnd", "s", "resume");
+            assert!(outcome.restart_after_teardown(&directory).unwrap());
+            assert_eq!(outcome.restart.as_ref().unwrap().session_id, "next");
+
+            // A surviving hook can still be reading its native SessionEnd payload.
+            let pending = directory.join("session-end-intent.1");
+            atomic(&pending, &json!({"at":now(),"session_id":null})).unwrap();
+            assert!(!outcome.restart_after_teardown(&directory).unwrap());
+            std::fs::remove_file(pending).unwrap();
+
+            let events = directory.join("events");
+            let saved = directory.join("saved-events");
+            std::fs::rename(&events, &saved).unwrap();
+            assert!(
+                outcome.restart_after_teardown(&directory).unwrap(),
+                "an unavailable workload log must not strand a known session"
+            );
+            std::fs::rename(&saved, &events).unwrap();
+            // The final log can disappear before we read either the conversation
+            // switch or its explicit exit. The exit still belongs to this child.
+            record("SessionStart", "last", "resume");
+            record("SessionEnd", "last", "prompt_input_exit");
+            let damaged = std::fs::read_to_string(&events)
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    let row: Value = serde_json::from_str(line).unwrap();
+                    if row["event"] == "SessionStart" && row["session_id"] == "last" {
+                        "broken"
+                    } else {
+                        line
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(&events, format!("{damaged}\n")).unwrap();
+            assert!(
+                !outcome.restart_after_teardown(&directory).unwrap(),
+                "a damaged switch cannot dismiss the new conversation's exit"
+            );
+            assert!(
+                !outcome.restart_after_teardown(&directory).unwrap(),
+                "a subsequent empty read cannot restore lost lifecycle evidence"
+            );
+            std::fs::remove_file(&events).unwrap();
+
+            assert!(
+                !outcome.restart_after_teardown(&directory).unwrap(),
+                "exit arrived during descendant teardown"
+            );
+            return;
+        }
+        if let Some((reason, _)) = hook_exit {
+            assert_eq!(
+                outcome.restart_after_teardown(&directory).unwrap(),
+                reason == "other",
+                "SessionEnd {reason}"
+            );
+            return;
+        }
         let RestartKind::Renew(access) = outcome.restart.unwrap().kind else {
             panic!("expected same-account recovery");
         };
@@ -2519,6 +2944,62 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_persistently_unavailable_signal_lock_counts_one_failure() {
+        let (_home, mut child, monitor, mut activity) = admission_fixture();
+        let mut gate = super::super::restart_gate::Gate::new(
+            &monitor.paths.home,
+            &monitor.directory,
+            monitor.pid,
+            &monitor.account.alias,
+        );
+        let cause = super::super::restart_gate::Cause::Renewal;
+        gate.request_at(
+            cause,
+            Instant::now() - Duration::from_secs(600),
+            monitor.held_expires_at,
+        );
+        let lock = monitor.directory.join("restart-signal.lock");
+        std::fs::create_dir(&lock).unwrap();
+        for _ in 0..3 {
+            assert!(
+                monitor
+                    .stop_for_restart(
+                        &mut activity,
+                        &mut gate,
+                        &super::super::renew::timing(),
+                        cause
+                    )
+                    .is_err()
+            );
+        }
+        assert!(child.0.try_wait().unwrap().is_none());
+        let records =
+            std::fs::read_to_string(root(&monitor.paths).join("restart-decisions.jsonl")).unwrap();
+        assert_eq!(
+            records
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|row| row["event"] == "recovery_failed"
+                    && row["reason"] == "session_end_intent")
+                .count(),
+            1
+        );
+        std::fs::remove_dir(lock).unwrap();
+        assert!(
+            monitor
+                .stop_for_restart(
+                    &mut activity,
+                    &mut gate,
+                    &super::super::renew::timing(),
+                    cause
+                )
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn renewal_deadline_uses_the_final_live_id_without_waiting_for_locks() {
         let (_home, mut child, monitor, mut activity) = admission_fixture();
         let lock = super::super::restart_gate::admission(&monitor.directory).unwrap();
@@ -2528,7 +3009,7 @@ mod tests {
             &monitor.paths.home,
             &monitor.directory,
             monitor.pid,
-            &monitor.alias,
+            &monitor.account.alias,
         );
         let cause = super::super::restart_gate::Cause::Renewal;
         gate.request_at(
@@ -2593,7 +3074,7 @@ mod tests {
                         &monitor.paths.home,
                         &monitor.directory,
                         monitor.pid,
-                        &monitor.alias,
+                        &monitor.account.alias,
                     );
                     let deferred = monitor
                         .stop_for_restart(
@@ -2636,7 +3117,7 @@ mod tests {
             &monitor.paths.home,
             &monitor.directory,
             monitor.pid,
-            &monitor.alias,
+            &monitor.account.alias,
         );
         let observed = Instant::now() - Duration::from_secs(601);
         assert!(!gate.check_at(
@@ -2707,7 +3188,7 @@ mod tests {
             &monitor.paths.home,
             &monitor.directory,
             monitor.pid,
-            &monitor.alias,
+            &monitor.account.alias,
         );
         let quiet_at = Instant::now();
         assert!(!gate.check_at(
@@ -2782,7 +3263,7 @@ mod tests {
             *requests.lock().unwrap(),
             [format!(
                 "GET /v2/anthropic/usage?account_id={}&cached=false",
-                monitor.account_id
+                monitor.account.account_id
             )]
         );
         assert!(!server_dir.join("failovers.lock").exists());
@@ -2798,7 +3279,7 @@ mod tests {
             &monitor.paths.home,
             &monitor.directory,
             monitor.pid,
-            &monitor.alias,
+            &monitor.account.alias,
         );
         let mut pending = Pending::default();
         let target = monitor.failover_target(
@@ -2861,8 +3342,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_child_is_marked_as_a_server_run_session() {
+    fn session_fixture() -> (tempfile::TempDir, Session) {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::from_home(home.path().into());
         let identity = super::super::Identity {
@@ -2888,6 +3368,116 @@ mod tests {
             generation: 1,
         };
         let session = Session::new(&paths, &account, access).unwrap();
+        (home, session)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_identifies_the_session_before_a_missing_log_and_another_sessions_exit() {
+        let (_home, session) = session_fixture();
+        let dir = session.directory();
+        let log = dir.join("events");
+        std::fs::write(
+            &log,
+            "{\"at\":1,\"event\":\"UserPromptSubmit\",\"session_id\":\"a\"}\n",
+        )
+        .unwrap();
+        let mut outcome = Outcome {
+            restart: Some(Restart {
+                kind: RestartKind::Renew(session.current.clone()),
+                session_id: "a".into(),
+                cause: super::super::restart_gate::Cause::AuthRecovery,
+                revisions: Default::default(),
+            }),
+            ..Default::default()
+        };
+        read_new_events(&log, &mut outcome.activity).unwrap();
+        assert_eq!(outcome.activity.idle.session.as_deref(), Some("a"));
+        super::super::renew::record_hook(
+            dir.parent().unwrap(),
+            dir,
+            r#"{"hook_event_name":"SessionEnd","session_id":"b","reason":"prompt_input_exit"}"#,
+            2,
+        )
+        .unwrap();
+        std::fs::remove_file(log).unwrap();
+        assert!(!outcome.restart_after_teardown(dir).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reobserves_the_same_account_when_the_successor_expires_during_teardown() {
+        let (_home, mut session) = session_fixture();
+        let mut expired = session.current.clone();
+        expired.revision = "admitted".into();
+        expired.expires_at = now() - 1;
+        let mut current = session.current.clone();
+        current.revision = "fresh".into();
+        let account = session.account.account_id.clone();
+        let mut attempt = super::super::restart_gate::RecoveryAttempt::new(
+            &session.home,
+            session.directory(),
+            "s",
+            super::super::restart_gate::Cause::AuthRecovery,
+            Default::default(),
+        );
+        let mut supplied = Some(current);
+        assert_eq!(
+            session
+                .renew_after_stop(
+                    expired,
+                    true,
+                    |id| {
+                        assert_eq!(id, account);
+                        Ok(supplied
+                            .take()
+                            .expect("one observation of the same account"))
+                    },
+                    &mut attempt
+                )
+                .unwrap(),
+            None
+        );
+        attempt.disarm();
+        assert_eq!(session.revision(), "fresh");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopts_a_replacement_for_a_rejected_grant_with_equal_or_shorter_lifetime() {
+        for lifetime_delta in [0, -60_000] {
+            let (_home, mut session) = session_fixture();
+            let mut replacement = session.current.clone();
+            replacement.revision = "replacement".into();
+            replacement.expires_at += lifetime_delta;
+            assert!(session.check_successor(&replacement, false).is_err());
+            let mut attempt = super::super::restart_gate::RecoveryAttempt::new(
+                &session.home,
+                session.directory(),
+                "s",
+                super::super::restart_gate::Cause::AuthRecovery,
+                Default::default(),
+            );
+            assert_eq!(
+                session
+                    .renew_after_stop(
+                        replacement,
+                        true,
+                        |_| unreachable!("unexpired successor"),
+                        &mut attempt
+                    )
+                    .unwrap(),
+                None
+            );
+            attempt.disarm();
+            assert_eq!(session.revision(), "replacement");
+        }
+    }
+
+    #[test]
+    fn the_child_is_marked_as_a_server_run_session() {
+        let (home, session) = session_fixture();
+        let paths = Paths::from_home(home.path().into());
         let command = session.command(Path::new("/bin/true"), &[]).unwrap();
         let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
         // The marker names this session's directory; a nested run checks it (preflight).
@@ -2965,6 +3555,30 @@ mod tests {
         assert!(read_new_events(&log, &mut activity).is_err());
         // Missing before any event is no error.
         assert!(read_new_events(&log, &mut Activity::default()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unnamed_exit_stops_the_current_conversation() {
+        let root = tempfile::tempdir().unwrap();
+        let log = root.path().join("events");
+        for session_id in [Value::Null, json!("")] {
+            let end = json!({"event":"SessionEnd","session_id":session_id,"at":2});
+            std::fs::write(
+                &log,
+                format!(
+                    "{}\n{end}\n",
+                    json!({"event":"SessionStart","session_id":"s","at":1})
+                ),
+            )
+            .unwrap();
+            let mut activity = Activity::default();
+            read_new_events(&log, &mut activity).unwrap();
+            assert_eq!(
+                activity.idle.ended.map(|(intent, _)| intent),
+                Some(super::super::renew::SessionEnd::Stop)
+            );
+        }
     }
 
     #[cfg(unix)]

@@ -236,7 +236,7 @@ while not (home/'release').exists() and time.monotonic()<deadline:
         typed+=len(os.read(0,4096))
         (home/'typed-progress.next').write_text(str(typed))
         os.replace(home/'typed-progress.next',home/'typed-progress')
-    if mode in ('auth_recovery','auth_prompt','auth_resume_fails','auth_typing','auth_revoked','auth_expired','auth_login','resume_on_term','task','busy') and (home/'provider-probe').exists() and not probed:
+    if mode in ('auth_recovery','auth_prompt','auth_resume_fails','auth_typing','auth_revoked','auth_expired','auth_login','resume_on_term','task','busy','hold') and (home/'provider-probe').exists() and not probed:
         status=provider_status()
         if mode!='busy' or not first_launch:
             details={'auth_revoked':'OAuth token revoked','auth_expired':'401 OAuth access token has expired','auth_login':'Please run /login'}.get(mode)
@@ -1433,11 +1433,6 @@ fn auth_recovery_after_in_app_resume_keeps_the_live_conversation() {
     assert_eq!(runs[1]["token"], "token-2");
     assert_eq!(runs[1]["run"], runs[0]["run"]);
     assert_eq!(runs[1]["session"]["account_id"], ACCOUNT);
-    assert!(
-        f.journal()
-            .iter()
-            .any(|event| event["event"] == "restart_forced" && event["cause"] == "auth_recovery")
-    );
     let args = runs[1]["args"].as_array().unwrap();
     let resume = args.iter().position(|arg| arg == "--resume").unwrap();
     eprintln!(
@@ -1585,58 +1580,64 @@ fn a_revoked_idle_child_automatically_resumes_the_same_session_and_account() {
 }
 
 #[test]
-fn run_help_matches_auth_recovery_after_a_revoked_grant() {
-    let mut f = Fixture::with_restart_deadline(
-        "auth_recovery",
-        600_000,
-        false,
-        &["--model", "opus", "--resume", "s"],
-        None,
-    );
+fn rejected_grant_resumes_with_an_equal_or_shorter_lived_successor() {
+    for expiry_delta in [0, -60_000] {
+        let mut f = Fixture::with_restart_deadline(
+            "auth_recovery",
+            600_000,
+            false,
+            &["--resume", "s"],
+            None,
+        );
+        f.wait("quiet_window", "deferred");
+        let old_expiry = f.run()["session"]["expires_at"].as_i64().unwrap();
+        {
+            let mut server = f.state.lock().unwrap();
+            server.generation += 1;
+            server.expires_at = old_expiry + expiry_delta;
+        }
+        std::fs::write(f.home.path().join("provider-probe"), "").unwrap();
+        let runs = f.wait_recovered();
+        assert_eq!(runs[1]["session"]["expires_at"], old_expiry + expiry_delta);
+        assert_eq!(
+            runs[1]["session"]["account_id"],
+            runs[0]["session"]["account_id"]
+        );
+        f.finish_recovered();
+    }
+}
+
+#[test]
+fn blocked_auth_recovery_resumes_despite_a_recent_cron_fire() {
+    let mut f =
+        Fixture::with_restart_deadline("auth_recovery", 600_000, false, &["--resume", "s"], None);
     f.wait("quiet_window", "deferred");
     let first = f.run();
+    let fire = json!({"type":"user","sessionId":"s","wakeupSource":"schedule_wakeup",
+        "timestamp":chrono::Utc::now().to_rfc3339()});
+    let transcript = f.home.path().join("s.jsonl");
+    std::fs::write(&transcript, format!("{fire}\n")).unwrap();
+    private_write(
+        &f.directory().join("model-transcript.json"),
+        &json!({"path":transcript,"session_id":"s"}).to_string(),
+    );
+    f.wait("cron_cooldown", "deferred");
     f.revoke();
     std::fs::write(f.home.path().join("provider-probe"), "").unwrap();
-    let blocked = f.wait("quiet_window", "blocked");
-    assert_eq!(blocked["cause"], "auth_recovery");
-    assert_eq!(blocked["attention_required"], true);
-    let journal = f.journal();
-    let decision = journal
-        .iter()
-        .find(|row| {
-            row["cause"] == "auth_recovery"
-                && row["reason"] == "quiet_window"
-                && row["stage"] == "blocked"
-                && row["session_id"] == "s"
-        })
-        .expect("quiet-window decision for the failed session");
-    let failure = decision["auth_failed_at"].as_i64().unwrap();
-    assert!(failure < first["session"]["expires_at"].as_i64().unwrap());
-    assert_eq!(decision["held_revision"], "revision-1");
+    let runs = f.wait_recovered();
+    assert_eq!(runs[1]["run"], first["run"]);
+    assert_eq!(runs[1]["token"], "token-2");
     assert!(
         f.state
             .lock()
             .unwrap()
             .provider_requests
             .iter()
-            .any(|req| { req["status"] == 401 && req["revoked"] == true })
+            .any(|req| req["status"] == 401
+                && req["revoked"] == true
+                && req["at"].as_i64().unwrap() < first["session"]["expires_at"].as_i64().unwrap())
     );
-    f.finish();
-
-    let help = Command::new(assert_cmd::cargo::cargo_bin("claudectl"))
-        .args(["run", "--help"])
-        .env_clear()
-        .output()
-        .unwrap();
-    assert!(help.status.success());
-    let help = String::from_utf8(help.stdout).unwrap();
-    assert!(
-        !help.contains("Claude restarts immediately"),
-        "run help promises an immediate restart, but a revoked grant produced \
-         auth_recovery/quiet_window/blocked (attention_required=true, held={}, observed={})",
-        decision["held_revision"],
-        decision["current_revision"]
-    );
+    f.finish_recovered();
 }
 
 #[test]
@@ -1644,9 +1645,16 @@ fn auth_recovery_waits_for_a_running_turn_before_its_configured_deadline() {
     let mut f = Fixture::start("auth_recovery", 600_000, false);
     f.wait("quiet_window", "deferred");
     f.revoke();
-    std::fs::write(f.home.path().join("provider-probe"), "").unwrap();
-    f.wait("quiet_window", "blocked");
-    std::fs::write(f.home.path().join("submit"), "").unwrap();
+    // Deliver the rejected turn and the next prompt in one monitor sample.
+    use std::io::Write;
+    let failed = json!({"at":chrono::Utc::now().timestamp_millis(),"event":"StopFailure","session_id":"s","error":"authentication_failed"});
+    let prompt = json!({"at":chrono::Utc::now().timestamp_millis(),"event":"UserPromptSubmit","session_id":"s"});
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(f.directory().join("events"))
+        .unwrap()
+        .write_all(format!("{failed}\n{prompt}\n").as_bytes())
+        .unwrap();
     f.wait("running_turn", "blocked");
     assert_eq!(
         f.runs().len(),
@@ -1788,6 +1796,21 @@ fn a_corrupt_log_cannot_hide_a_later_revoked_token_failure() {
         f.wait_recovered();
         f.finish_recovered();
     }
+}
+
+#[test]
+fn an_external_child_sigterm_ends_a_blocked_run_with_143() {
+    let mut f = Fixture::start("hold", 600_000, false);
+    f.wait("explicit_hold", "deferred");
+    f.revoke();
+    std::fs::write(f.home.path().join("provider-probe"), "").unwrap();
+    let status = f.wait("explicit_hold", "blocked");
+    assert_eq!(status["cause"], "auth_recovery");
+    let pid = f.run()["pid"].as_i64().unwrap() as i32;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let output = f.child.take().unwrap().wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(143));
+    assert_eq!(f.runs().len(), 1);
 }
 
 #[test]
@@ -1966,7 +1989,13 @@ fn ordinary_restart_lock_contention_does_not_poison_admission() {
 
 #[test]
 fn a_busy_journal_does_not_drop_a_forced_restart_metric() {
-    let mut f = Fixture::start("auth_recovery", 600_000, false);
+    let mut f = Fixture::with_restart_deadline(
+        "auth_recovery",
+        600_000,
+        false,
+        &["--resume", "s"],
+        Some("0"),
+    );
     f.wait("quiet_window", "deferred");
     let journal = std::fs::OpenOptions::new()
         .read(true)
@@ -2075,9 +2104,10 @@ fn an_auth_recovery_preserves_terminal_foreground_for_the_same_session() {
 }
 
 #[test]
-fn terminal_input_defers_auth_recovery_until_its_configured_deadline() {
+fn recent_terminal_input_does_not_defer_blocked_auth_recovery() {
     use std::io::Write;
-    let mut f = Fixture::start("auth_typing", 600_000, true);
+    let mut f =
+        Fixture::with_restart_deadline("auth_typing", 600_000, true, &["--model", "opus"], None);
     f.wait("quiet_window", "deferred");
     f.child
         .as_mut()
@@ -2095,14 +2125,9 @@ fn terminal_input_defers_auth_recovery_until_its_configured_deadline() {
         f.home.path().join("typed-progress").exists(),
         "owned PTY must deliver input"
     );
-    let start = Instant::now();
     f.revoke();
     std::fs::write(f.home.path().join("provider-probe"), "").unwrap();
     let runs = f.wait_recovered();
-    assert!(
-        start.elapsed() < Duration::from_secs(4),
-        "recovery must proceed after the configured one-second deadline"
-    );
     assert!(
         runs.iter()
             .all(|run| run["tty"] == true && run["foreground"] == true)

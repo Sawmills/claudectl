@@ -63,6 +63,27 @@ pub(super) fn timing() -> Timing {
     }
 }
 
+/// A user or unknown exit takes precedence over a hook from our own shutdown.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum SessionEnd {
+    OwnedShutdown,
+    Stop,
+}
+
+impl SessionEnd {
+    fn session_id(record: &serde_json::Value) -> Option<&str> {
+        record["session_id"].as_str().filter(|id| !id.is_empty())
+    }
+
+    fn from_record(value: &serde_json::Value) -> Self {
+        if value["owned_shutdown"].as_bool() == Some(true) {
+            Self::OwnedShutdown
+        } else {
+            Self::Stop
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) enum Event {
     SessionStart(String),
@@ -81,7 +102,7 @@ pub(super) enum Event {
     AuthFailed,
     /// Claude ended the session (/exit, /clear, logout): it is shutting down unless a new
     /// session starts. It names the session that ended, when Claude gave one.
-    SessionEnd(Option<String>),
+    SessionEnd(Option<String>, SessionEnd),
 }
 
 /// One event per line: `{"at": <ms>, "event": "<hook event>", "session_id": "..",
@@ -112,7 +133,10 @@ pub(super) fn parse_events(text: &str) -> Vec<(i64, Event)> {
                 "StopFailure" => Event::Failed,
                 "Stop" => Event::Stop,
                 "Notification" if v["notification_type"] == "idle_prompt" => Event::IdlePrompt,
-                "SessionEnd" => Event::SessionEnd(v["session_id"].as_str().map(str::to_owned)),
+                "SessionEnd" => Event::SessionEnd(
+                    SessionEnd::session_id(&v).map(str::to_owned),
+                    SessionEnd::from_record(&v),
+                ),
                 _ => return None,
             };
             Some((at, event, session))
@@ -121,7 +145,7 @@ pub(super) fn parse_events(text: &str) -> Vec<(i64, Event)> {
         // A SessionEnd names the session that ended: it can arrive after the next one started
         // (/clear), so it never moves the current session.
         if let Some(session) = session
-            && !matches!(event, Event::SessionEnd(_))
+            && !matches!(event, Event::SessionEnd(..))
             && last.as_deref() != Some(session.as_str())
         {
             if !matches!(event, Event::SessionStart(_)) {
@@ -139,18 +163,35 @@ pub(super) struct Idle {
     /// The current session: the latest SessionStart, or a later hook event of another
     /// session (a fork).
     pub session: Option<String>,
+    /// Hook time of the transition into this conversation.
+    pub session_since: Option<i64>,
     /// Since when Claude waits for input; None while a turn runs.
     pub since: Option<i64>,
     /// The session and time of the latest turn that failed with `rate_limit`, until the
     /// next prompt or session.
     pub limited: Option<(String, i64)>,
-    /// When Claude ended its session with no new session since: Claude is exiting.
-    pub ended: Option<i64>,
+    /// Why the current conversation ended, until the next session starts.
+    pub ended: Option<(SessionEnd, i64)>,
+    /// A missing or damaged record can hide a conversation switch. A later empty
+    /// read cannot restore it. Only exits folded from intact history are known.
+    pub incomplete_history: bool,
+    pub verified_ends: std::collections::HashSet<(i64, String)>,
     /// The latest unresolved `authentication_failed`. A successful Stop clears it; a prompt,
     /// idle notification or other failure does not prove recovery. A different session starts clear.
     pub auth_failed: Option<i64>,
     /// Count metadata events, including idle notifications, without storing prompt text.
     pub observed_events: u64,
+}
+
+impl Idle {
+    fn exit_applies(&self, id: Option<&str>, at: Option<i64>) -> bool {
+        self.session.is_none()
+            || id.is_none_or(|id| {
+                Some(id) == self.session.as_deref()
+                    || self.incomplete_history
+                        && !at.is_some_and(|at| self.verified_ends.contains(&(at, id.to_owned())))
+            })
+    }
 }
 
 #[cfg(test)]
@@ -162,34 +203,59 @@ pub(super) fn idle_state(events: &[(i64, Event)]) -> Idle {
 
 /// Apply newly read events to the idle state (the monitor reads the log incrementally).
 pub(super) fn fold(idle: &mut Idle, events: &[(i64, Event)]) {
+    let mut source = None;
     for (at, event) in events {
         // Session is a synthetic parser transition, not another hook record.
         if !matches!(event, Event::Session(_)) {
             idle.observed_events = idle.observed_events.saturating_add(1);
         }
-        match event {
-            Event::SessionStart(session) => {
-                if idle.session.as_ref() != Some(session) {
-                    idle.auth_failed = None;
+        if let Event::SessionStart(id) | Event::Session(id) = event {
+            source = Some(id.as_str());
+        }
+        // Apply the source to each record. A delayed hook and a later real fork
+        // can have the same ID and arrive together in one read.
+        if let Some(id) = source
+            && !matches!(event, Event::SessionEnd(..))
+        {
+            if idle.session_since.is_some_and(|since| *at < since) {
+                continue;
+            }
+            let changed = idle.session.as_deref() != Some(id);
+            if changed || matches!(event, Event::SessionStart(_)) {
+                if idle
+                    .ended
+                    .is_some_and(|(intent, end)| intent == SessionEnd::Stop && *at <= end)
+                {
+                    continue;
                 }
-                idle.session = Some(session.clone());
+                if changed {
+                    idle.auth_failed = None;
+                    idle.session = Some(id.to_owned());
+                }
+                idle.session_since = Some(*at);
+                idle.ended = None;
+            }
+        }
+        match event {
+            Event::SessionStart(_) => {
                 idle.since = Some(*at);
                 idle.limited = None;
-                idle.ended = None;
             }
-            // The session goes on under another ID: Claude is not exiting.
-            Event::Session(session) => {
-                if idle.session.as_ref() != Some(session) {
-                    idle.auth_failed = None;
-                }
-                idle.session = Some(session.clone());
-                idle.ended = None;
-            }
+            Event::Session(_) => {}
             // Only the end of the current session (or of an unnamed one) means Claude is
             // exiting: after /clear, the old session's end can arrive after the new start.
-            Event::SessionEnd(ended) => {
-                if ended.is_none() || idle.session.is_none() || *ended == idle.session {
-                    idle.ended = Some(*at);
+            Event::SessionEnd(ended, intent) => {
+                if let Some(id) = ended {
+                    if !idle.incomplete_history {
+                        idle.verified_ends.insert((*at, id.clone()));
+                    }
+                    if idle.session_since.is_some_and(|since| *at < since) {
+                        continue;
+                    }
+                }
+                if idle.exit_applies(ended.as_deref(), Some(*at)) {
+                    let (previous, time) = idle.ended.unwrap_or((*intent, *at));
+                    idle.ended = Some((previous.max(*intent), time.max(*at)));
                 }
             }
             Event::Prompt => {
@@ -580,7 +646,7 @@ pub(super) fn decide(i: &Inputs) -> Decision {
     if i.server_revision == i.held_revision || !restart_needed(i) {
         return Decision::Keep;
     }
-    if !replacement_ready(i) || (!held_token_dead(i) && i.server_expires_at <= i.held_expires_at) {
+    if !replacement_ready(i) {
         return Decision::Wait("the new token does not outlive the held one");
     }
     match idle_gate(i) {
@@ -590,7 +656,24 @@ pub(super) fn decide(i: &Inputs) -> Decision {
 }
 
 pub(super) fn replacement_ready(i: &Inputs) -> bool {
-    i.server_revision != i.held_revision && i.server_expires_at > i.now
+    usable_successor(
+        (i.held_revision, i.held_expires_at),
+        (i.server_revision, i.server_expires_at),
+        i.idle.auth_failed.is_some(),
+        i.now,
+    )
+}
+
+/// A rejected grant has no remaining usable lifetime, regardless of its recorded expiry.
+pub(super) fn usable_successor(
+    (held_revision, held_expiry): (&str, i64),
+    (offered_revision, offered_expiry): (&str, i64),
+    rejected: bool,
+    now: i64,
+) -> bool {
+    held_revision != offered_revision
+        && offered_expiry > now
+        && (rejected || offered_expiry > held_expiry)
 }
 
 /// Normal renewals require idle admission. A dead token overrides workload delays and
@@ -694,11 +777,27 @@ fn publish_session_end_intent(
     dir: &std::path::Path,
     at: i64,
     session: Option<&str>,
-) -> anyhow::Result<()> {
-    atomic(
-        &dir.join(format!("session-end-intent.{}", std::process::id())),
-        &serde_json::json!({"at":at,"session_id":session}),
-    )
+    reason: Option<&str>,
+) -> anyhow::Result<SessionEnd> {
+    (|| {
+        let marker = dir.join(format!("session-end-intent.{}", std::process::id()));
+        let mut record = serde_json::json!({"at": at, "session_id": session});
+        // Even an input-blocked hook is a veto. Only promote the completed,
+        // non-user shutdown after it has observed our signal under the same lock.
+        atomic(&marker, &record)?;
+        #[cfg(unix)]
+        if reason == Some("other") {
+            let order = super::restart_gate::signal_order(dir, true)?;
+            if order.metadata()?.len() == 1 {
+                record["owned_shutdown"] = true.into();
+                atomic(&marker, &record)?;
+                return Ok(SessionEnd::OwnedShutdown);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = reason;
+        Ok(SessionEnd::Stop)
+    })()
     .inspect_err(|_| {
         let _ = atomic(
             &dir.join("session-end-error"),
@@ -711,15 +810,14 @@ fn publish_session_end_intent(
 /// Typed lifecycle intent survives blocked hook input, admission and post-exit drain.
 pub(super) fn session_end_intent(
     dir: &std::path::Path,
-    session: Option<&str>,
-) -> anyhow::Result<Option<i64>> {
+    idle: &Idle,
+) -> anyhow::Result<Option<SessionEnd>> {
+    // With an incomplete workload log, a different ID could be a conversation
+    // switch we missed. Ignore only exits we already folded for that other ID.
     match super::private_read(&dir.join("session-end-error")) {
         Ok(bytes) => {
             let failure: serde_json::Value = serde_json::from_slice(&bytes)?;
-            if !failure["session_id"]
-                .as_str()
-                .is_some_and(|id| Some(id) != session)
-            {
+            if idle.exit_applies(SessionEnd::session_id(&failure), failure["at"].as_i64()) {
                 anyhow::bail!("SessionEnd intent publication failed");
             }
         }
@@ -754,13 +852,16 @@ pub(super) fn session_end_intent(
         let at = value["at"]
             .as_i64()
             .ok_or_else(|| anyhow::anyhow!("SessionEnd intent time unavailable"))?;
-        if value["session_id"]
-            .as_str()
-            .is_some_and(|id| Some(id) != session)
+        if !idle.exit_applies(SessionEnd::session_id(&value), Some(at))
+            || entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("session-end-intent.done.")
+                && idle.session_since.is_some_and(|since| at < since)
         {
             continue;
         }
-        ended = Some(ended.map_or(at, |before: i64| before.min(at)));
+        ended = ended.max(Some(SessionEnd::from_record(&value)));
     }
     if ended.is_none() {
         // A readable directory can still refuse native exit-intent publication.
@@ -774,6 +875,10 @@ pub(super) fn session_end_intent(
 }
 
 pub(super) fn clear_session_end_intents(dir: &std::path::Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    let order = super::restart_gate::signal_order(dir, false)?;
+    #[cfg(unix)]
+    order.set_len(0)?;
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         if entry.file_name() == "session-end-error"
@@ -800,7 +905,7 @@ pub(super) fn hook_from(
     use std::io::Read;
     let dir = session_dir(sessions, dir)?;
     if session_end {
-        publish_session_end_intent(&dir, now, None)?;
+        publish_session_end_intent(&dir, now, None, None)?;
     }
     // Reading stdin may wait while the native client submits its hook payload.
     // Publish before that wait, as well as before either admission lock.
@@ -839,9 +944,16 @@ pub(super) fn record_hook(
             return Err(error.into());
         }
     };
-    if v["hook_event_name"] == "SessionEnd" {
-        publish_session_end_intent(&dir, now, v["session_id"].as_str())?;
-    }
+    let end = if v["hook_event_name"] == "SessionEnd" {
+        Some(publish_session_end_intent(
+            &dir,
+            now,
+            v["session_id"].as_str(),
+            v["reason"].as_str(),
+        )?)
+    } else {
+        None
+    };
     #[cfg(unix)]
     let _hook_admission = match super::restart_gate::hook_admission(&dir) {
         Ok(lock) => lock,
@@ -887,13 +999,16 @@ pub(super) fn record_hook(
         };
         serde_json::Value::from(known)
     });
-    let line = serde_json::json!({
+    let mut line = serde_json::json!({
         "at": now,
         "event": v["hook_event_name"],
         "session_id": v["session_id"],
         "notification_type": v["notification_type"],
         "error": error,
     });
+    if let Some(end) = end {
+        line["owned_shutdown"] = (end == SessionEnd::OwnedShutdown).into();
+    }
     if let Err(error) = record_model_transcript(&dir, &v) {
         mark_hook_error(&dir);
         let _ = std::fs::remove_file(&pending);
@@ -930,7 +1045,20 @@ pub(super) fn record_hook(
         return Err(error.into());
     }
     std::fs::remove_file(pending).ok();
-    std::fs::remove_file(dir.join(format!("session-end-intent.{}", std::process::id()))).ok();
+    if let Some(end) = end {
+        let pid = std::process::id();
+        let marker = dir.join(format!("session-end-intent.{pid}"));
+        if end == SessionEnd::Stop {
+            // Keep completed exits independently of the workload log until the next
+            // child starts. The timestamp scopes an exit across a later /resume.
+            std::fs::rename(
+                marker,
+                dir.join(format!("session-end-intent.done.{pid}.{now}")),
+            )?;
+        } else {
+            std::fs::remove_file(marker)?;
+        }
+    }
     #[cfg(unix)]
     {
         // Keep hook ordering while the nonblocking report runs outside the restart lock.
@@ -943,6 +1071,53 @@ pub(super) fn record_hook(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn an_exit_survives_later_idle_notifications_for_the_same_conversation() {
+        let mut idle = idle_state(&parse_events(
+            r#"{"at":1,"event":"SessionStart","session_id":"s"}
+{"at":2,"event":"SessionEnd","session_id":"s","owned_shutdown":false}"#,
+        ));
+        fold(
+            &mut idle,
+            &parse_events(
+                r#"{"at":3,"event":"Notification","session_id":"s","notification_type":"idle_prompt"}"#,
+            ),
+        );
+        assert_eq!(idle.ended.map(|(intent, _)| intent), Some(SessionEnd::Stop));
+    }
+
+    #[test]
+    fn a_delayed_end_from_an_earlier_visit_to_the_same_conversation_is_stale() {
+        let idle = idle_state(&parse_events(
+            r#"{"at":1,"event":"SessionStart","session_id":"a"}
+{"at":20,"event":"SessionStart","session_id":"b"}
+{"at":30,"event":"SessionStart","session_id":"a"}
+{"at":10,"event":"SessionEnd","session_id":"a","reason":"resume"}"#,
+        ));
+        assert_eq!(idle.session.as_deref(), Some("a"));
+        assert_eq!(idle.ended, None);
+    }
+
+    #[test]
+    fn a_delayed_event_from_an_old_session_cannot_supersede_a_user_exit() {
+        let idle = idle_state(&parse_events(
+            r#"{"at":20,"event":"SessionStart","session_id":"b"}
+{"at":30,"event":"SessionEnd","session_id":"b"}
+{"at":10,"event":"Notification","session_id":"a","notification_type":"idle_prompt"}"#,
+        ));
+        assert_eq!(idle.session.as_deref(), Some("b"));
+        assert_eq!(idle.ended.map(|(intent, _)| intent), Some(SessionEnd::Stop));
+        let mut one_batch = idle.clone();
+        let mut incremental = idle;
+        let delayed = r#"{"at":10,"event":"Stop","session_id":"a"}"#;
+        let fork = r#"{"at":40,"event":"UserPromptSubmit","session_id":"a"}"#;
+        fold(&mut one_batch, &parse_events(&format!("{delayed}\n{fork}")));
+        fold(&mut incremental, &parse_events(delayed));
+        fold(&mut incremental, &parse_events(fork));
+        assert_eq!(one_batch, incremental);
+        assert_eq!(one_batch.session.as_deref(), Some("a"));
+    }
+
+    #[test]
     fn an_ended_session_is_never_restarted_until_a_new_one_starts() {
         // /exit fires SessionEnd, then Claude shuts down: never a restart (CX-0119).
         let text = [
@@ -952,14 +1127,17 @@ mod tests {
         ]
         .join("\n");
         let ended = idle_state(&parse_events(&text));
-        assert_eq!(ended.ended, Some(3));
+        assert_eq!(
+            ended.ended.map(|(intent, _)| intent),
+            Some(SessionEnd::Stop)
+        );
         let mut i = inputs(&ended);
         i.now = 10_000_000;
         assert!(matches!(decide(&i), Decision::Wait(_)));
         // /clear ends the session and starts a new one: that one may follow a new token.
         let cleared = [
             (1, Event::SessionStart("s".into())),
-            (3, Event::SessionEnd(Some("s".into()))),
+            (3, Event::SessionEnd(Some("s".into()), SessionEnd::Stop)),
             (4, Event::SessionStart("t".into())),
         ];
         assert_eq!(idle_state(&cleared).ended, None);
@@ -1191,11 +1369,13 @@ mod tests {
             idle_state(&busy),
             Idle {
                 session: Some("a".into()),
+                session_since: Some(1),
                 since: None,
                 limited: None,
                 ended: None,
                 auth_failed: None,
                 observed_events: 2,
+                ..Default::default()
             }
         );
         let idle = [(1, SessionStart("a".into())), (2, Prompt), (3, Stop)];
@@ -1203,11 +1383,13 @@ mod tests {
             idle_state(&idle),
             Idle {
                 session: Some("a".into()),
+                session_since: Some(1),
                 since: Some(3),
                 limited: None,
                 ended: None,
                 auth_failed: None,
                 observed_events: 3,
+                ..Default::default()
             }
         );
         // A new session (/clear, /resume) replaces the old one and starts idle.
@@ -1220,11 +1402,13 @@ mod tests {
             idle_state(&switched),
             Idle {
                 session: Some("b".into()),
+                session_since: Some(5),
                 since: Some(5),
                 limited: None,
                 ended: None,
                 auth_failed: None,
                 observed_events: 3,
+                ..Default::default()
             }
         );
         // idle_prompt keeps the earlier idle start.
@@ -1316,11 +1500,13 @@ mod tests {
             idle_state(&events),
             Idle {
                 session: Some("s".into()),
+                session_since: Some(1),
                 since: Some(3),
                 limited: None,
                 ended: None,
                 auth_failed: None,
                 observed_events: 3,
+                ..Default::default()
             }
         );
     }
@@ -1330,10 +1516,7 @@ mod tests {
         let idle = Idle {
             session: Some("s".into()),
             since: Some(10_000_000 - IDLE_AFTER_STOP_MS),
-            limited: None,
-            ended: None,
-            auth_failed: None,
-            observed_events: 0,
+            ..Default::default()
         };
         assert_eq!(decide(&inputs(&idle)), Decision::Restart);
         // Same revision: the held token is still the live one.
@@ -1348,19 +1531,13 @@ mod tests {
         let busy = Idle {
             session: Some("s".into()),
             since: None,
-            limited: None,
-            ended: None,
-            auth_failed: None,
-            observed_events: 0,
+            ..Default::default()
         };
         assert!(matches!(decide(&inputs(&busy)), Decision::Wait(_)));
         let recent = Idle {
             session: Some("s".into()),
             since: Some(10_000_000 - 1_000),
-            limited: None,
-            ended: None,
-            auth_failed: None,
-            observed_events: 0,
+            ..Default::default()
         };
         assert!(matches!(decide(&inputs(&recent)), Decision::Wait(_)));
         let mut typing = inputs(&idle);
@@ -1369,10 +1546,7 @@ mod tests {
         let nosession = Idle {
             session: None,
             since: Some(0),
-            limited: None,
-            ended: None,
-            auth_failed: None,
-            observed_events: 0,
+            ..Default::default()
         };
         assert!(matches!(decide(&inputs(&nosession)), Decision::Wait(_)));
         let mut budget = inputs(&idle);
@@ -1410,10 +1584,7 @@ mod tests {
         let idle = Idle {
             session: Some("s".into()),
             since: Some(10_000_000 - 1_000),
-            limited: None,
-            ended: None,
-            auth_failed: None,
-            observed_events: 0,
+            ..Default::default()
         };
         let mut expired = inputs(&idle);
         expired.held_expires_at = expired.now - 1;
@@ -1423,10 +1594,7 @@ mod tests {
         let busy = Idle {
             session: Some("s".into()),
             since: None,
-            limited: None,
-            ended: None,
-            auth_failed: None,
-            observed_events: 0,
+            ..Default::default()
         };
         let mut running = inputs(&busy);
         running.held_expires_at = running.now - 1;
@@ -1579,10 +1747,7 @@ mod tests {
         let idle = Idle {
             session: Some("s".into()),
             since: Some(0),
-            limited: None,
-            ended: None,
-            auth_failed: None,
-            observed_events: 0,
+            ..Default::default()
         };
         let mut older = inputs(&idle);
         older.server_expires_at = older.held_expires_at;
@@ -1687,16 +1852,21 @@ mod tests {
             }
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while session_end_intent(&dir, Some("s")).unwrap().is_none()
-            && std::time::Instant::now() < deadline
-        {
+        let intent = |id: &str, since| {
+            session_end_intent(
+                &dir,
+                &Idle {
+                    session: Some(id.to_owned()),
+                    session_since: since,
+                    ..Default::default()
+                },
+            )
+        };
+        while intent("s", None).unwrap().is_none() && std::time::Instant::now() < deadline {
             std::thread::yield_now();
         }
-        assert_eq!(session_end_intent(&dir, Some("s")).unwrap(), Some(42));
-        assert_eq!(
-            session_end_intent(&dir, Some("another-session")).unwrap(),
-            None
-        );
+        assert_eq!(intent("s", None).unwrap(), Some(SessionEnd::Stop));
+        assert_eq!(intent("another-session", None).unwrap(), None);
         let (mut child, mut gate, idle) = idle_hook_gate(root.path(), &dir);
         assert!(!gate.check(
             &idle,
@@ -1705,7 +1875,8 @@ mod tests {
         ));
         drop(lock);
         worker.join().unwrap().unwrap();
-        assert_eq!(session_end_intent(&dir, Some("s")).unwrap(), None);
+        assert_eq!(intent("s", None).unwrap(), Some(SessionEnd::Stop));
+        assert_eq!(intent("s", Some(43)).unwrap(), None);
         drop(child.stdin.take());
         child.wait().unwrap();
     }

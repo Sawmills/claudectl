@@ -51,7 +51,7 @@ Next: claudectl run work
 - **Keep refresh credentials off laptops.** The `claudectl-server` account server holds AES-GCM encrypted refresh grants in PostgreSQL HA or file storage; enrolled machines receive access tokens only.
 - **No accidental extra-usage bills.** Automatic selection excludes accounts with 5% or less weekly headroom, accounts with extra usage enabled, and any account whose billing state is unknown.
 - **Plain `claude`, intact `~/.claude`.** A lightweight PATH shim routes plain `claude` through your default server account while preserving your local conversations, skills, hooks, memory, and folder trust byte-for-byte.
-- **Bounded, quiet session recovery.** Token renewal, authentication recovery, and account failover wait for active turns, post-cron cooldowns, and explicit `claudectl hold` locks, then resume with the last assistant `/model` ID preserved.
+- **Session recovery.** After an authentication failure, an idle session can resume on the same account with a fresh token even after recent typing or a cron fire. Explicit `claudectl hold` locks protect every restart. The resumed session keeps its last assistant `/model` ID.
 
 ## Operating Modes
 
@@ -160,8 +160,8 @@ Automatic `use` and `run` choose an eligible account by earliest weekly reset, t
 <details>
 <summary>Session restart, renewal, failover, and hold semantics</summary>
 
-- **Authentication recovery** triggers only on that session's own authentication failure; **token expiry** follows renewal. Both wait for running turns and quiet, up to ten minutes by default (`CLAUDECTL_RESTART_MAX_WAIT_SECS`), before forcing a restart on the same server account when a replacement token is available.
-- **Post-cron cooldown:** Every automatic restart waits two minutes after the session's latest observed cron fire (`CLAUDECTL_RESTART_CRON_COOLDOWN_SECS`).
+- **Authentication recovery** requires that session's own authentication failure and a replacement token. It skips the quiet window and post-cron cooldown. A running turn can defer recovery for up to ten minutes by default (`CLAUDECTL_RESTART_MAX_WAIT_SECS`). Token expiry follows renewal.
+- **Renewal and failover** wait two minutes after the session's latest observed cron fire (`CLAUDECTL_RESTART_CRON_COOLDOWN_SECS`).
 - **Renewal window:** Ordinary token renewals become eligible only within five minutes of token expiry and retain workload and quiet admission. A new revision alone never triggers a restart.
 - **Account failover** requires ten continuous minutes of observed quiet (a confirmed full weekly window skips turn and observed-quiet delays while keeping workload, hold, and terminal-input checks).
 - **Production holds:** Run `claudectl hold start --reason "ticket and step"` inside a supervised run (verify exit status 0) to block every automatic restart (including auth recovery and token expiry) until you run `claudectl hold end`. Stale holds are never cleared automatically.
@@ -256,7 +256,7 @@ flowchart LR
 | `CLAUDECTL_SHIM=off`                               | Bypass the PATH shim and invoke real `claude` directly             |
 | `CLAUDECTL_SERVICE_TOKEN` / `CLAUDECTL_SERVER_URL` | Unattended service-account credentials for headless jobs           |
 | `CLAUDECTL_RESTART_MAX_WAIT_SECS`                  | Maximum wait before forced auth/renewal restart (default `600`)    |
-| `CLAUDECTL_RESTART_CRON_COOLDOWN_SECS`             | Cooldown after observed cron fire before restart (default `120`)   |
+| `CLAUDECTL_RESTART_CRON_COOLDOWN_SECS`             | Post-cron cooldown for renewal and failover (default `120`)        |
 | `NO_COLOR`                                         | Any non-empty value disables ANSI colors in terminal tables        |
 
 </details>
