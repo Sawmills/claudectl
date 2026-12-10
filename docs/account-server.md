@@ -285,8 +285,9 @@ forced signaling and relaunch. It records one recovery failure while the uncerta
 Forced restarts can discard a running turn, background task or draft input. An explicit
 session exit or SIGTERM to the wrapper ends supervision. Before a replacement runs,
 the wrapper registers its process group so it can receive a stop. Resumption requires
-a recorded session ID. Failed recovery attempts are counted and retried at the existing
-thirty-second interval. There is no hourly cap on authentication recovery or eligible deadline renewals.
+a recorded session ID. If the replacement token expires while Claude saves, the wrapper
+requests the current token for the same account. It retries failed observations every
+thirty seconds. There is no hourly cap on authentication recovery or eligible deadline renewals.
 
 **Residual race:** command hooks cannot acknowledge that all input sources are closed and
 every submitted prompt is safe to hand over. Hooks publish pending intent before reading

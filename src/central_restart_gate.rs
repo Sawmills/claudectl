@@ -317,19 +317,22 @@ impl RecoveryAttempt {
     pub(super) fn disarm(&mut self) {
         self.stage = None;
     }
+    pub(super) fn record_failure(&self, stage: RecoveryFailure) {
+        recovery_failed(
+            &self.home,
+            &self.directory,
+            Some(&self.session),
+            self.cause,
+            stage,
+            self.revisions.clone(),
+        );
+    }
 }
 
 impl Drop for RecoveryAttempt {
     fn drop(&mut self) {
         if let Some(stage) = self.stage {
-            recovery_failed(
-                &self.home,
-                &self.directory,
-                Some(&self.session),
-                self.cause,
-                stage,
-                self.revisions.clone(),
-            );
+            self.record_failure(stage);
         }
     }
 }
@@ -485,6 +488,7 @@ pub(super) struct Gate {
     state: RestartState,
     last_hold_notice: Option<(i64, String, Instant)>,
     exit_intent_failed: bool,
+    signal_order_failed: bool,
     revisions: Revisions,
     auth_wait: Option<(String, Instant)>,
     auth_ready: bool,
@@ -529,6 +533,7 @@ impl Gate {
             state: RestartState::Watching,
             last_hold_notice: None,
             exit_intent_failed: false,
+            signal_order_failed: false,
             revisions: Revisions::default(),
             auth_wait: None,
             auth_ready: false,
@@ -646,17 +651,28 @@ impl Gate {
         );
     }
 
-    pub(super) fn exit_intent_unknown(
-        &mut self,
-        idle: &super::renew::Idle,
-        cause: Cause,
-        expires_at: i64,
-    ) {
+    fn exit_intent_unknown(&mut self, idle: &super::renew::Idle, cause: Cause, expires_at: i64) {
         if !self.exit_intent_failed {
             self.failed(idle, cause, RecoveryFailure::SessionEndIntent);
             self.exit_intent_failed = true;
         }
         self.record(Some(Reason::ExitIntentUnknown), idle, cause, expires_at);
+    }
+
+    pub(super) fn signal_order_health(
+        &mut self,
+        usable: bool,
+        idle: &super::renew::Idle,
+        cause: Cause,
+        expires_at: i64,
+    ) {
+        if !usable {
+            if !self.signal_order_failed {
+                self.failed(idle, cause, RecoveryFailure::SessionEndIntent);
+            }
+            self.record(Some(Reason::ExitIntentUnknown), idle, cause, expires_at);
+        }
+        self.signal_order_failed = !usable;
     }
 
     pub(super) fn signalled(&mut self, cause: Cause, session: Option<&str>) {
@@ -819,7 +835,7 @@ impl Gate {
         self.state = self
             .state
             .transition(RestartEvent::Tick(observed_at, self.max_wait));
-        match super::renew::session_end_intent(&self.directory, idle.session.as_deref()) {
+        match super::renew::session_end_intent(&self.directory, idle, None) {
             Ok(Some(_)) => {
                 self.exit_intent_failed = false;
                 return false;

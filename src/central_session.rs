@@ -142,9 +142,8 @@ impl Session {
         self.renewal = state.into();
         self.write()
     }
-    /// Recheck the same-account successor after the old child has stopped.
-    fn renew(&mut self, access: Access, rejected: bool) -> Result<()> {
-        validate(&self.account, &access)?;
+    fn check_successor(&self, access: &Access, rejected: bool) -> Result<()> {
+        validate(&self.account, access)?;
         if !super::renew::usable_successor(
             (&self.current.revision, self.current.expires_at),
             (&access.revision, access.expires_at),
@@ -153,8 +152,43 @@ impl Session {
         ) {
             bail!("the new token is not a usable replacement for the held grant");
         }
+        Ok(())
+    }
+    /// A short-lived successor may expire while the old child saves. Observe this
+    /// account again using the ordinary retry interval, with the terminal interruptible.
+    #[cfg(unix)]
+    fn renew_after_stop(
+        &mut self,
+        mut access: Access,
+        rejected: bool,
+        mut observe: impl FnMut(&str) -> Result<Access>,
+        attempt: &mut super::restart_gate::RecoveryAttempt,
+    ) -> Result<Option<i32>> {
+        use super::restart_gate::RecoveryFailure;
+        let mut next_observation = Instant::now();
+        while access.expires_at <= now() {
+            if let Some(signal) = exec::signals::stop_request() {
+                attempt.disarm();
+                return Ok(Some(signal));
+            }
+            let remaining = next_observation.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                std::thread::sleep(remaining.min(Duration::from_millis(100)));
+                continue;
+            }
+            match observe(&self.account.account_id) {
+                Ok(fresh) if self.check_successor(&fresh, rejected).is_ok() => access = fresh,
+                Ok(_) => attempt.record_failure(RecoveryFailure::UnusableReplacement),
+                Err(_) => attempt.record_failure(RecoveryFailure::Observe),
+            }
+            let timing = super::renew::timing();
+            next_observation = Instant::now()
+                + Duration::from_millis((timing.retry_ms as u64).max(timing.tick_ms));
+        }
+        self.check_successor(&access, rejected)?;
         self.current = access;
-        self.write()
+        self.write()?;
+        Ok(None)
     }
     pub(super) fn revision(&self) -> &str {
         &self.current.revision
@@ -541,24 +575,24 @@ struct Outcome {
 #[cfg(unix)]
 impl Outcome {
     fn restart_after_teardown(&mut self, directory: &Path) -> Result<bool> {
-        loop {
-            let session = self.activity.idle.session.clone();
-            // Each hook publishes its intent before appending the event and removing
-            // its marker. Read in that order so a completed exit cannot fall between reads.
-            let pending = super::renew::session_end_intent(directory, session.as_deref())?;
-            read_new_events(&directory.join("events"), &mut self.activity)?;
-            if self.activity.idle.session != session {
-                continue; // Check pending exits for the newly observed conversation.
-            }
-            if pending.max(self.activity.idle.ended) == Some(super::renew::SessionEnd::Stop) {
-                return Ok(false);
-            }
-            self.restart = self
-                .restart
-                .take()
-                .and_then(|restart| restart.with_current_session(session.as_deref()));
-            return Ok(self.restart.is_some());
+        // All descendants have stopped. Salvage the last conversation even from a
+        // damaged workload log. Native exit intent has its own durable record.
+        let incomplete = read_new_events(&directory.join("events"), &mut self.activity).is_err();
+        let idle = &self.activity.idle;
+        let pending = super::renew::session_end_intent(
+            directory,
+            idle,
+            incomplete.then_some(&self.activity.observed_ends),
+        )?;
+        if pending.max(idle.ended.map(|(intent, _)| intent)) == Some(super::renew::SessionEnd::Stop)
+        {
+            return Ok(false);
         }
+        self.restart = self
+            .restart
+            .take()
+            .and_then(|restart| restart.with_current_session(idle.session.as_deref()));
+        Ok(self.restart.is_some())
     }
 }
 
@@ -650,6 +684,11 @@ fn read_new_events(path: &Path, activity: &mut Activity) -> std::io::Result<()> 
     activity.offset += consumed as u64;
     if !valid_records.is_empty() {
         let events = super::renew::parse_events(&valid_records);
+        for (at, event) in &events {
+            if let super::renew::Event::SessionEnd(Some(id), _) = event {
+                activity.observed_ends.insert((*at, id.clone()));
+            }
+        }
         activity.seen_start |= events
             .iter()
             .any(|(_, e)| matches!(e, super::renew::Event::SessionStart(_)));
@@ -688,6 +727,7 @@ struct Activity {
     idle: super::renew::Idle,
     seen_start: bool,
     successful_stops: u64,
+    observed_ends: std::collections::HashSet<(i64, String)>,
 }
 #[cfg(unix)]
 impl Monitor {
@@ -1131,25 +1171,12 @@ impl Monitor {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let exit_intent =
-            super::renew::session_end_intent(&self.directory, activity.idle.session.as_deref());
-        if exit_intent.is_err()
-            && let Some(restart) = &sent
-        {
-            gate.exit_intent_unknown(&activity.idle, restart.cause, self.held_expires_at);
-        }
-        let may_resume = exit_intent
-            .is_ok_and(|intent| intent.max(activity.idle.ended) != Some(renew::SessionEnd::Stop));
         if let Err(error) = self.check_crons(true) {
             cron_log_error = Some(format!("could not record cron recovery: {error:#}"));
         }
-        outcome.restart = sent
-            .filter(|_| may_resume && exec::signals::stop_request().is_none())
-            .and_then(|restart| {
-                // An in-flight /resume hook can finish while the child stops. The exit
-                // intent above was checked for this final observed conversation.
-                restart.with_current_session(activity.idle.session.as_deref())
-            });
+        // A pending SessionEnd can still identify this as our shutdown during teardown.
+        // The wrapper makes the exit-intent decision after the process group has stopped.
+        outcome.restart = sent.filter(|_| exec::signals::stop_request().is_none());
         outcome.activity = activity;
         outcome.notice = match (pending.notice.take(), cron_log_error) {
             (Some(notice), Some(error)) => Some(format!("{notice}\n{error}")),
@@ -1215,7 +1242,7 @@ impl Monitor {
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
             {
-                gate.exit_intent_unknown(&activity.idle, cause, self.held_expires_at);
+                gate.signal_order_health(false, &activity.idle, cause, self.held_expires_at);
             }
         })?;
         let mut status = self.status.clone();
@@ -1248,12 +1275,15 @@ impl Monitor {
             // Keep watching a live, cancelled leader through its save grace.
             return if exited { Ok(None) } else { Err(()) };
         }
-        if order.set_len(1).is_err() {
-            gate.exit_intent_unknown(&activity.idle, cause, self.held_expires_at);
+        let marked = order.set_len(1).is_ok();
+        gate.signal_order_health(marked, &activity.idle, cause, self.held_expires_at);
+        if !marked {
+            let _ = atomic(&self.directory.join("session.json"), &self.status);
             return Err(());
         }
         if unsafe { libc::kill(self.pid as i32, libc::SIGTERM) } != 0 {
             let _ = order.set_len(0);
+            let _ = atomic(&self.directory.join("session.json"), &self.status);
             gate.failed(
                 &activity.idle,
                 cause,
@@ -1681,7 +1711,16 @@ pub fn run(
                     super::failover::prompted_resume(args, &session_id, super::renew::CRON_NOTE)
                         .context("building renewal arguments")?
                 };
-                session.renew(access, cause == super::restart_gate::Cause::AuthRecovery)?;
+                if let Some(signal) = session.renew_after_stop(
+                    access,
+                    cause == super::restart_gate::Cause::AuthRecovery,
+                    |id| client.observe(id),
+                    relaunch
+                        .as_mut()
+                        .expect("owned restart has a recovery attempt"),
+                )? {
+                    return Ok(128 + signal);
+                }
                 restarts.push(now());
                 eprintln!("claudectl: server token renewed; resuming session {session_id}");
                 false
@@ -2760,6 +2799,15 @@ if os.read(int(sys.argv[3]), 1) == b"G":
             // A user stops the wrapper after its own TERM, before it drains the child.
             assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
         }
+        if scenario == "late-hook-exit" {
+            // The native hook starts before the leader exits, then reads its reason
+            // and finishes during group teardown.
+            atomic(
+                &directory.join(format!("session-end-intent.{}", std::process::id())),
+                &json!({"at":now(),"session_id":null}),
+            )
+            .unwrap();
+        }
         stop.send(()).unwrap();
         let mut outcome = watcher.join().unwrap();
         finished.store(true, Ordering::SeqCst);
@@ -2798,8 +2846,20 @@ if os.read(int(sys.argv[3]), 1) == b"G":
             assert!(!outcome.restart_after_teardown(&directory).unwrap());
             std::fs::remove_file(pending).unwrap();
 
-            // Once the hook completes, only the event log retains the user's exit.
-            record("SessionEnd", "next", "prompt_input_exit");
+            let events = directory.join("events");
+            let saved = directory.join("saved-events");
+            std::fs::rename(&events, &saved).unwrap();
+            assert!(
+                outcome.restart_after_teardown(&directory).unwrap(),
+                "an unavailable workload log must not strand a known session"
+            );
+            std::fs::rename(&saved, &events).unwrap();
+            // The final log can disappear before we read either the conversation
+            // switch or its explicit exit. The exit still belongs to this child.
+            record("SessionStart", "last", "resume");
+            record("SessionEnd", "last", "prompt_input_exit");
+            std::fs::remove_file(&events).unwrap();
+
             assert!(
                 !outcome.restart_after_teardown(&directory).unwrap(),
                 "exit arrived during descendant teardown"
@@ -2808,7 +2868,7 @@ if os.read(int(sys.argv[3]), 1) == b"G":
         }
         if let Some((reason, _)) = hook_exit {
             assert_eq!(
-                outcome.restart.is_some(),
+                outcome.restart_after_teardown(&directory).unwrap(),
                 reason == "other",
                 "SessionEnd {reason}"
             );
@@ -2844,6 +2904,62 @@ if os.read(int(sys.argv[3]), 1) == b"G":
         assert!(
             !journal.contains("synthetic-only"),
             "token bytes leaked into diagnostics"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_persistently_unavailable_signal_lock_counts_one_failure() {
+        let (_home, mut child, monitor, mut activity) = admission_fixture();
+        let mut gate = super::super::restart_gate::Gate::new(
+            &monitor.paths.home,
+            &monitor.directory,
+            monitor.pid,
+            &monitor.account.alias,
+        );
+        let cause = super::super::restart_gate::Cause::Renewal;
+        gate.request_at(
+            cause,
+            Instant::now() - Duration::from_secs(600),
+            monitor.held_expires_at,
+        );
+        let lock = monitor.directory.join("restart-signal.lock");
+        std::fs::create_dir(&lock).unwrap();
+        for _ in 0..3 {
+            assert!(
+                monitor
+                    .stop_for_restart(
+                        &mut activity,
+                        &mut gate,
+                        &super::super::renew::timing(),
+                        cause
+                    )
+                    .is_err()
+            );
+        }
+        assert!(child.0.try_wait().unwrap().is_none());
+        let records =
+            std::fs::read_to_string(root(&monitor.paths).join("restart-decisions.jsonl")).unwrap();
+        assert_eq!(
+            records
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|row| row["event"] == "recovery_failed"
+                    && row["reason"] == "session_end_intent")
+                .count(),
+            1
+        );
+        std::fs::remove_dir(lock).unwrap();
+        assert!(
+            monitor
+                .stop_for_restart(
+                    &mut activity,
+                    &mut gate,
+                    &super::super::renew::timing(),
+                    cause
+                )
+                .unwrap()
+                .is_some()
         );
     }
 
@@ -3220,6 +3336,45 @@ if os.read(int(sys.argv[3]), 1) == b"G":
         (home, session)
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn reobserves_the_same_account_when_the_successor_expires_during_teardown() {
+        let (_home, mut session) = session_fixture();
+        let mut expired = session.current.clone();
+        expired.revision = "admitted".into();
+        expired.expires_at = now() - 1;
+        let mut current = session.current.clone();
+        current.revision = "fresh".into();
+        let account = session.account.account_id.clone();
+        let mut attempt = super::super::restart_gate::RecoveryAttempt::new(
+            &session.home,
+            session.directory(),
+            "s",
+            super::super::restart_gate::Cause::AuthRecovery,
+            Default::default(),
+        );
+        let mut supplied = Some(current);
+        assert_eq!(
+            session
+                .renew_after_stop(
+                    expired,
+                    true,
+                    |id| {
+                        assert_eq!(id, account);
+                        Ok(supplied
+                            .take()
+                            .expect("one observation of the same account"))
+                    },
+                    &mut attempt
+                )
+                .unwrap(),
+            None
+        );
+        attempt.disarm();
+        assert_eq!(session.revision(), "fresh");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn adopts_a_replacement_for_a_rejected_grant_with_equal_or_shorter_lifetime() {
         for lifetime_delta in [0, -60_000] {
@@ -3227,8 +3382,26 @@ if os.read(int(sys.argv[3]), 1) == b"G":
             let mut replacement = session.current.clone();
             replacement.revision = "replacement".into();
             replacement.expires_at += lifetime_delta;
-            assert!(session.renew(replacement.clone(), false).is_err());
-            session.renew(replacement, true).unwrap();
+            assert!(session.check_successor(&replacement, false).is_err());
+            let mut attempt = super::super::restart_gate::RecoveryAttempt::new(
+                &session.home,
+                session.directory(),
+                "s",
+                super::super::restart_gate::Cause::AuthRecovery,
+                Default::default(),
+            );
+            assert_eq!(
+                session
+                    .renew_after_stop(
+                        replacement,
+                        true,
+                        |_| unreachable!("unexpired successor"),
+                        &mut attempt
+                    )
+                    .unwrap(),
+                None
+            );
+            attempt.disarm();
             assert_eq!(session.revision(), "replacement");
         }
     }
@@ -3334,7 +3507,7 @@ if os.read(int(sys.argv[3]), 1) == b"G":
             let mut activity = Activity::default();
             read_new_events(&log, &mut activity).unwrap();
             assert_eq!(
-                activity.idle.ended,
+                activity.idle.ended.map(|(intent, _)| intent),
                 Some(super::super::renew::SessionEnd::Stop)
             );
         }
