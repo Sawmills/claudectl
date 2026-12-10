@@ -4,3 +4,8 @@ self-hosted-runner:
     - namespace-profile-sawmills-runner
     - namespace-profile-sawmills-runner-arm64
     - namespace-profile-fleet-small
+paths:
+  .github/workflows/server-image.yml:
+    ignore:
+      # GitHub supports queue: max. actionlint 1.7.7 predates this concurrency key.
+      - '^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'

@@ -48,16 +48,19 @@ Each step needs the one before it. Stop at the first failure.
    removes the old staging manifest wiring. Its rollout and scrape readback remain separate
    operator gates; this documentation change does not authorize deleting an existing SSM parameter.
 
-3. **Image.** Merge Sawmills/claudectl. The Server image workflow prints
-   `Deploy after review: <image>@sha256:...`. Pin that digest in
-   `deploy/k8s/overlays/staging/kustomization.yaml` (`images[0].digest`), and put the Google
-   client ID into `overlays/staging/sso.yaml`. Merge that change.
+3. **Image.** The Server image workflow publishes a multi-architecture manifest on
+   pushes to main and opens or updates a PR to pin its digest in
+   `deploy/k8s/overlays/staging/kustomization.yaml`. GitHub can merge the pin
+   once its required checks pass. The run summary shows the digest, and the `server-image`
+   artifact contains the complete image reference for a manual pin. Configure the Google
+   client ID in `overlays/staging/sso.yaml` before the first sync.
 
    **Client first when the sign-in page changes.** A server image that sends a new Claude
    sign-in URL (for example the Claude Code 2.1.295 flow on `claude.com/cai/oauth/authorize`)
    needs claudectl 0.1.18 or later on every machine that logs in or renews: older clients
-   refuse the new URL before the browser opens. Release the client, upgrade the machines
-   (`brew upgrade claudectl`; check `claudectl --version`), and only then pin the image.
+   refuse the new URL before the browser opens. Release the compatible client and upgrade
+   the machines with `brew upgrade claudectl`. Verify `claudectl --version` before merging
+   the server change that triggers the staging pin.
 
 4. **Argo CD.** Merge the argocd-deploy application. The sync runs the PreSync migration Job
    first, then two server replicas. Check:
