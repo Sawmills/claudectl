@@ -112,20 +112,23 @@ impl Profile {
             }
             _ => {}
         }
-        let linked = self.read_credentials().is_ok_and(|saved| {
+        if !self.shares_credentials(credentials) {
+            bail!(
+                "The live login may hold the only current credentials for this workspace. Save it with claudectl save <distinct-alias> before switching."
+            );
+        }
+        Ok(true)
+    }
+
+    pub fn shares_credentials(&self, credentials: &CredentialsFile) -> bool {
+        self.read_credentials().is_ok_and(|saved| {
             let saved = saved.claude_ai_oauth;
             let live = &credentials.claude_ai_oauth;
             (!saved.access_token.is_empty() && saved.access_token == live.access_token)
                 || saved.refresh_token.as_deref().is_some_and(|token| {
                     !token.is_empty() && Some(token) == live.refresh_token.as_deref()
                 })
-        });
-        if !linked {
-            bail!(
-                "The live login may hold the only current credentials for this workspace. Save it with claudectl save <distinct-alias> before switching."
-            );
-        }
-        Ok(true)
+        })
     }
 
     fn ensure_local(&self) -> Result<()> {
@@ -336,19 +339,33 @@ pub fn switch_to(store: &AuthStore, paths: &Paths, alias: &str) -> Result<String
     store.ensure_keychain_ready()?;
     let target_account = profile.meta.oauth_account.as_ref();
     let live_account = store.oauth_account_before_switch(target_account.is_some())?;
-    let update_settings = target_account.is_some() || live_account.is_some();
 
     // Fold tokens Claude Code rotated back into the outgoing profile before we
     // overwrite the live auth; otherwise they're lost and the profile later
     // looks expired even though the seat is fine. Keep the capture in memory
     // until the target write succeeds, so a failed switch does not mutate the
     // outgoing saved profile.
-    let outgoing = prepare_outgoing_capture(store, paths, live_account)?;
-
-    store
-        .write_credentials_after_live_commit(&creds, move || persist_outgoing_capture(outgoing))?;
-    if update_settings {
-        store.replace_oauth_account(target_account)?;
+    let outgoing = prepare_outgoing_capture(store, paths, live_account.clone())?;
+    let clear_identity = target_account.is_none() && live_account.is_some();
+    if clear_identity {
+        // A failed clear must leave the previous workspace's credentials live.
+        store.replace_oauth_account(None)?;
+    }
+    let mut committed = false;
+    let write = store.write_credentials_after_live_commit(&creds, || {
+        committed = true;
+        persist_outgoing_capture(outgoing);
+    });
+    if let Err(error) = write {
+        if clear_identity && !committed {
+            store.replace_oauth_account(live_account.as_ref()).context(
+                "could not restore the previous workspace after the credential write failed",
+            )?;
+        }
+        return Err(error);
+    }
+    if let Some(account) = target_account {
+        store.write_oauth_account(account)?;
     }
     set_active_from(paths, alias)?;
     Ok(profile.meta.email().unwrap_or("unknown").to_string())
@@ -402,7 +419,15 @@ fn persist_outgoing_capture(capture: Option<OutgoingCapture>) {
         eprintln!("warning: failed to capture tokens for profile '{alias}': {e}");
         return;
     }
-    if let Some(account) = capture.live_account {
+    if let Some(account) = capture.live_account
+        && let Some(live) = ProfileIdentity::from_oauth_account(&account)
+        && (live.organization_uuid.is_some()
+            || capture
+                .profile
+                .meta
+                .identity()
+                .is_none_or(|saved| saved.organization_uuid.is_none()))
+    {
         let meta = AccountMeta {
             oauth_account: Some(account),
             ..capture.profile.meta.clone()
@@ -696,6 +721,28 @@ mod tests {
     }
 
     #[test]
+    fn switching_preserves_known_workspace_when_live_settings_are_partial() {
+        let (_tmp, paths, store) = setup();
+        let known = serde_json::json!({"accountUuid":"member", "organizationUuid":"work"});
+        save_profile_to(&paths, "known", &creds("before"), Some(known.clone())).unwrap();
+        save_profile_to(&paths, "next", &creds("next"), None).unwrap();
+        switch_to(&store, &paths, "known").unwrap();
+        store.write_credentials(&creds("rotated")).unwrap();
+        store.write_oauth_account(&serde_json::json!({})).unwrap();
+        switch_to(&store, &paths, "next").unwrap();
+        let saved = get_profile_from(&paths, "known").unwrap();
+        assert!(saved.meta.oauth_account.as_ref() == Some(&known));
+        assert!(
+            saved
+                .read_credentials()
+                .unwrap()
+                .claude_ai_oauth
+                .access_token
+                == "rotated"
+        );
+    }
+
+    #[test]
     fn an_ambiguous_legacy_rotation_preserves_the_only_live_copy() {
         let (_tmp, paths, store) = setup();
         let mut live = account("member@example.org", "member");
@@ -835,6 +882,29 @@ mod tests {
             "t1-rotated"
         );
         assert_eq!(get_active_from(&paths).unwrap(), Some("a@x".to_string()));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn retrying_an_unidentified_switch_preserves_the_outgoing_grant() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, paths, store) = setup();
+        let known = serde_json::json!({"accountUuid":"member","organizationUuid":"work"});
+        save_profile_to(&paths, "work", &creds("work"), Some(known)).unwrap();
+        save_profile_to(&paths, "personal", &creds("personal"), None).unwrap();
+        switch_to(&store, &paths, "work").unwrap();
+        store.write_credentials(&creds("rotated")).unwrap();
+        let permissions = std::fs::metadata(&paths.home).unwrap().permissions();
+        std::fs::set_permissions(&paths.home, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = switch_to(&store, &paths, "personal");
+        std::fs::set_permissions(&paths.home, permissions).unwrap();
+        assert!(failed.is_err());
+        switch_to(&store, &paths, "personal").unwrap();
+        let work = get_profile_from(&paths, "work")
+            .unwrap()
+            .read_credentials()
+            .unwrap();
+        assert!(work.claude_ai_oauth.access_token == "rotated");
     }
 
     #[test]

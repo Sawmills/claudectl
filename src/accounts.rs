@@ -215,6 +215,19 @@ fn local_part(name: &str) -> &str {
     name.split_once('@').map_or(name, |(local, _)| local)
 }
 
+/// Combine local and server aliases for selection. A migrated profile can appear in both lists.
+pub fn combined_aliases(
+    mut local: Vec<String>,
+    server: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    for alias in server {
+        if !local.iter().any(|name| name.eq_ignore_ascii_case(&alias)) {
+            local.push(alias);
+        }
+    }
+    local
+}
+
 /// Omit a shared email domain only when the local part still selects this alias.
 pub fn short_names<S: AsRef<str>>(names: &[S]) -> Vec<String> {
     let mut domains = std::collections::HashMap::new();

@@ -13,9 +13,12 @@ pub fn run(alias: Option<&str>) -> Result<()> {
     let store = AuthStore::real(paths.clone());
     let alias = alias.map(profile::validate_alias).transpose()?;
     let local = profile::list_profiles_from(&paths)?;
+    let is_local = |alias: &str| {
+        local.iter().any(|p| p.meta.alias == alias)
+            && !claudectl::central::is_migrated(&paths, alias)
+    };
     if let Some(alias) = alias
-        && local.iter().any(|p| p.meta.alias == alias)
-        && !claudectl::central::is_migrated(&paths, alias)
+        && is_local(alias)
     {
         return switch_explicit(&store, &paths, alias);
     }
@@ -26,10 +29,17 @@ pub fn run(alias: Option<&str>) -> Result<()> {
         || claudectl::central::service_account::configured()
     {
         let alias = match alias {
-            Some(alias) => {
-                claudectl::central::Client::load(&paths)?
-                    .account(alias)?
-                    .alias
+            Some(name) => {
+                let server = claudectl::central::Client::load(&paths)?.accounts()?;
+                let names = accounts::combined_aliases(
+                    local.iter().map(|p| p.meta.alias.clone()).collect(),
+                    server.into_iter().map(|a| a.alias),
+                );
+                let alias = accounts::resolve(name, &names)?;
+                if is_local(alias) {
+                    return switch_explicit(&store, &paths, alias);
+                }
+                alias.to_owned()
             }
             None => claudectl::central::pick_account(&paths)?,
         };

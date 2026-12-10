@@ -461,6 +461,26 @@ fn use_a_local_profile_restores_local_plain_claude_after_a_server_selection() {
 }
 
 #[test]
+fn use_selects_a_displayed_local_name_before_a_server_prefix() {
+    use claudectl::{config::Paths, profile};
+
+    let env = Env::new();
+    let path = env.claude_path(true);
+    let paths = Paths::from_home(env.home.path().into());
+    let creds =
+        serde_json::from_value(json!({"claudeAiOauth":{"accessToken":"local-fixture"}})).unwrap();
+    for alias in ["ami@example.org", "other@example.org"] {
+        profile::save_profile_to(&paths, alias, &creds, None).unwrap();
+    }
+    let output = env.with_path(&["use", "ami"], &path);
+    assert!(output.status.success());
+    assert_eq!(
+        profile::get_active_from(&paths).unwrap().as_deref(),
+        Some("ami@example.org")
+    );
+}
+
+#[test]
 fn use_repoints_a_custom_shim_whose_real_claude_is_outside_path() {
     use claudectl::central::shim::{self, Spec};
     let env = Env::new();

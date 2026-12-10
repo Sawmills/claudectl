@@ -66,6 +66,28 @@ impl AuthStore {
         Ok(lock)
     }
 
+    /// Read a consistent snapshot without creating any files on a read-only command.
+    pub fn read_auth_state<T>(&self, read: impl FnOnce() -> Result<T>) -> Result<T> {
+        let path = self.paths.claudectl_dir().join("auth-state.lock");
+        match std::fs::File::open(&path) {
+            Ok(lock) => {
+                lock.try_lock_shared()
+                    .context("account update in progress; retry after it finishes")?;
+                read()
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // The first writer creates this persistent file before touching any credentials.
+                let snapshot = read()?;
+                anyhow::ensure!(
+                    !path.try_exists()?,
+                    "account update in progress; retry after it finishes"
+                );
+                Ok(snapshot)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub fn read_credentials(&self) -> Result<CredentialsFile> {
         if self.keychain
             && let Some(raw) = keychain_read()

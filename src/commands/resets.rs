@@ -109,26 +109,6 @@ fn rows() -> Result<Vec<ResetRow>> {
     Ok(rows)
 }
 
-fn resolve_alias(paths: &config::Paths, name: &str) -> Result<String> {
-    let name = profile::validate_alias(name)?;
-    let mut aliases = profile::list_profiles_from(paths)?
-        .into_iter()
-        .map(|profile| profile.meta.alias)
-        .collect::<Vec<_>>();
-    for alias in central::server_aliases(paths, false) {
-        if !aliases
-            .iter()
-            .any(|current| current.eq_ignore_ascii_case(&alias))
-        {
-            aliases.push(alias);
-        }
-    }
-    if aliases.is_empty() {
-        return Ok(name.to_owned());
-    }
-    Ok(claudectl::accounts::resolve(name, &aliases)?.to_owned())
-}
-
 pub fn list(json_output: bool) -> Result<()> {
     let rows = rows()?;
     if json_output {
@@ -248,7 +228,6 @@ fn reset_credentials(
     store: &claudectl::auth_store::AuthStore,
     profile: &profile::Profile,
 ) -> Result<(api::CredentialsFile, String)> {
-    let _auth_lock = store.lock_auth_state()?;
     let expected = profile
         .meta
         .identity()
@@ -301,7 +280,8 @@ fn local_reset(alias: &str, fetched: &super::status::FetchedUsage) -> Result<Str
     lock.try_lock()
         .context("another reset is already in progress")?;
     let store = claudectl::auth_store::AuthStore::real(paths.clone());
-    let (credentials, organization) = reset_credentials(&paths, &store, &profile)?;
+    let (credentials, organization) =
+        store.read_auth_state(|| reset_credentials(&paths, &store, &profile))?;
     let pending_path = profile.dir.join("reset-pending.json");
     let save_pending = |pending: &PendingLocalReset| -> Result<()> {
         let bytes = serde_json::to_vec(pending)?;
@@ -395,7 +375,7 @@ fn local_dry_run(
     local_profile: &profile::Profile,
 ) -> Result<()> {
     let store = claudectl::auth_store::AuthStore::real(paths.clone());
-    let (creds, _) = reset_credentials(paths, &store, local_profile)?;
+    let (creds, _) = store.read_auth_state(|| reset_credentials(paths, &store, local_profile))?;
     let pending_path = local_profile.dir.join("reset-pending.json");
     if pending_path.exists() {
         let bytes = std::fs::read(&pending_path)?;
@@ -457,7 +437,7 @@ fn local_dry_run(
 
 pub fn reset(alias: &str, yes: bool, dry_run: bool) -> Result<()> {
     let paths = config::default_paths()?;
-    let alias = resolve_alias(&paths, alias)?;
+    let alias = super::status::resolve_name(&paths, profile::validate_alias(alias)?, false)?;
     let local = profile::get_profile_from(&paths, &alias).ok();
     let migrated = local
         .as_ref()

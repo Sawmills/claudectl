@@ -532,16 +532,15 @@ pub fn fetch_usages_for_resets() -> Result<Vec<FetchedUsage>> {
 
 /// The local or server account `name` names (`claudectl::accounts::resolve`). With no
 /// account known at all, the name stays as typed and the lookup reports it.
-fn resolve_name(paths: &config::Paths, name: &str, cached: bool) -> Result<String> {
-    let mut names: Vec<String> = profile::list_profiles_from(paths)?
+pub(super) fn resolve_name(paths: &config::Paths, name: &str, cached: bool) -> Result<String> {
+    let local = profile::list_profiles_from(paths)?
         .into_iter()
         .map(|p| p.meta.alias)
         .collect();
-    for alias in claudectl::central::server_aliases(paths, cached) {
-        if !names.iter().any(|n| n.eq_ignore_ascii_case(&alias)) {
-            names.push(alias);
-        }
-    }
+    let names = claudectl::accounts::combined_aliases(
+        local,
+        claudectl::central::server_aliases(paths, cached),
+    );
     if names.is_empty() {
         return Ok(name.to_owned());
     }
@@ -627,7 +626,14 @@ fn fetch_usages_with_refresh(
             // ownership and credentials only after acquiring it, and retain it
             // through refresh and persistence. Usage GETs do not hold it.
             let auth_lock = store.lock_auth_state()?;
-            let profile = profile::get_profile_from(paths, profile::validate_alias(&listed.meta.alias)?)?;
+            let Ok(profile) = profile::get_profile_from(paths, profile::validate_alias(&listed.meta.alias)?) else {
+                fetched.push(FetchedUsage {
+                    alias: listed.meta.alias,
+                    error: Some("saved profile disappeared or could not be read; run claudectl status again".into()),
+                    ..FetchedUsage::default()
+                });
+                continue;
+            };
             let active = profile::get_active_from(paths)?;
             // A migrated account runs from the server. The live login may still hold its
             // retired grant until the user logs out: read no live or saved credential for it.
@@ -666,12 +672,17 @@ fn fetch_usages_with_refresh(
             if is_active {
                 let live_account = profile.live_account(store).ok().flatten();
                 let matches = live_creds.as_ref().is_some_and(|creds| {
-                    profile.matches_login(live_account.as_ref(), creds).unwrap_or(false)
+                    (refresh_owner_known || profile.shares_credentials(creds))
+                        && profile.matches_login(live_account.as_ref(), creds).unwrap_or(false)
                 });
                 result.identity = live_account.as_ref().and_then(profile::ProfileIdentity::from_oauth_account);
                 if !matches {
                     result.identity = None;
-                    result.error = Some("cannot confirm that the active Claude Code login matches this profile".into());
+                    result.error = Some(if refresh_owner_known && live_creds.is_some() {
+                        ACTIVE_LOGIN_UNVERIFIED.into()
+                    } else {
+                        "live refresh ownership unknown; check Claude Code login or Keychain access".into()
+                    });
                     fetched.push(result);
                     continue;
                 }
@@ -983,8 +994,16 @@ fn next_step(s: &AccountStatus) -> (String, String) {
     local_step(s)
 }
 
+const ACTIVE_LOGIN_UNVERIFIED: &str = "Cannot confirm the active workspace. To keep the current Claude Code login, run claudectl save <distinct-alias>.";
+
 fn local_step(s: &AccountStatus) -> (String, String) {
     let error = s.error_msg.as_str();
+    if error == ACTIVE_LOGIN_UNVERIFIED {
+        return (
+            "Check live workspace".into(),
+            "claudectl save <distinct-alias>".into(),
+        );
+    }
     if error.contains("ownership unknown") {
         return (
             "Check live login".into(),
@@ -2148,7 +2167,12 @@ mod tests {
             rows[0].usage.is_none(),
             "unverified active alias inherited live usage"
         );
-        assert!(rows[0].error.is_some());
+        assert!(
+            rows[0]
+                .error
+                .as_deref()
+                .is_some_and(|message| message.contains("claudectl save <distinct-alias>"))
+        );
     }
 
     #[test]
@@ -2174,10 +2198,12 @@ mod tests {
         };
         save("first", "probe", "team");
         save("second", "work", "team");
+        save("third", "removed", "team");
         let rows =
             fetch_usages_with_refresh(&store, &paths, None, FetchMode::Normal, async |_, grant| {
                 if grant.access_token == "probe" {
                     save("second", "personal", "pro");
+                    profile::delete_profile_from(&paths, "third").unwrap();
                 }
                 anyhow::bail!("synthetic refresh unavailable")
             })
@@ -2193,6 +2219,35 @@ mod tests {
                 .as_deref(),
             Some("personal")
         );
+    }
+
+    #[test]
+    fn unverified_live_credentials_need_a_link_to_the_saved_profile_for_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = config::Paths::from_home(tmp.path().into());
+        paths.ensure_dirs().unwrap();
+        let store = AuthStore::file_only(paths.clone());
+        let credentials = |value| {
+            serde_json::from_value(serde_json::json!({
+                "claudeAiOauth":{"accessToken":value}
+            }))
+            .unwrap()
+        };
+        let account = serde_json::json!({"accountUuid":"member", "organizationUuid":"work"});
+        let saved = credentials("saved-fixture");
+        profile::save_profile_to(&paths, "work", &saved, Some(account.clone())).unwrap();
+        profile::set_active_from(&paths, "work").unwrap();
+        store.write_oauth_account(&account).unwrap();
+        store
+            .write_credentials(&credentials("other-fixture"))
+            .unwrap();
+        let status = || fetch_usages_from(&store, &paths, Some("work"), FetchMode::Cached).unwrap();
+        assert!(
+            status()[0].identity.is_none(),
+            "unverified fallback credentials were attributed to the workspace"
+        );
+        store.write_credentials(&saved).unwrap();
+        assert!(status()[0].identity.is_some());
     }
 
     #[test]
