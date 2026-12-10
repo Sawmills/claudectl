@@ -835,7 +835,7 @@ impl Gate {
         self.state = self
             .state
             .transition(RestartEvent::Tick(observed_at, self.max_wait));
-        match super::renew::session_end_intent(&self.directory, idle, None) {
+        match super::renew::session_end_intent(&self.directory, idle) {
             Ok(Some(_)) => {
                 self.exit_intent_failed = false;
                 return false;

@@ -159,14 +159,17 @@ impl Session {
     #[cfg(unix)]
     fn renew_after_stop(
         &mut self,
-        mut access: Access,
+        access: Access,
         rejected: bool,
         mut observe: impl FnMut(&str) -> Result<Access>,
         attempt: &mut super::restart_gate::RecoveryAttempt,
     ) -> Result<Option<i32>> {
         use super::restart_gate::RecoveryFailure;
+        let timing = super::renew::timing();
+        let interval = Duration::from_millis((timing.retry_ms as u64).max(timing.tick_ms));
+        let mut admitted = Some(access);
         let mut next_observation = Instant::now();
-        while access.expires_at <= now() {
+        loop {
             if let Some(signal) = exec::signals::stop_request() {
                 attempt.disarm();
                 return Ok(Some(signal));
@@ -176,19 +179,23 @@ impl Session {
                 std::thread::sleep(remaining.min(Duration::from_millis(100)));
                 continue;
             }
-            match observe(&self.account.account_id) {
-                Ok(fresh) if self.check_successor(&fresh, rejected).is_ok() => access = fresh,
-                Ok(_) => attempt.record_failure(RecoveryFailure::UnusableReplacement),
-                Err(_) => attempt.record_failure(RecoveryFailure::Observe),
-            }
-            let timing = super::renew::timing();
-            next_observation = Instant::now()
-                + Duration::from_millis((timing.retry_ms as u64).max(timing.tick_ms));
+            let was_admitted = admitted.is_some();
+            let grant = admitted
+                .take()
+                .map_or_else(|| observe(&self.account.account_id), Ok);
+            let failure = match grant {
+                Ok(grant) if self.check_successor(&grant, rejected).is_ok() => {
+                    self.current = grant;
+                    self.write()?;
+                    return Ok(None);
+                }
+                Ok(_) if was_admitted => continue, // Reobserve the account immediately.
+                Ok(_) => RecoveryFailure::UnusableReplacement,
+                Err(_) => RecoveryFailure::Observe,
+            };
+            attempt.record_failure(failure);
+            next_observation = Instant::now() + interval;
         }
-        self.check_successor(&access, rejected)?;
-        self.current = access;
-        self.write()?;
-        Ok(None)
     }
     pub(super) fn revision(&self) -> &str {
         &self.current.revision
@@ -577,13 +584,9 @@ impl Outcome {
     fn restart_after_teardown(&mut self, directory: &Path) -> Result<bool> {
         // All descendants have stopped. Salvage the last conversation even from a
         // damaged workload log. Native exit intent has its own durable record.
-        let incomplete = read_new_events(&directory.join("events"), &mut self.activity).is_err();
+        let _ = read_new_events(&directory.join("events"), &mut self.activity);
         let idle = &self.activity.idle;
-        let pending = super::renew::session_end_intent(
-            directory,
-            idle,
-            incomplete.then_some(&self.activity.observed_ends),
-        )?;
+        let pending = super::renew::session_end_intent(directory, idle)?;
         if pending.max(idle.ended.map(|(intent, _)| intent)) == Some(super::renew::SessionEnd::Stop)
         {
             return Ok(false);
@@ -633,6 +636,15 @@ struct Pending {
 /// auth failure and session exit remain visible; corruption blocks ordinary admission.
 #[cfg(unix)]
 fn read_new_events(path: &Path, activity: &mut Activity) -> std::io::Result<()> {
+    activity.idle.incomplete_history |= path
+        .with_file_name("hook-error")
+        .try_exists()
+        .unwrap_or(true);
+    read_event_batch(path, activity).inspect_err(|_| activity.idle.incomplete_history = true)
+}
+
+#[cfg(unix)]
+fn read_event_batch(path: &Path, activity: &mut Activity) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = match File::open(path) {
         Ok(file) => file,
@@ -682,13 +694,11 @@ fn read_new_events(path: &Path, activity: &mut Activity) -> std::io::Result<()> 
         valid_records.push_str(std::str::from_utf8(line).map_err(std::io::Error::other)?);
     }
     activity.offset += consumed as u64;
+    // A damaged record in this batch may have named a different conversation.
+    // Preserve every explicit exit, including those salvaged after the damage.
+    activity.idle.incomplete_history |= failure.is_some();
     if !valid_records.is_empty() {
         let events = super::renew::parse_events(&valid_records);
-        for (at, event) in &events {
-            if let super::renew::Event::SessionEnd(Some(id), _) = event {
-                activity.observed_ends.insert((*at, id.clone()));
-            }
-        }
         activity.seen_start |= events
             .iter()
             .any(|(_, e)| matches!(e, super::renew::Event::SessionStart(_)));
@@ -727,7 +737,6 @@ struct Activity {
     idle: super::renew::Idle,
     seen_start: bool,
     successful_stops: u64,
-    observed_ends: std::collections::HashSet<(i64, String)>,
 }
 #[cfg(unix)]
 impl Monitor {
@@ -1207,8 +1216,8 @@ impl Monitor {
         }
         let _admission = gate.admit(&activity.idle, cause, self.held_expires_at)?;
         let forced = gate.forced(cause).is_some();
-        if self.directory.join("hook-error").exists()
-            || read_new_events(&self.directory.join("events"), activity).is_err()
+        if read_new_events(&self.directory.join("events"), activity).is_err()
+            || self.directory.join("hook-error").exists()
         {
             gate.unknown(&activity.idle, cause, self.held_expires_at);
             if !forced {
@@ -2858,6 +2867,28 @@ if os.read(int(sys.argv[3]), 1) == b"G":
             // switch or its explicit exit. The exit still belongs to this child.
             record("SessionStart", "last", "resume");
             record("SessionEnd", "last", "prompt_input_exit");
+            let damaged = std::fs::read_to_string(&events)
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    let row: Value = serde_json::from_str(line).unwrap();
+                    if row["event"] == "SessionStart" && row["session_id"] == "last" {
+                        "broken"
+                    } else {
+                        line
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(&events, format!("{damaged}\n")).unwrap();
+            assert!(
+                !outcome.restart_after_teardown(&directory).unwrap(),
+                "a damaged switch cannot dismiss the new conversation's exit"
+            );
+            assert!(
+                !outcome.restart_after_teardown(&directory).unwrap(),
+                "a subsequent empty read cannot restore lost lifecycle evidence"
+            );
             std::fs::remove_file(&events).unwrap();
 
             assert!(

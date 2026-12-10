@@ -172,11 +172,26 @@ pub(super) struct Idle {
     pub limited: Option<(String, i64)>,
     /// Why the current conversation ended, until the next session starts.
     pub ended: Option<(SessionEnd, i64)>,
+    /// A missing or damaged record can hide a conversation switch. A later empty
+    /// read cannot restore it. Only exits folded from intact history are known.
+    pub incomplete_history: bool,
+    pub verified_ends: std::collections::HashSet<(i64, String)>,
     /// The latest unresolved `authentication_failed`. A successful Stop clears it; a prompt,
     /// idle notification or other failure does not prove recovery. A different session starts clear.
     pub auth_failed: Option<i64>,
     /// Count metadata events, including idle notifications, without storing prompt text.
     pub observed_events: u64,
+}
+
+impl Idle {
+    fn exit_applies(&self, id: Option<&str>, at: Option<i64>) -> bool {
+        self.session.is_none()
+            || id.is_none_or(|id| {
+                Some(id) == self.session.as_deref()
+                    || self.incomplete_history
+                        && !at.is_some_and(|at| self.verified_ends.contains(&(at, id.to_owned())))
+            })
+    }
 }
 
 #[cfg(test)]
@@ -230,7 +245,15 @@ pub(super) fn fold(idle: &mut Idle, events: &[(i64, Event)]) {
             // Only the end of the current session (or of an unnamed one) means Claude is
             // exiting: after /clear, the old session's end can arrive after the new start.
             Event::SessionEnd(ended, intent) => {
-                if ended.is_none() || idle.session.is_none() || *ended == idle.session {
+                if let Some(id) = ended {
+                    if !idle.incomplete_history {
+                        idle.verified_ends.insert((*at, id.clone()));
+                    }
+                    if idle.session_since.is_some_and(|since| *at < since) {
+                        continue;
+                    }
+                }
+                if idle.exit_applies(ended.as_deref(), Some(*at)) {
                     let (previous, time) = idle.ended.unwrap_or((*intent, *at));
                     idle.ended = Some((previous.max(*intent), time.max(*at)));
                 }
@@ -788,24 +811,13 @@ fn publish_session_end_intent(
 pub(super) fn session_end_intent(
     dir: &std::path::Path,
     idle: &Idle,
-    observed_ends_if_incomplete: Option<&std::collections::HashSet<(i64, String)>>,
 ) -> anyhow::Result<Option<SessionEnd>> {
     // With an incomplete workload log, a different ID could be a conversation
     // switch we missed. Ignore only exits we already folded for that other ID.
-    let other_session = |record: &serde_json::Value| {
-        SessionEnd::session_id(record).is_some_and(|id| {
-            Some(id) != idle.session.as_deref()
-                && observed_ends_if_incomplete.is_none_or(|seen| {
-                    record["at"]
-                        .as_i64()
-                        .is_some_and(|at| seen.contains(&(at, id.to_owned())))
-                })
-        })
-    };
     match super::private_read(&dir.join("session-end-error")) {
         Ok(bytes) => {
             let failure: serde_json::Value = serde_json::from_slice(&bytes)?;
-            if !other_session(&failure) {
+            if idle.exit_applies(SessionEnd::session_id(&failure), failure["at"].as_i64()) {
                 anyhow::bail!("SessionEnd intent publication failed");
             }
         }
@@ -840,7 +852,7 @@ pub(super) fn session_end_intent(
         let at = value["at"]
             .as_i64()
             .ok_or_else(|| anyhow::anyhow!("SessionEnd intent time unavailable"))?;
-        if other_session(&value)
+        if !idle.exit_applies(SessionEnd::session_id(&value), Some(at))
             || entry
                 .file_name()
                 .to_string_lossy()
@@ -1071,6 +1083,18 @@ mod tests {
             ),
         );
         assert_eq!(idle.ended.map(|(intent, _)| intent), Some(SessionEnd::Stop));
+    }
+
+    #[test]
+    fn a_delayed_end_from_an_earlier_visit_to_the_same_conversation_is_stale() {
+        let idle = idle_state(&parse_events(
+            r#"{"at":1,"event":"SessionStart","session_id":"a"}
+{"at":20,"event":"SessionStart","session_id":"b"}
+{"at":30,"event":"SessionStart","session_id":"a"}
+{"at":10,"event":"SessionEnd","session_id":"a","reason":"resume"}"#,
+        ));
+        assert_eq!(idle.session.as_deref(), Some("a"));
+        assert_eq!(idle.ended, None);
     }
 
     #[test]
@@ -1351,6 +1375,7 @@ mod tests {
                 ended: None,
                 auth_failed: None,
                 observed_events: 2,
+                ..Default::default()
             }
         );
         let idle = [(1, SessionStart("a".into())), (2, Prompt), (3, Stop)];
@@ -1364,6 +1389,7 @@ mod tests {
                 ended: None,
                 auth_failed: None,
                 observed_events: 3,
+                ..Default::default()
             }
         );
         // A new session (/clear, /resume) replaces the old one and starts idle.
@@ -1382,6 +1408,7 @@ mod tests {
                 ended: None,
                 auth_failed: None,
                 observed_events: 3,
+                ..Default::default()
             }
         );
         // idle_prompt keeps the earlier idle start.
@@ -1479,6 +1506,7 @@ mod tests {
                 ended: None,
                 auth_failed: None,
                 observed_events: 3,
+                ..Default::default()
             }
         );
     }
@@ -1832,7 +1860,6 @@ mod tests {
                     session_since: since,
                     ..Default::default()
                 },
-                None,
             )
         };
         while intent("s", None).unwrap().is_none() && std::time::Instant::now() < deadline {
