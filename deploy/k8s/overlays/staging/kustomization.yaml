@@ -28,4 +28,4 @@ images:
   # The Server image workflow pins the published multi-architecture manifest here.
   - name: claudectl-server
     newName: 767398060436.dkr.ecr.us-east-1.amazonaws.com/claudectl-server
-    digest: sha256:0ea49c74ba88b16e50f59c79c251a50ca9675d47f2345d744f5da8450d260732
+    digest: sha256:0325487ecb42c9ced65827f28e98f5a9838b2bcfa7b3e7f304cc6acdf25fb521
