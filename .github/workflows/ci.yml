@@ -69,6 +69,8 @@ jobs:
         with:
           shared-key: ci-clippy
       - run: cargo fmt --all -- --check
+      - name: Compile client targets without the server dependencies
+        run: cargo check --locked --all-targets
       - run: cargo clippy --locked --all-targets --all-features
 
   tests:
