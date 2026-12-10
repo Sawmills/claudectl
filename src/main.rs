@@ -29,6 +29,14 @@ enum Commands {
     Run {
         /// Account to use: full name, email name (amir2), or a unique prefix
         account: Option<String>,
+        /// Name an account explicitly, including a name that begins with a dash
+        #[arg(
+            long = "account",
+            value_name = "NAME",
+            require_equals = true,
+            conflicts_with = "account"
+        )]
+        named_account: Option<String>,
         /// Claude executable to run (default: `claude` on PATH)
         #[arg(long, default_value = "claude")]
         claude: std::path::PathBuf,
@@ -266,11 +274,13 @@ fn main() {
     let result = match command {
         Commands::Run {
             account,
+            named_account,
             claude,
             failover,
             no_failover,
             args,
         } => {
+            let account = named_account.or(account);
             // A named account is a choice: it stays unless failover is asked for.
             let failover = !no_failover && (failover || account.is_none());
             claudectl::central::run(account.as_deref(), claude, failover, args)

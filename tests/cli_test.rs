@@ -240,6 +240,47 @@ fn cached_status_filters_before_loading_other_profiles() {
     assert!(!stdout.contains("other"));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn recovery_save_keeps_rotated_credentials_without_a_stale_workspace() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = claudectl::config::Paths::from_home(home.path().to_owned());
+    let store = claudectl::auth_store::AuthStore::file_only(paths.clone());
+    saved_profile(home.path(), "legacy");
+    claudectl::profile::set_active_from(&paths, "legacy").unwrap();
+    store
+        .write_oauth_account(&serde_json::json!({
+            "emailAddress": "member@example.org", "accountUuid": "member", "organizationUuid": "old"
+        }))
+        .unwrap();
+    let rotated = serde_json::from_value(serde_json::json!({
+        "claudeAiOauth": {"accessToken": "rotated-fixture"}
+    }))
+    .unwrap();
+    store.write_credentials(&rotated).unwrap();
+
+    Command::cargo_bin("claudectl")
+        .unwrap()
+        .env_clear()
+        .env("HOME", home.path())
+        .args(["save", "recovered"])
+        .assert()
+        .success();
+    let saved = claudectl::profile::get_profile_from(&paths, "recovered").unwrap();
+    assert!(
+        saved.meta.oauth_account.is_none(),
+        "the previous workspace cannot identify these credentials"
+    );
+    assert!(
+        saved
+            .read_credentials()
+            .unwrap()
+            .claude_ai_oauth
+            .access_token
+            == rotated.claude_ai_oauth.access_token
+    );
+}
+
 #[test]
 fn concurrent_cli_fails_without_starting_another_check() {
     let home = tempfile::tempdir().unwrap();

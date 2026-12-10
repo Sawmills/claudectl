@@ -9,7 +9,19 @@ pub fn run(alias: Option<&str>) -> Result<()> {
     let _auth_lock = store.lock_auth_state()?;
 
     let creds = store.read_credentials()?;
-    let account = store.read_oauth_account()?;
+    let account = match profile::get_active_from(&paths)? {
+        Some(active) => match profile::get_profile_from(&paths, &active) {
+            Ok(profile) => profile.live_account(&store),
+            Err(_) => Ok(None),
+        },
+        None => store.read_oauth_account(),
+    };
+    // A named recovery copy can preserve the credentials even if settings are malformed.
+    let account = if alias.is_some() {
+        account.unwrap_or(None)
+    } else {
+        account?
+    };
 
     let alias = match alias {
         Some(a) => profile::validate_alias(a)?.to_string(),
@@ -28,6 +40,7 @@ pub fn run(alias: Option<&str>) -> Result<()> {
         }
     };
 
+    claudectl::central::ensure_login_unfenced(&paths.claudectl_dir(), &alias, &creds, &account)?;
     let saved = profile::save_profile_to(&paths, &alias, &creds, account)?;
     // What we just saved IS the live login, so it is the active profile.
     profile::set_active_from(&paths, &alias)?;

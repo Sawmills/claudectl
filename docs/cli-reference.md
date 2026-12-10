@@ -13,8 +13,8 @@ claudectl save                 # alias defaults to the account email
 claudectl save work-main       # custom alias
 ```
 
-If two workspaces share an email, give each a distinct alias. For example,
-`claudectl login personal` opens Claude sign-in for the personal workspace.
+If two workspaces share an email, give each a distinct alias. Run
+`claudectl login personal`, then choose your personal workspace during Claude sign-in.
 If you already signed in through Claude Code, `claudectl save personal` saves
 that login. A default save asks for an alias when the email names a different workspace.
 

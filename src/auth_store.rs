@@ -249,19 +249,25 @@ impl AuthStore {
         Ok(keychain)
     }
 
-    pub(crate) fn preflight_oauth_account_write(&self) -> Result<()> {
+    pub(crate) fn oauth_account_before_switch(
+        &self,
+        target_has_identity: bool,
+    ) -> Result<Option<serde_json::Value>> {
         let path = self.paths.claude_json();
-        if !path.exists() {
-            return Ok(());
+        if !path.try_exists()? {
+            return Ok(None);
         }
         let contents = std::fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        let root: serde_json::Value = serde_json::from_str(&contents)
-            .with_context(|| format!("failed to parse {}", path.display()))?;
-        let serde_json::Value::Object(_) = root else {
-            bail!("refusing to modify {}: not a JSON object", path.display());
+        let root: serde_json::Value = match serde_json::from_str(&contents) {
+            // An unidentified target has nothing to write into malformed settings.
+            Err(_) if !target_has_identity => return Ok(None),
+            result => result.with_context(|| format!("failed to parse {}", path.display()))?,
         };
-        Ok(())
+        if target_has_identity && !root.is_object() {
+            bail!("refusing to modify {}: not a JSON object", path.display());
+        }
+        Ok(root.get("oauthAccount").cloned())
     }
 }
 

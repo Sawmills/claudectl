@@ -177,6 +177,15 @@ async fn reset_cli_replays_pending_requests_and_enforces_local_authority() {
         profile.meta.oauth_account.clone(),
     )
     .unwrap();
+    let store = claudectl::auth_store::AuthStore::file_only(paths.clone());
+    let switching = store.lock_auth_state().unwrap();
+    let preview = cli(home.path(), &origin, &["reset", "work", "--dry-run"]).await;
+    assert!(
+        !preview.status.success(),
+        "reset preview read credentials during a switch"
+    );
+    assert!(String::from_utf8_lossy(&preview.stderr).contains("account update in progress"));
+    drop(switching);
     let lock = std::fs::File::options()
         .read(true)
         .write(true)

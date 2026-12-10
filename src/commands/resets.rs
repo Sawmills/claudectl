@@ -248,6 +248,7 @@ fn reset_credentials(
     store: &claudectl::auth_store::AuthStore,
     profile: &profile::Profile,
 ) -> Result<(api::CredentialsFile, String)> {
+    let _auth_lock = store.lock_auth_state()?;
     let expected = profile
         .meta
         .identity()
@@ -300,10 +301,7 @@ fn local_reset(alias: &str, fetched: &super::status::FetchedUsage) -> Result<Str
     lock.try_lock()
         .context("another reset is already in progress")?;
     let store = claudectl::auth_store::AuthStore::real(paths.clone());
-    let (credentials, organization) = {
-        let _auth_lock = store.lock_auth_state()?;
-        reset_credentials(&paths, &store, &profile)?
-    };
+    let (credentials, organization) = reset_credentials(&paths, &store, &profile)?;
     let pending_path = profile.dir.join("reset-pending.json");
     let save_pending = |pending: &PendingLocalReset| -> Result<()> {
         let bytes = serde_json::to_vec(pending)?;

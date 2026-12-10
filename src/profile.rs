@@ -334,18 +334,22 @@ pub fn switch_to(store: &AuthStore, paths: &Paths, alias: &str) -> Result<String
     let profile = get_profile_from(paths, alias)?;
     let creds = profile.read_credentials()?;
     store.ensure_keychain_ready()?;
-    store.preflight_oauth_account_write()?;
+    let target_account = profile.meta.oauth_account.as_ref();
+    let live_account = store.oauth_account_before_switch(target_account.is_some())?;
+    let update_settings = target_account.is_some() || live_account.is_some();
 
     // Fold tokens Claude Code rotated back into the outgoing profile before we
     // overwrite the live auth; otherwise they're lost and the profile later
     // looks expired even though the seat is fine. Keep the capture in memory
     // until the target write succeeds, so a failed switch does not mutate the
     // outgoing saved profile.
-    let outgoing = prepare_outgoing_capture(store, paths)?;
+    let outgoing = prepare_outgoing_capture(store, paths, live_account)?;
 
     store
         .write_credentials_after_live_commit(&creds, move || persist_outgoing_capture(outgoing))?;
-    store.replace_oauth_account(profile.meta.oauth_account.as_ref())?;
+    if update_settings {
+        store.replace_oauth_account(target_account)?;
+    }
     set_active_from(paths, alias)?;
     Ok(profile.meta.email().unwrap_or("unknown").to_string())
 }
@@ -359,7 +363,11 @@ struct OutgoingCapture {
 /// Best-effort read of the live (possibly rotated) tokens for the active
 /// profile. Skipped with a warning when the live identity no longer matches
 /// the profile. Preserve the live login if a legacy workspace cannot be verified.
-fn prepare_outgoing_capture(store: &AuthStore, paths: &Paths) -> Result<Option<OutgoingCapture>> {
+fn prepare_outgoing_capture(
+    store: &AuthStore,
+    paths: &Paths,
+    live_account: Option<serde_json::Value>,
+) -> Result<Option<OutgoingCapture>> {
     let Ok(Some(alias)) = get_active_from(paths) else {
         return Ok(None);
     };
@@ -369,7 +377,7 @@ fn prepare_outgoing_capture(store: &AuthStore, paths: &Paths) -> Result<Option<O
     let Ok(live_creds) = store.read_credentials() else {
         return Ok(None);
     };
-    let live_account = profile.live_account(store)?;
+    let live_account = profile.meta.oauth_account.as_ref().and(live_account);
 
     if !profile.matches_login(live_account.as_ref(), &live_creds)? {
         eprintln!(

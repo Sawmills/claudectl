@@ -909,6 +909,9 @@ fn details_table(accounts: &[AccountStatus]) -> String {
 fn next_step(s: &AccountStatus) -> (String, String) {
     let error = s.error_msg.as_str();
     let run = || {
+        if s.alias.starts_with('-') {
+            return claudectl::shell::run_command(&s.alias);
+        }
         format!(
             "claudectl server run {}",
             claudectl::shell::quote_arg(&s.alias)
@@ -1503,20 +1506,22 @@ fn compact(fetched: &[&FetchedUsage], now: i64, focused: bool) -> String {
     }
     out.push('\n');
     out.push_str(&limit_reset_notes(fetched, now));
-    match best {
-        Some(i) if focused && fetched[i].on_server => {
-            out.push_str(&format!(
-                "Next: claudectl run {}\n",
-                claudectl::shell::arg(&fetched[i].alias)
-            ));
+    let named_command = |i: usize| {
+        let f = fetched[i];
+        if f.on_server {
+            return claudectl::shell::run_command(&f.alias);
         }
-        Some(i) if fetched[i].on_server => {
+        let end_options = if f.alias.starts_with('-') { "-- " } else { "" };
+        format!(
+            "claudectl use {end_options}{}",
+            claudectl::shell::arg(&f.alias)
+        )
+    };
+    match best {
+        Some(i) if !focused && fetched[i].on_server => {
             out.push_str(&format!("Next: claudectl run   (picks {})\n", names[i]));
         }
-        Some(i) => out.push_str(&format!(
-            "Next: claudectl use {}\n",
-            claudectl::shell::arg(&fetched[i].alias)
-        )),
+        Some(i) => out.push_str(&format!("Next: {}\n", named_command(i))),
         None => {
             // Room, but not provably free of billing: name one; never pick it silently.
             let unpicked = order.iter().copied().find(|&i| {
@@ -1529,13 +1534,9 @@ fn compact(fetched: &[&FetchedUsage], now: i64, focused: bool) -> String {
                     )
             });
             match unpicked {
-                Some(i) if fetched[i].on_server => out.push_str(&format!(
-                    "Next: claudectl run {}   (not picked automatically: it may bill)\n",
-                    claudectl::shell::arg(&fetched[i].alias)
-                )),
                 Some(i) => out.push_str(&format!(
-                    "Next: claudectl use {}   (not picked automatically: it may bill)\n",
-                    claudectl::shell::arg(&fetched[i].alias)
+                    "Next: {}   (not picked automatically: it may bill)\n",
+                    named_command(i)
                 )),
                 None => match fix {
                     Some(command) => out.push_str(&format!("Next: {command}\n")),
@@ -2630,13 +2631,37 @@ mod tests {
             "work@example.org",
             r#"{"five_hour":{"utilization":1},"seven_day":{"utilization":1}}"#,
         );
-        let text = compact(&[&billed], 1500, false);
+        let text = compact(&[&billed], 1500, true);
         assert!(
             text.lines()
                 .last()
                 .unwrap()
                 .contains("claudectl run work@example.org ")
         );
+    }
+
+    #[test]
+    fn focused_launch_treats_an_option_like_alias_as_the_account() {
+        use clap::Parser;
+
+        let usage = r#"{"five_hour":{"utilization":1},"seven_day":{"utilization":1},"extra_usage":{"is_enabled":false}}"#;
+        let remote = server("--failover", usage);
+        let output = compact(&[&remote], 1_500, true);
+        let command = output
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("Next: ")
+            .unwrap();
+        assert_eq!(command, "claudectl run --account=--failover");
+        let parsed = crate::Cli::try_parse_from(command.split_whitespace()).unwrap();
+        assert!(matches!(parsed.command, Some(crate::Commands::Run {
+            named_account: Some(name), failover: false, account: None, ..
+        }) if name == "--failover"));
+
+        let local = fetched_json("--help", usage, Some("max"));
+        let output = compact(&[&local], 1_500, true);
+        assert_eq!(output.lines().last(), Some("Next: claudectl use -- --help"));
     }
 
     #[test]
