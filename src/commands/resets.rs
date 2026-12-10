@@ -219,26 +219,68 @@ fn redacted_reset_url() -> Result<String> {
     Ok(url.replace("ORG_PLACEHOLDER", "<organization>"))
 }
 
-fn local_organization(profile: &profile::Profile) -> Result<&str> {
-    profile
-        .meta
-        .oauth_account
-        .as_ref()
-        .and_then(|account| account.get("organizationUuid"))
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty())
-        .context("saved account identity has no organization")
-}
-
 #[derive(Deserialize, Serialize)]
 struct PendingLocalReset {
     grant_id: String,
     request_id: String,
+    #[serde(default)]
+    identity: Option<profile::ProfileIdentity>,
+}
+
+impl PendingLocalReset {
+    fn for_workspace(bytes: &[u8], identity: Option<&profile::ProfileIdentity>) -> Result<Self> {
+        let pending: Self = serde_json::from_slice(bytes)
+            .context("invalid pending local reset; remove it only after checking provider state")?;
+        let original = pending.identity.as_ref().context(
+            "This pending reset predates workspace tracking. Check its outcome in the original workspace before clearing reset-pending.json.",
+        )?;
+        if Some(original) != identity {
+            bail!(
+                "The pending reset belongs to another workspace. Restore the original workspace under this alias to retry."
+            );
+        }
+        Ok(pending)
+    }
+}
+
+fn reset_credentials(
+    paths: &config::Paths,
+    store: &claudectl::auth_store::AuthStore,
+    profile: &profile::Profile,
+) -> Result<(api::CredentialsFile, String)> {
+    let expected = profile
+        .meta
+        .identity()
+        .context("saved account identity is incomplete")?;
+    let current = profile::get_profile_from(paths, &profile.meta.alias)?;
+    if current.meta.identity().as_ref() != Some(&expected) {
+        bail!("saved workspace changed during reset");
+    }
+    let credentials =
+        if profile::get_active_from(paths)?.as_deref() == Some(profile.meta.alias.as_str()) {
+            let live = store
+                .read_oauth_account()?
+                .as_ref()
+                .and_then(profile::ProfileIdentity::from_oauth_account);
+            if live.as_ref() != Some(&expected) {
+                bail!("active Claude Code login does not match this account");
+            }
+            store.read_credentials()?
+        } else {
+            current.read_credentials()?
+        };
+    let organization = expected
+        .organization_uuid
+        .context("saved account identity has no verified organization")?;
+    Ok((credentials, organization))
 }
 
 fn local_reset(alias: &str, fetched: &super::status::FetchedUsage) -> Result<String> {
     let paths = config::default_paths()?;
     let profile = profile::get_profile_from(&paths, alias)?;
+    if fetched.identity.is_none() || fetched.identity != profile.meta.identity() {
+        bail!("usage does not match this account and workspace");
+    }
     let usage = fetched
         .usage
         .as_ref()
@@ -248,9 +290,6 @@ fn local_reset(alias: &str, fetched: &super::status::FetchedUsage) -> Result<Str
     }
     let exhausted = usage_exhausted(Some(usage));
     let offers = usage.cedar_ember.as_ref();
-    if fetched.is_active && fetched.account_uuid.is_none() {
-        bail!("active Claude Code login does not match this account");
-    }
     let lock_path = profile.dir.join("reset.lock");
     let lock = std::fs::File::options()
         .read(true)
@@ -260,14 +299,10 @@ fn local_reset(alias: &str, fetched: &super::status::FetchedUsage) -> Result<Str
         .open(&lock_path)?;
     lock.try_lock()
         .context("another reset is already in progress")?;
-    let organization = local_organization(&profile)?;
-    let token = if fetched.is_active {
-        claudectl::auth_store::AuthStore::real(paths.clone())
-            .read_credentials()?
-            .claude_ai_oauth
-            .access_token
-    } else {
-        profile.read_credentials()?.claude_ai_oauth.access_token
+    let store = claudectl::auth_store::AuthStore::real(paths.clone());
+    let (credentials, organization) = {
+        let _auth_lock = store.lock_auth_state()?;
+        reset_credentials(&paths, &store, &profile)?
     };
     let pending_path = profile.dir.join("reset-pending.json");
     let save_pending = |pending: &PendingLocalReset| -> Result<()> {
@@ -280,8 +315,7 @@ fn local_reset(alias: &str, fetched: &super::status::FetchedUsage) -> Result<Str
         Ok(())
     };
     let pending = match std::fs::read(&pending_path) {
-        Ok(bytes) => serde_json::from_slice::<PendingLocalReset>(&bytes)
-            .context("invalid pending local reset; remove it only after checking provider state")?,
+        Ok(bytes) => PendingLocalReset::for_workspace(&bytes, fetched.identity.as_ref())?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let offers = offers.context("no usable reset offer")?;
             let windows = exhausted.iter().map(String::as_str).collect::<Vec<_>>();
@@ -296,6 +330,7 @@ fn local_reset(alias: &str, fetched: &super::status::FetchedUsage) -> Result<Str
                     }
                 };
             let pending = PendingLocalReset {
+                identity: fetched.identity.clone(),
                 grant_id: preferred_grant_id.to_owned(),
                 request_id: format!(
                     "local-{}",
@@ -315,11 +350,11 @@ fn local_reset(alias: &str, fetched: &super::status::FetchedUsage) -> Result<Str
         .build()?;
     let response = client
         .post(api::reset_rate_limits_url(
-            organization,
+            &organization,
             grant_id,
             &pending.request_id,
         )?)
-        .bearer_auth(token)
+        .bearer_auth(credentials.claude_ai_oauth.access_token)
         .header(api::OAUTH_BETA_HEADER.0, api::OAUTH_BETA_HEADER.1)
         .header(reqwest::header::USER_AGENT, api::CLAUDE_CLI_USER_AGENT)
         .json(
@@ -361,32 +396,12 @@ fn local_dry_run(
     alias: &str,
     local_profile: &profile::Profile,
 ) -> Result<()> {
-    let active = profile::get_active_from(paths)?;
-    let is_active = active.as_deref() == Some(local_profile.meta.alias.as_str());
-    let creds = if is_active {
-        let store = claudectl::auth_store::AuthStore::real(paths.clone());
-        let live_uuid = store
-            .read_oauth_account()
-            .ok()
-            .flatten()
-            .and_then(|account| account.get("accountUuid")?.as_str().map(str::to_owned));
-        if !local_profile
-            .meta
-            .account_uuid()
-            .is_some_and(|saved| live_uuid.as_deref() == Some(saved))
-        {
-            bail!("active Claude Code login does not match this account");
-        }
-        store.read_credentials()?
-    } else {
-        local_profile.read_credentials()?
-    };
-    let _ = local_organization(local_profile)?;
+    let store = claudectl::auth_store::AuthStore::real(paths.clone());
+    let (creds, _) = reset_credentials(paths, &store, local_profile)?;
     let pending_path = local_profile.dir.join("reset-pending.json");
     if pending_path.exists() {
         let bytes = std::fs::read(&pending_path)?;
-        let _: PendingLocalReset = serde_json::from_slice(&bytes)
-            .context("invalid pending local reset; remove it only after checking provider state")?;
+        PendingLocalReset::for_workspace(&bytes, local_profile.meta.identity().as_ref())?;
         println!("Dry run: no request sent; no reset redeemed.");
         println!("Account: {alias} (local)");
         println!("Offer: pending local reset replay");
@@ -459,6 +474,9 @@ pub fn reset(alias: &str, yes: bool, dry_run: bool) -> Result<()> {
         let fetched =
             super::status::fetch_alias(&alias, claudectl::usage_cache::FetchMode::Refresh)?
                 .context("account usage unavailable")?;
+        if fetched.is_active && fetched.identity.is_none() {
+            bail!("active Claude Code login does not match this account");
+        }
         let pending_path = local_profile.dir.join("reset-pending.json");
         if pending_path.exists() {
             confirm(&alias, yes)?;
@@ -472,9 +490,6 @@ pub fn reset(alias: &str, yes: bool, dry_run: bool) -> Result<()> {
             .context("reset requires fresh usage")?;
         if fetched.error.is_some() || !fetched.snapshot.is_fresh_at(now) {
             bail!("reset requires fresh usage");
-        }
-        if fetched.is_active && fetched.account_uuid.is_none() {
-            bail!("active Claude Code login does not match this account");
         }
         let exhausted = usage_exhausted(Some(usage));
         let offers = usage

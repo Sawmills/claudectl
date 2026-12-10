@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use crate::api;
 use crate::auth_store::AuthStore;
 use crate::config::Paths;
-use crate::profile;
+use crate::profile::{self, ProfileIdentity};
 
 pub const TOKEN_FD_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR";
 pub const CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
@@ -255,18 +255,30 @@ pub struct ExecRequest {
 /// endpoint; tests supply a fake through the library API only.
 pub trait IdentitySource {
     fn account_uuid(&self, access_token: &str) -> anyhow::Result<Option<String>>;
+
+    /// Older sources can identify an account without identifying its workspace.
+    fn profile_identity(&self, access_token: &str) -> anyhow::Result<Option<ProfileIdentity>> {
+        Ok(self
+            .account_uuid(access_token)?
+            .map(|account_uuid| ProfileIdentity {
+                account_uuid,
+                organization_uuid: None,
+            }))
+    }
 }
 
 pub struct LiveIdentity;
 
 impl IdentitySource for LiveIdentity {
     fn account_uuid(&self, access_token: &str) -> anyhow::Result<Option<String>> {
-        Ok(api::fetch_oauth_account(access_token)?.and_then(|account| {
-            account
-                .get("accountUuid")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-        }))
+        Ok(self
+            .profile_identity(access_token)?
+            .map(|id| id.account_uuid))
+    }
+    fn profile_identity(&self, access_token: &str) -> anyhow::Result<Option<ProfileIdentity>> {
+        Ok(api::fetch_oauth_account(access_token)?
+            .as_ref()
+            .and_then(ProfileIdentity::from_oauth_account))
     }
 }
 
@@ -321,7 +333,7 @@ impl std::fmt::Display for ExecError {
 /// the token cannot reach a log through formatting.
 pub struct Prepared {
     alias: String,
-    account_uuid: String,
+    identity: ProfileIdentity,
     email: Option<String>,
     token: String,
     token_expires_at_ms: i64,
@@ -543,37 +555,36 @@ pub fn prepare(
     let oauth = &creds.claude_ai_oauth;
     let expires_at_ms = oauth.expires_at.unwrap_or_default();
 
-    let saved_uuid = saved
-        .meta
-        .account_uuid()
-        .map(str::to_string)
-        .ok_or_else(|| {
-            ExecError::Identity(format!(
-                "'{alias}' has no saved accountUuid; run `claudectl login {alias}` again"
-            ))
-        })?;
+    let saved_identity = saved.meta.identity().ok_or_else(|| {
+        ExecError::Identity(format!(
+            "'{alias}' has no saved accountUuid; run `claudectl login {alias}` again"
+        ))
+    })?;
     if let Some(expected) = &req.expect_account
-        && expected != &saved_uuid
+        && expected != &saved_identity.account_uuid
     {
         return Err(ExecError::Identity(format!(
-            "'{alias}' is account {saved_uuid}, expected {expected}"
+            "'{alias}' does not match the expected account"
         )));
     }
-    let token_uuid = identity
-        .account_uuid(&oauth.access_token)
+    let token_identity = identity
+        .profile_identity(&oauth.access_token)
         .map_err(|e| ExecError::Identity(format!("account lookup failed: {e:#}")))?
         .ok_or_else(|| ExecError::Identity("account lookup returned no account".into()))?;
-    if token_uuid != saved_uuid {
+    if token_identity.account_uuid != saved_identity.account_uuid
+        || (saved_identity.organization_uuid.is_some()
+            && token_identity.organization_uuid != saved_identity.organization_uuid)
+    {
         return Err(ExecError::Identity(format!(
-            "'{alias}' token belongs to account {token_uuid}, profile says {saved_uuid}"
+            "'{alias}' token does not match the saved account and workspace"
         )));
     }
     // ~/.claude.json and the active marker can lag the live credentials (a
     // switch that failed half way). Ask the identity service which account
     // owns the live token itself; refuse when it is this account or unknown.
     if let Some(live_token) = &live_token {
-        let live_uuid = identity
-            .account_uuid(live_token)
+        let live_identity = identity
+            .profile_identity(live_token)
             .ok()
             .flatten()
             .ok_or_else(|| {
@@ -581,7 +592,7 @@ pub fn prepare(
                     "live refresh ownership unknown: cannot identify the live login's account (if Claude Code is idle, use it once so it refreshes its token, then retry)".into(),
                 )
             })?;
-        if live_uuid == saved_uuid {
+        if live_identity.may_share_grant(&saved_identity) {
             return Err(ExecError::Refused(format!(
                 "'{alias}' is the same account as the live login; claudectl cannot prove it holds an independent grant"
             )));
@@ -601,7 +612,7 @@ pub fn prepare(
 
     Ok(Prepared {
         alias,
-        account_uuid: saved_uuid,
+        identity: saved_identity,
         email: saved.meta.email().map(str::to_string),
         token: oauth.access_token.clone(),
         token_expires_at_ms: expires_at_ms,
@@ -613,13 +624,12 @@ pub fn prepare(
 }
 
 /// Decide refresh ownership and lifetime. The caller holds the auth lock.
-/// With `expected = (token, account_uuid)`, the saved token and the saved
-/// account identity must still be the ones `prepare` verified.
+/// Recheck the saved token and workspace verified by `prepare` before spawning.
 fn check_ownership(
     paths: &Paths,
     store: &AuthStore,
     alias: &str,
-    expected: Option<(&str, &str)>,
+    expected: Option<(&str, &ProfileIdentity)>,
     min_valid: Duration,
 ) -> Result<(crate::api::CredentialsFile, Option<String>), ExecError> {
     let active = profile::get_active_from(paths)
@@ -662,7 +672,7 @@ fn check_ownership(
                 "'{alias}' credentials changed during preparation; run again"
             )));
         }
-        if saved.meta.account_uuid() != Some(account) {
+        if saved.meta.identity().as_ref() != Some(account) {
             return Err(ExecError::Identity(format!(
                 "'{alias}' saved account identity changed during preparation; run again"
             )));
@@ -679,6 +689,7 @@ fn check_ownership(
         .as_ref()
         .map(|live| live.claude_ai_oauth.access_token.clone());
     let mut witnesses = Vec::new();
+    let mut live_accounts = Vec::new();
     if let Some(live) = live {
         witnesses.push(live.claude_ai_oauth);
     }
@@ -686,7 +697,10 @@ fn check_ownership(
         // Fail closed: an unreadable active profile could be the only link
         // between this saved alias and the live grant.
         let active_creds = profile::get_profile_from(paths, active)
-            .and_then(|active_profile| active_profile.read_credentials())
+            .and_then(|active_profile| {
+                live_accounts.extend(active_profile.meta.identity());
+                active_profile.read_credentials()
+            })
             .map_err(|e| {
                 ExecError::Refused(format!(
                     "live refresh ownership unknown: active profile credentials unreadable ({})",
@@ -697,15 +711,7 @@ fn check_ownership(
     }
     // Grant lineage is not recorded: after a rotation and `claudectl save`,
     // an older saved copy of the live grant matches no witness token. Two
-    // saved logins of the same account cannot be shown to hold independent
-    // grants, so refuse any profile of the live login's account.
-    let mut live_accounts: Vec<String> = Vec::new();
-    if let Some(active) = active.as_deref()
-        && let Ok(active_profile) = profile::get_profile_from(paths, active)
-        && let Some(uuid) = active_profile.meta.account_uuid()
-    {
-        live_accounts.push(uuid.to_string());
-    }
+    // logins for the same account require distinct, identified workspaces.
     let live_identity = store.read_oauth_account().map_err(|e| {
         ExecError::Refused(format!(
             "live refresh ownership unknown: live identity unreadable ({})",
@@ -714,10 +720,9 @@ fn check_ownership(
     })?;
     match live_identity
         .as_ref()
-        .and_then(|account| account.get("accountUuid"))
-        .and_then(|uuid| uuid.as_str())
+        .and_then(ProfileIdentity::from_oauth_account)
     {
-        Some(uuid) => live_accounts.push(uuid.to_string()),
+        Some(identity) => live_accounts.push(identity),
         // A live login whose account is unknown could be this profile's
         // account; fail closed instead of skipping the check.
         None if live_present => {
@@ -727,8 +732,10 @@ fn check_ownership(
         }
         None => {}
     }
-    if let Some(uuid) = saved.meta.account_uuid()
-        && live_accounts.iter().any(|live| live == uuid)
+    if let Some(identity) = saved.meta.identity()
+        && live_accounts
+            .iter()
+            .any(|live| live.may_share_grant(&identity))
     {
         return Err(ExecError::Refused(format!(
             "'{alias}' is the same account as the live login; claudectl cannot prove it holds an independent grant"
@@ -940,7 +947,7 @@ fn run_in_dir(
                 paths,
                 store,
                 &prepared.alias,
-                Some((&prepared.token, &prepared.account_uuid)),
+                Some((&prepared.token, &prepared.identity)),
                 req.min_valid,
             )?;
             // The live owner was identified for this exact live token.
@@ -1959,7 +1966,7 @@ pub mod signals {
 fn receipt_base(prepared: &Prepared, config_dir: &Path, req: &ExecRequest) -> serde_json::Value {
     serde_json::json!({
         "alias": prepared.alias,
-        "account_uuid": prepared.account_uuid,
+        "account_uuid": prepared.identity.account_uuid,
         "email": prepared.email,
         "executable": prepared.program,
         "executable_sha256": prepared.program_sha256,

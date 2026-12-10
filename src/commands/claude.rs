@@ -13,6 +13,7 @@ use claudectl::auth_store::AuthStore;
 use claudectl::config;
 use claudectl::exec::{self, ExecRequest, LiveIdentity, SelfIdentity};
 use claudectl::lane::{self, Lane, RateLimitHit};
+use claudectl::profile::ProfileIdentity;
 use claudectl::usage_cache::FetchMode;
 
 use crate::commands::status::{self, FetchedUsage};
@@ -62,7 +63,7 @@ fn run_inner(launch: LaunchArgs) -> Result<i32> {
         None => choose(
             &status::fetch_all_usages()?,
             &tried,
-            live_uuid(&store).as_deref(),
+            live_identity(&store).as_ref(),
         )
         .context("no rate-limited account with room; run claudectl status")?,
     };
@@ -101,7 +102,7 @@ fn run_inner(launch: LaunchArgs) -> Result<i32> {
                 alias = choose(
                     &status::fetch_all_usages()?,
                     &tried,
-                    live_uuid(&store).as_deref(),
+                    live_identity(&store).as_ref(),
                 )
                 .context("no other rate-limited account with room; run claudectl status")?;
                 continue;
@@ -125,7 +126,7 @@ fn run_inner(launch: LaunchArgs) -> Result<i32> {
         let Some(next) = choose(
             &status::fetch_all_usages()?,
             &tried,
-            live_uuid(&store).as_deref(),
+            live_identity(&store).as_ref(),
         ) else {
             bail!(
                 "{alias} reached its limit and no other rate-limited account has room; \
@@ -322,17 +323,22 @@ fn limit_check(alias: &str) -> Limit {
 /// The next account: rate-limited (never billed), with fresh usage below
 /// every limit, not the live login, and not tried in this launch, ranked by
 /// the shared earliest-week-reset rule. A missing window counts as unavailable.
-fn choose(fetched: &[FetchedUsage], tried: &[String], live_uuid: Option<&str>) -> Option<String> {
+fn choose(
+    fetched: &[FetchedUsage],
+    tried: &[String],
+    live: Option<&ProfileIdentity>,
+) -> Option<String> {
     let usable_until = chrono::Utc::now().timestamp() + MIN_VALID.as_secs() as i64;
     let candidates: Vec<_> = fetched
         .iter()
         .filter(|f| !f.is_active && !tried.contains(&f.alias))
         // The live login's account, also when the active marker is stale:
         // exec refuses it.
-        .filter(|f| live_uuid.is_none() || f.account_uuid.as_deref() != live_uuid)
-        // exec refuses a profile without a known account or with a token that
-        // expires within MIN_VALID; do not rank one.
-        .filter(|f| f.account_uuid.is_some())
+        .filter(|f| {
+            f.identity
+                .as_ref()
+                .is_some_and(|id| live.is_none_or(|live| !id.may_share_grant(live)))
+        })
         .filter(|f| f.token_expiry_secs.is_some_and(|at| at >= usable_until))
         .filter(|f| {
             f.usage.as_ref().is_some_and(|usage| {
@@ -345,15 +351,14 @@ fn choose(fetched: &[FetchedUsage], tried: &[String], live_uuid: Option<&str>) -
     claudectl::accounts::best(&candidates).map(|i| candidates[i].name.clone())
 }
 
-/// The live login's account UUID from `~/.claude.json`.
-fn live_uuid(store: &AuthStore) -> Option<String> {
+/// The workspace of the live Claude Code login.
+fn live_identity(store: &AuthStore) -> Option<ProfileIdentity> {
     store
         .read_oauth_account()
         .ok()
-        .flatten()?
-        .get("accountUuid")?
-        .as_str()
-        .map(str::to_string)
+        .flatten()
+        .as_ref()
+        .and_then(ProfileIdentity::from_oauth_account)
 }
 
 /// An explicitly chosen account that is not proven rate-limited may bill
@@ -430,7 +435,10 @@ mod tests {
             alias: alias.into(),
             plan: plan.map(str::to_string),
             usage: Some(serde_json::from_str(usage).unwrap()),
-            account_uuid: Some(format!("uuid-{alias}")),
+            identity: Some(ProfileIdentity {
+                account_uuid: format!("uuid-{alias}"),
+                organization_uuid: None,
+            }),
             token_expiry_secs: Some(now + 3_600),
             snapshot: Snapshot {
                 fresh: true,
@@ -567,7 +575,7 @@ mod tests {
         let room =
             format!(r#"{{"five_hour":{{"utilization":1}},"seven_day":{{"utilization":1}},{OFF}}}"#);
         let mut no_uuid = fetched("no-uuid", &room, Some("max"));
-        no_uuid.account_uuid = None;
+        no_uuid.identity = None;
         let mut expiring = fetched("expiring", &room, Some("max"));
         expiring.token_expiry_secs = Some(chrono::Utc::now().timestamp() + 60);
         let mut no_expiry = fetched("no-expiry", &room, Some("max"));
@@ -583,7 +591,25 @@ mod tests {
             fetched("a", &room, Some("max")),
             fetched("b", &room, Some("max")),
         ];
-        assert_eq!(choose(&accounts, &[], Some("uuid-a")).as_deref(), Some("b"));
+        assert_eq!(
+            choose(&accounts, &[], accounts[0].identity.as_ref()).as_deref(),
+            Some("b")
+        );
+    }
+
+    #[test]
+    fn automatic_selection_can_choose_another_workspace_for_the_same_account() {
+        let room =
+            format!(r#"{{"five_hour":{{"utilization":1}},"seven_day":{{"utilization":1}},{OFF}}}"#);
+        let mut personal = fetched("personal", &room, Some("pro"));
+        let saved = personal.identity.as_mut().unwrap();
+        saved.organization_uuid = Some("personal".into());
+        let mut live = saved.clone();
+        live.organization_uuid = Some("work".into());
+        assert_eq!(
+            choose(&[personal], &[], Some(&live)).as_deref(),
+            Some("personal")
+        );
     }
 
     #[test]

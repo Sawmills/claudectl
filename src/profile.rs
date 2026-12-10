@@ -7,6 +7,39 @@ use crate::api::CredentialsFile;
 use crate::auth_store::AuthStore;
 use crate::config::{self, Paths};
 
+/// Claude's account and, when known, the workspace of one OAuth login.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileIdentity {
+    pub account_uuid: String,
+    pub organization_uuid: Option<String>,
+}
+
+pub(crate) fn identity_field(value: &serde_json::Value) -> Option<&str> {
+    value.as_str().filter(|s| {
+        !s.is_empty() && s.len() <= 256 && s.trim() == *s && !s.chars().any(char::is_control)
+    })
+}
+
+impl ProfileIdentity {
+    pub fn from_oauth_account(account: &serde_json::Value) -> Option<Self> {
+        let field = |key: &str| account.get(key).and_then(identity_field).map(str::to_owned);
+        Some(Self {
+            account_uuid: field("accountUuid")?,
+            organization_uuid: field("organizationUuid"),
+        })
+    }
+
+    /// Two logins for one account may share a grant unless both workspaces are known to differ.
+    pub fn may_share_grant(&self, other: &Self) -> bool {
+        self.account_uuid == other.account_uuid
+            && self
+                .organization_uuid
+                .as_ref()
+                .zip(other.organization_uuid.as_ref())
+                .is_none_or(|(left, right)| left == right)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct AccountMeta {
     pub alias: String,
@@ -20,6 +53,10 @@ pub struct AccountMeta {
 }
 
 impl AccountMeta {
+    pub fn identity(&self) -> Option<ProfileIdentity> {
+        ProfileIdentity::from_oauth_account(self.oauth_account.as_ref()?)
+    }
+
     pub fn email(&self) -> Option<&str> {
         self.oauth_account.as_ref()?.get("emailAddress")?.as_str()
     }
@@ -35,6 +72,62 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// Older activations without identity metadata could leave the previous
+    /// workspace in Claude's settings. It cannot identify this profile.
+    pub fn live_account(&self, store: &AuthStore) -> Result<Option<serde_json::Value>> {
+        if self.meta.oauth_account.is_none() {
+            return Ok(None);
+        }
+        store.read_oauth_account()
+    }
+
+    /// A conflicting identity is a different login. When the identity is incomplete,
+    /// require a credential in common, or leave the live login in place for recovery.
+    pub fn matches_login(
+        &self,
+        live: Option<&serde_json::Value>,
+        credentials: &CredentialsFile,
+    ) -> Result<bool> {
+        match (
+            live.and_then(ProfileIdentity::from_oauth_account),
+            self.meta.identity(),
+        ) {
+            (Some(live), Some(saved)) => {
+                if !live.may_share_grant(&saved) {
+                    return Ok(false);
+                }
+                if live.organization_uuid.is_some() && saved.organization_uuid.is_some() {
+                    return Ok(true);
+                }
+            }
+            _ if self
+                .meta
+                .email()
+                .zip(live.and_then(|a| a["emailAddress"].as_str()))
+                .is_some_and(|(saved, current)| {
+                    !saved.is_empty() && !current.is_empty() && !saved.eq_ignore_ascii_case(current)
+                }) =>
+            {
+                return Ok(false);
+            }
+            _ => {}
+        }
+        let linked = self.read_credentials().is_ok_and(|saved| {
+            let saved = saved.claude_ai_oauth;
+            let live = &credentials.claude_ai_oauth;
+            (!saved.access_token.is_empty() && saved.access_token == live.access_token)
+                || saved.refresh_token.as_deref().is_some_and(|token| {
+                    !token.is_empty() && Some(token) == live.refresh_token.as_deref()
+                })
+        });
+        if !linked {
+            bail!(
+                "The live login may hold the only current credentials for this workspace. Save it with claudectl save <distinct-alias> before switching."
+            );
+        }
+        Ok(true)
+    }
+
     fn ensure_local(&self) -> Result<()> {
         let root = self
             .dir
@@ -241,32 +334,20 @@ pub fn switch_to(store: &AuthStore, paths: &Paths, alias: &str) -> Result<String
     let profile = get_profile_from(paths, alias)?;
     let creds = profile.read_credentials()?;
     store.ensure_keychain_ready()?;
-    preflight_identity_state(store, &profile)?;
+    store.preflight_oauth_account_write()?;
 
     // Fold tokens Claude Code rotated back into the outgoing profile before we
     // overwrite the live auth; otherwise they're lost and the profile later
     // looks expired even though the seat is fine. Keep the capture in memory
     // until the target write succeeds, so a failed switch does not mutate the
     // outgoing saved profile.
-    let outgoing = prepare_outgoing_capture(store, paths);
+    let outgoing = prepare_outgoing_capture(store, paths)?;
 
     store
         .write_credentials_after_live_commit(&creds, move || persist_outgoing_capture(outgoing))?;
-    match &profile.meta.oauth_account {
-        Some(account) => store.write_oauth_account(account)?,
-        None => eprintln!(
-            "warning: profile '{alias}' has no stored identity; ~/.claude.json oauthAccount left unchanged"
-        ),
-    }
+    store.replace_oauth_account(profile.meta.oauth_account.as_ref())?;
     set_active_from(paths, alias)?;
     Ok(profile.meta.email().unwrap_or("unknown").to_string())
-}
-
-fn preflight_identity_state(store: &AuthStore, profile: &Profile) -> Result<()> {
-    if profile.meta.oauth_account.is_some() {
-        store.preflight_oauth_account_write()?;
-    }
-    Ok(())
 }
 
 struct OutgoingCapture {
@@ -277,36 +358,31 @@ struct OutgoingCapture {
 
 /// Best-effort read of the live (possibly rotated) tokens for the active
 /// profile. Skipped with a warning when the live identity no longer matches
-/// the profile (the user logged in manually over it). Never blocks a switch.
-fn prepare_outgoing_capture(store: &AuthStore, paths: &Paths) -> Option<OutgoingCapture> {
+/// the profile. Preserve the live login if a legacy workspace cannot be verified.
+fn prepare_outgoing_capture(store: &AuthStore, paths: &Paths) -> Result<Option<OutgoingCapture>> {
     let Ok(Some(alias)) = get_active_from(paths) else {
-        return None;
+        return Ok(None);
     };
     let Ok(profile) = get_profile_from(paths, &alias) else {
-        return None;
+        return Ok(None);
     };
     let Ok(live_creds) = store.read_credentials() else {
-        return None;
+        return Ok(None);
     };
-    let live_account = store.read_oauth_account().unwrap_or(None);
+    let live_account = profile.live_account(store)?;
 
-    if !identity_matches(live_account.as_ref(), &profile.meta) {
-        let live = live_account
-            .as_ref()
-            .and_then(|a| a.get("emailAddress"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
+    if !profile.matches_login(live_account.as_ref(), &live_creds)? {
         eprintln!(
-            "warning: live login ({live}) does not match active profile '{alias}'; skipping token capture"
+            "warning: could not confirm the live workspace for active profile '{alias}'; skipping token capture"
         );
-        return None;
+        return Ok(None);
     }
 
-    Some(OutgoingCapture {
+    Ok(Some(OutgoingCapture {
         profile,
         live_creds,
         live_account,
-    })
+    }))
 }
 
 fn persist_outgoing_capture(capture: Option<OutgoingCapture>) {
@@ -326,24 +402,6 @@ fn persist_outgoing_capture(capture: Option<OutgoingCapture>) {
         if let Err(e) = write_account_meta(&capture.profile.dir, &meta) {
             eprintln!("warning: failed to update identity for profile '{alias}': {e}");
         }
-    }
-}
-
-/// Positive identity match required: accountUuid when both sides have it,
-/// otherwise emailAddress. Unknown on either side → no match (safer to skip
-/// capture than to corrupt a profile with another account's tokens).
-fn identity_matches(live: Option<&serde_json::Value>, meta: &AccountMeta) -> bool {
-    let Some(live) = live else {
-        return false;
-    };
-    let live_uuid = live.get("accountUuid").and_then(|v| v.as_str());
-    if let (Some(live_uuid), Some(meta_uuid)) = (live_uuid, meta.account_uuid()) {
-        return live_uuid == meta_uuid;
-    }
-    let live_email = live.get("emailAddress").and_then(|v| v.as_str());
-    match (live_email, meta.email()) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
     }
 }
 
@@ -606,6 +664,81 @@ mod tests {
                 .access_token,
             "t2"
         );
+    }
+
+    #[test]
+    fn switching_to_an_unidentified_profile_does_not_adopt_the_previous_workspace() {
+        let (_tmp, paths, store) = setup();
+        let previous = serde_json::json!({"accountUuid":"member","organizationUuid":"work"});
+        save_profile_to(&paths, "known", &creds("known"), Some(previous.clone())).unwrap();
+        save_profile_to(&paths, "unknown", &creds("unknown"), None).unwrap();
+        switch_to(&store, &paths, "known").unwrap();
+        switch_to(&store, &paths, "unknown").unwrap();
+        assert!(store.read_oauth_account().unwrap().is_none());
+        // An older claudectl could have left this field behind on activation.
+        store.write_oauth_account(&previous).unwrap();
+        switch_to(&store, &paths, "known").unwrap();
+        assert!(
+            get_profile_from(&paths, "unknown")
+                .unwrap()
+                .meta
+                .oauth_account
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_legacy_rotation_preserves_the_only_live_copy() {
+        let (_tmp, paths, store) = setup();
+        let mut live = account("member@example.org", "member");
+        save_profile_to(&paths, "old", &creds("before"), Some(live.clone())).unwrap();
+        save_profile_to(&paths, "next", &creds("next"), None).unwrap();
+        switch_to(&store, &paths, "old").unwrap();
+        live["organizationUuid"] = serde_json::json!("work");
+        store.write_oauth_account(&live).unwrap();
+        let mut rotated = creds("after");
+        rotated.claude_ai_oauth.refresh_token = Some("rotated".into());
+        store.write_credentials(&rotated).unwrap();
+        assert!(switch_to(&store, &paths, "next").is_err());
+        assert!(
+            store
+                .read_credentials()
+                .unwrap()
+                .claude_ai_oauth
+                .access_token
+                == "after"
+        );
+        assert_eq!(get_active_from(&paths).unwrap().as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn switching_never_captures_another_workspace_under_the_same_email() {
+        for live_workspace in [Some("personal"), None] {
+            let (_tmp, paths, store) = setup();
+            let mut work = account("member@example.org", "member");
+            work["organizationUuid"] = serde_json::json!("work");
+            let mut personal = account("member@example.org", "member");
+            personal["organizationUuid"] = serde_json::json!(live_workspace);
+            let saved = save_profile_to(&paths, "work", &creds("original"), Some(work)).unwrap();
+            save_profile_to(&paths, "next", &creds("next"), None).unwrap();
+            switch_to(&store, &paths, "work").unwrap();
+
+            let mut other_grant = creds("other");
+            other_grant.claude_ai_oauth.refresh_token = Some("other-refresh".into());
+            store.write_credentials(&other_grant).unwrap();
+            store.write_oauth_account(&personal).unwrap();
+            let switched = switch_to(&store, &paths, "next");
+            assert_eq!(switched.is_ok(), live_workspace.is_some());
+
+            assert!(
+                saved
+                    .read_credentials()
+                    .unwrap()
+                    .claude_ai_oauth
+                    .access_token
+                    == "original"
+            );
+        }
     }
 
     #[test]

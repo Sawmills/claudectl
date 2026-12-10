@@ -31,6 +31,8 @@ pub struct Sample {
     /// The account behind the alias when sampled; an alias saved again for
     /// another login must not show this account's usage.
     pub account_uuid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_uuid: Option<String>,
     pub five_hour: Option<Window>,
     pub seven_day: Option<Window>,
 }
@@ -67,6 +69,26 @@ pub struct Active<'a> {
 /// fresh usage or no known account for it, so the statusline never shows
 /// another account's data.
 pub fn record(paths: &Paths, active: Option<Active<'_>>, now: i64) -> Result<()> {
+    let workspace = active.as_ref().and_then(|entry| {
+        let saved = crate::profile::get_profile_from(paths, entry.alias)
+            .ok()?
+            .meta
+            .identity()?;
+        let live = live_identity(paths)?;
+        (entry.account_uuid == Some(saved.account_uuid.as_str()) && saved == live)
+            .then_some(live.organization_uuid)
+            .flatten()
+    });
+    record_for_workspace(paths, active, workspace.as_deref(), now)
+}
+
+/// Bind a usage observation to the workspace verified by the caller.
+pub fn record_for_workspace(
+    paths: &Paths,
+    active: Option<Active<'_>>,
+    organization: Option<&str>,
+    now: i64,
+) -> Result<()> {
     let path = sample_path(paths);
     let sample = active.and_then(|active| {
         let usage = active.usage?;
@@ -75,6 +97,7 @@ pub fn record(paths: &Paths, active: Option<Active<'_>>, now: i64) -> Result<()>
             sampled_at: now,
             alias: active.alias.to_string(),
             account_uuid: active.account_uuid?.to_string(),
+            organization_uuid: Some(organization?.to_owned()),
             five_hour: Window::from_usage(usage.five_hour.as_ref()),
             seven_day: Window::from_usage(usage.seven_day.as_ref()),
         })
@@ -114,9 +137,11 @@ fn render_sample(paths: &Paths, now: i64) -> Option<String> {
     }
     let alias = crate::profile::validate_alias(&sample.alias).ok()?;
     let profile = crate::profile::get_profile_from(paths, alias).ok()?;
-    if profile.meta.account_uuid() != Some(sample.account_uuid.as_str())
-        || live_account_uuid(paths).as_deref() != Some(sample.account_uuid.as_str())
-    {
+    let sampled = crate::profile::ProfileIdentity {
+        account_uuid: sample.account_uuid,
+        organization_uuid: Some(sample.organization_uuid?),
+    };
+    if profile.meta.identity()? != sampled || live_identity(paths)? != sampled {
         return None;
     }
     let age = now.checked_sub(sample.sampled_at)?;
@@ -145,13 +170,10 @@ const MAX_CLAUDE_JSON_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The live login's account from `~/.claude.json`, a local file: no network
 /// and no Keychain.
-fn live_account_uuid(paths: &Paths) -> Option<String> {
+fn live_identity(paths: &Paths) -> Option<crate::profile::ProfileIdentity> {
     let bytes = read_capped(&paths.claude_json(), MAX_CLAUDE_JSON_BYTES)?;
     let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    json.get("oauthAccount")?
-        .get("accountUuid")?
-        .as_str()
-        .map(str::to_string)
+    crate::profile::ProfileIdentity::from_oauth_account(json.get("oauthAccount")?)
 }
 
 fn read_sample(path: &Path) -> Option<Sample> {
@@ -238,7 +260,7 @@ mod tests {
     fn set_live_login(paths: &Paths, uuid: &str) {
         std::fs::write(
             paths.claude_json(),
-            serde_json::json!({ "oauthAccount": { "accountUuid": uuid } }).to_string(),
+            serde_json::json!({ "oauthAccount": { "accountUuid": uuid, "organizationUuid": "work" } }).to_string(),
         )
         .unwrap();
     }
@@ -250,7 +272,7 @@ mod tests {
             paths,
             alias,
             &creds,
-            Some(serde_json::json!({ "accountUuid": uuid })),
+            Some(serde_json::json!({ "accountUuid": uuid, "organizationUuid": "work" })),
         )
         .unwrap();
     }
@@ -320,6 +342,30 @@ mod tests {
         let line = render(&paths, NOW).unwrap();
         assert!(line.starts_with("0evila-very-long-lab "), "{line}");
         assert!(!line.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn a_statusline_sample_does_not_follow_the_same_account_into_another_workspace() {
+        let (_tmp, paths) = setup("work");
+        let data = usage(10.0, 38.0);
+        record(&paths, active(&paths, "work", None, Some(&data)), NOW).unwrap();
+        assert!(render(&paths, NOW).is_some());
+        let profile = crate::profile::get_profile_from(&paths, "work").unwrap();
+        let mut account = profile.meta.oauth_account.clone().unwrap();
+        account["organizationUuid"] = serde_json::json!("personal");
+        crate::profile::save_profile_to(
+            &paths,
+            "work",
+            &profile.read_credentials().unwrap(),
+            Some(account.clone()),
+        )
+        .unwrap();
+        std::fs::write(
+            paths.claude_json(),
+            serde_json::json!({"oauthAccount":account}).to_string(),
+        )
+        .unwrap();
+        assert!(render(&paths, NOW).is_none());
     }
 
     #[test]

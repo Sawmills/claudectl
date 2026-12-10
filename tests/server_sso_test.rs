@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex};
 
 #[path = "server_sso/dashboard_login.rs"]
 mod dashboard_login;
+#[path = "server_sso/workspaces.rs"]
+mod workspaces;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Hd {
@@ -85,6 +87,8 @@ struct Issuer {
     /// Discovery names a token endpoint nobody listens on: the provider is unreachable.
     dead_token: Arc<std::sync::atomic::AtomicBool>,
     claude_exchange: Arc<Mutex<Option<(axum::http::StatusCode, Value)>>>,
+    /// Per-token profile and usage responses for accounts that share an email.
+    workspaces: Arc<Mutex<std::collections::HashMap<String, (Value, u8)>>>,
     usage: Arc<Mutex<Option<Value>>>,
     usage_reads: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -132,6 +136,7 @@ async fn issuer() -> (Issuer, tokio::task::JoinHandle<()>) {
         next: Arc::default(),
         dead_token: Arc::default(),
         claude_exchange: Arc::default(),
+        workspaces: Arc::default(),
         usage: Arc::default(),
         usage_reads: Arc::default(),
     };
@@ -169,7 +174,12 @@ async fn issuer() -> (Issuer, tokio::task::JoinHandle<()>) {
         )
         .route(
             "/claude-token",
-            post(|State(i): State<Issuer>| async move {
+            post(|State(i): State<Issuer>, Json(request): Json<Value>| async move {
+                if let Some(access) = request["refresh_token"].as_str().and_then(|r| r.strip_prefix("fixture-refresh/"))
+                    && i.workspaces.lock().unwrap().contains_key(access)
+                {
+                    return (axum::http::StatusCode::OK, Json(workspaces::grant(&format!("{access}/rotated"))));
+                }
                 let (status, body) = i.claude_exchange.lock().unwrap().take().expect("prepared Claude exchange");
                 (status, Json(body))
             }),
@@ -177,8 +187,11 @@ async fn issuer() -> (Issuer, tokio::task::JoinHandle<()>) {
         // The synthetic Claude profile: one identity per access token, for seeded accounts.
         .route(
             "/api/oauth/profile",
-            get(|headers: axum::http::HeaderMap| async move {
+            get(|State(i): State<Issuer>, headers: axum::http::HeaderMap| async move {
                 let token = headers["authorization"].to_str().unwrap().trim_start_matches("Bearer ");
+                if let Some((profile, _)) = i.workspaces.lock().unwrap().get(token) {
+                    return Ok(Json(profile.clone()));
+                }
                 if token == dashboard_login::UNRECOGNIZED_ACCESS {
                     return Err(axum::http::StatusCode::FORBIDDEN);
                 }
@@ -191,6 +204,10 @@ async fn issuer() -> (Issuer, tokio::task::JoinHandle<()>) {
                 |State(i): State<Issuer>, headers: axum::http::HeaderMap| async move {
                     i.usage_reads
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let token = headers["authorization"].to_str().unwrap().trim_start_matches("Bearer ");
+                    if let Some((_, used)) = i.workspaces.lock().unwrap().get(token) {
+                        return Ok(Json(json!({"five_hour":{"utilization":used}, "seven_day":{"utilization":used}})));
+                    }
                     let Some(mut payload) = i.usage.lock().unwrap().clone() else {
                         return Err(axum::http::StatusCode::NOT_FOUND);
                     };
@@ -222,6 +239,7 @@ async fn issuer() -> (Issuer, tokio::task::JoinHandle<()>) {
 }
 
 struct Fixture {
+    allowed_email: String,
     _root: tempfile::TempDir,
     server: Arc<app::Server>,
     origin: String,
@@ -264,7 +282,7 @@ impl Fixture {
             Some(url) => app::StoreConfig::Postgres(url),
             None => app::StoreConfig::File(state),
         };
-        let server = app::Server::open(app::Config {
+        let server_config = app::Config {
             store,
             key,
             allowed_users: vec!["amir@sawmills.ai".into()],
@@ -277,12 +295,13 @@ impl Fixture {
                 api: issuer.origin.clone(),
                 token: format!("{}/claude-token", issuer.origin),
             },
-        })
-        .await
-        .unwrap();
+        };
+        let allowed_email = server_config.allowed_users[0].clone();
+        let server = app::Server::open(server_config).await.unwrap();
         let router = app::router(server.clone());
         let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         Self {
+            allowed_email,
             _root: root,
             server,
             origin,

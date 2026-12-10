@@ -13,7 +13,19 @@ pub fn run(alias: Option<&str>) -> Result<()> {
 
     let alias = match alias {
         Some(a) => profile::validate_alias(a)?.to_string(),
-        None => default_alias_from_account(account.as_ref())?,
+        None => {
+            let email = default_alias_from_account(account.as_ref())?;
+            let email = profile::validate_alias(&email)?;
+            if paths.profiles_dir().join(email).try_exists()? {
+                let saved = profile::get_profile_from(&paths, email)?;
+                if !saved.matches_login(account.as_ref(), &creds)? {
+                    anyhow::bail!(
+                        "That email already names a saved profile. Save this workspace with claudectl save <distinct-alias>."
+                    );
+                }
+            }
+            email.to_owned()
+        }
     };
 
     let saved = profile::save_profile_to(&paths, &alias, &creds, account)?;

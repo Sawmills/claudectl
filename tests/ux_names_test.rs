@@ -281,6 +281,22 @@ fn status_resolves_the_short_name_of_a_server_account() {
             .any(|l| l.contains("amir2") && l.contains("ready")),
         "{stdout}"
     );
+    let report = env.claudectl(&["status", "amir2", "--json"]);
+    let report: Value = serde_json::from_slice(&report.stdout).unwrap();
+    let alias = report["server"]["accounts"][0]["alias"].as_str().unwrap();
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.contains(alias) && line.contains("ready")),
+        "focused status must show the selectable full alias"
+    );
+    let command = format!("claudectl run {alias}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == format!("Next: {command}"))
+    );
+    assert_eq!(report["next"].as_str(), Some(command.as_str()));
     // The cached view, from the usage the live read saved, resolves the same name.
     let output = env.claudectl(&["status", "amir2", "--cached"]);
     let stdout = String::from_utf8_lossy(&output.stdout);

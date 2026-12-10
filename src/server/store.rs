@@ -118,8 +118,9 @@ pub enum AdmitOutcome {
     Committed,
     /// A delete cancelled the pending admission or the login flow.
     Cancelled,
-    /// Another account holds the alias or the Claude identity, or the expected predecessor
-    /// is missing or moved.
+    /// Another live account holds this exact Claude account and organization.
+    IdentityTaken,
+    /// Another account holds the alias, or the expected predecessor is missing or moved.
     Conflict,
 }
 

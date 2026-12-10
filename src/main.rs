@@ -43,7 +43,9 @@ enum Commands {
         args: Vec<std::ffi::OsString>,
     },
     /// Add a Claude account to the account server (opens the Claude sign-in)
-    #[command(after_help = "Example:\n  claudectl add work")]
+    #[command(
+        after_help = "Example:\n  claudectl add personal\n\nFor another account under the same email, use a distinct name and choose its workspace during Claude sign-in."
+    )]
     Add {
         /// Name for the new account
         name: String,

@@ -220,6 +220,13 @@ async fn login_failures() {
             "changed Claude identity",
         ),
         (
+            Attempt::Exchange(StatusCode::OK, grant("token-saved")),
+            "login_identity_already_exists",
+            "This Claude account and workspace are already added",
+            "choose the other workspace or account",
+            "already added",
+        ),
+        (
             Attempt::Exchange(StatusCode::OK, json!({"access_token":ACCESS})),
             "login_incomplete_grant_retained",
             "Claude sign-in needs another check",

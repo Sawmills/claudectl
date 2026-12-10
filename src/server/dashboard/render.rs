@@ -526,7 +526,7 @@ pub(super) fn add_page(email: &str, csrf: &str) -> String {
         email,
         "Add a Claude account",
         &format!(
-            r#"<p>Name the account (for example amir8), then sign in to Claude with it.</p><form class="form" method="post" action="/accounts/add">{}<label for="alias">Account name</label><input id="alias" name="alias" required maxlength="64" autocomplete="off" spellcheck="false" placeholder="amir8"><button class="button primary" type="submit">Continue to Claude sign-in</button></form>"#,
+            r#"<p>Choose a distinct name, such as personal or work2. To add another account under the same email, choose its workspace or account during Claude sign-in.</p><form class="form" method="post" action="/accounts/add">{}<label for="alias">Account name</label><input id="alias" name="alias" required maxlength="64" autocomplete="off" spellcheck="false" placeholder="personal"><button class="button primary" type="submit">Continue to Claude sign-in</button></form>"#,
             csrf_field(csrf)
         ),
     )

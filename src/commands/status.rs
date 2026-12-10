@@ -17,7 +17,7 @@ use comfy_table::{
 pub struct FetchedUsage {
     pub snapshot: Snapshot,
     pub alias: String,
-    pub account_uuid: Option<String>,
+    pub identity: Option<profile::ProfileIdentity>,
     pub label: Option<String>,
     /// `subscriptionType` from the saved credentials, such as "max" or "team".
     pub plan: Option<String>,
@@ -152,7 +152,7 @@ pub fn run(alias: Option<&str>, mode: FetchMode, details: bool, json: bool) -> R
     }
     if json {
         let now = chrono::Utc::now().timestamp();
-        let mut report = report_json(&local, &view, &remote, now);
+        let mut report = report_json(&local, &view, &remote, now, alias.is_some());
         #[cfg(unix)]
         {
             report["sessions"] = serde_json::json!(deferred_status(&paths));
@@ -172,7 +172,10 @@ pub fn run(alias: Option<&str>, mode: FetchMode, details: bool, json: bool) -> R
         .chain(&remote)
         .collect();
     if !details {
-        print!("{}", compact(&fetched, chrono::Utc::now().timestamp()));
+        print!(
+            "{}",
+            compact(&fetched, chrono::Utc::now().timestamp(), alias.is_some())
+        );
         print_restart_status(&paths)?;
         return Ok(());
     }
@@ -407,6 +410,7 @@ fn report_json(
     view: &claudectl::central::ServerView,
     remote: &[FetchedUsage],
     now: i64,
+    focused: bool,
 ) -> serde_json::Value {
     let mut report = status_json(local, now);
     report["server"] = server_json(view, remote, now);
@@ -427,7 +431,7 @@ fn report_json(
     report["best"] = claudectl::accounts::best(&candidates)
         .map(|i| both[i].alias.clone())
         .into();
-    let compact = compact(&both, now);
+    let compact = compact(&both, now, focused);
     report["next"] = compact
         .lines()
         .last()
@@ -572,13 +576,14 @@ fn record_statusline_entry(paths: &config::Paths, entry: Option<&FetchedUsage>) 
     let now = chrono::Utc::now().timestamp();
     let active = entry.map(|f| claudectl::statusline::Active {
         alias: &f.alias,
-        account_uuid: f.account_uuid.as_deref(),
+        account_uuid: f.identity.as_ref().map(|id| id.account_uuid.as_str()),
         usage: f
             .usage
             .as_ref()
             .filter(|_| f.error.is_none() && f.snapshot.is_fresh_at(now)),
     });
-    if let Err(error) = claudectl::statusline::record(paths, active, now) {
+    let workspace = entry.and_then(|f| f.identity.as_ref()?.organization_uuid.as_deref());
+    if let Err(error) = claudectl::statusline::record_for_workspace(paths, active, workspace, now) {
         eprintln!("warning: statusline sample not updated: {error:#}");
     }
 }
@@ -617,11 +622,12 @@ fn fetch_usages_with_refresh(
             .build()?;
         let mut fetched = Vec::new();
         let mut refreshes = std::collections::HashMap::<String, Result<api::OauthCreds>>::new();
-        for profile in profiles {
+        for listed in profiles {
             // Switching and saved-profile mutations use this same lock. Read
             // ownership and credentials only after acquiring it, and retain it
             // through refresh and persistence. Usage GETs do not hold it.
             let auth_lock = store.lock_auth_state()?;
+            let profile = profile::get_profile_from(paths, profile::validate_alias(&listed.meta.alias)?)?;
             let active = profile::get_active_from(paths)?;
             // A migrated account runs from the server. The live login may still hold its
             // retired grant until the user logs out: read no live or saved credential for it.
@@ -650,24 +656,26 @@ fn fetch_usages_with_refresh(
                 creds.claude_ai_oauth.refresh_token.as_deref().map(UsageCache::key)
             });
             let is_active = active.as_deref() == Some(profile.meta.alias.as_str());
-            let saved_uuid = profile.meta.account_uuid().map(str::to_string);
-            // The active alias is checked with the live credentials. Name its
-            // account only when the live login is still that account.
-            let account_uuid = if is_active {
-                let live_uuid = store.read_oauth_account().ok().flatten().and_then(|account| {
-                    account.get("accountUuid")?.as_str().map(str::to_string)
-                });
-                saved_uuid.filter(|saved| live_uuid.as_deref() == Some(saved.as_str()))
-            } else {
-                saved_uuid
-            };
             let mut result = FetchedUsage {
                 alias: profile.meta.alias.clone(),
                 label: profile.meta.label.clone(),
-                account_uuid,
+                identity: profile.meta.identity(),
                 is_active,
                 ..FetchedUsage::default()
             };
+            if is_active {
+                let live_account = profile.live_account(store).ok().flatten();
+                let matches = live_creds.as_ref().is_some_and(|creds| {
+                    profile.matches_login(live_account.as_ref(), creds).unwrap_or(false)
+                });
+                result.identity = live_account.as_ref().and_then(profile::ProfileIdentity::from_oauth_account);
+                if !matches {
+                    result.identity = None;
+                    result.error = Some("cannot confirm that the active Claude Code login matches this profile".into());
+                    fetched.push(result);
+                    continue;
+                }
+            }
             let creds = if is_active {
                 live_creds
                     .clone()
@@ -1338,15 +1346,18 @@ fn limit_reset_notes(fetched: &[&FetchedUsage], now: i64) -> String {
 }
 
 /// One line per account and one final `Next:` recommendation, with optional reset notes.
-fn compact(fetched: &[&FetchedUsage], now: i64) -> String {
+fn compact(fetched: &[&FetchedUsage], now: i64, focused: bool) -> String {
     use claudectl::accounts::{self, State};
     if fetched.is_empty() {
         return "No accounts yet.\n\nNext: claudectl server connect <server-url> --name <machine>, then claudectl add <name>\n".into();
     }
     let candidates: Vec<_> = fetched.iter().map(|f| candidate_of(f, now)).collect();
     let best = accounts::best(&candidates);
-    let names =
-        accounts::short_names(&fetched.iter().map(|f| f.alias.as_str()).collect::<Vec<_>>());
+    let names = if focused {
+        fetched.iter().map(|f| f.alias.clone()).collect()
+    } else {
+        accounts::short_names(&fetched.iter().map(|f| f.alias.as_str()).collect::<Vec<_>>())
+    };
     let show_fable = candidates
         .iter()
         .any(|c| c.windows.iter().any(|w| w.name == "Fable"));
@@ -1493,6 +1504,12 @@ fn compact(fetched: &[&FetchedUsage], now: i64) -> String {
     out.push('\n');
     out.push_str(&limit_reset_notes(fetched, now));
     match best {
+        Some(i) if focused && fetched[i].on_server => {
+            out.push_str(&format!(
+                "Next: claudectl run {}\n",
+                claudectl::shell::arg(&fetched[i].alias)
+            ));
+        }
         Some(i) if fetched[i].on_server => {
             out.push_str(&format!("Next: claudectl run   (picks {})\n", names[i]));
         }
@@ -1514,7 +1531,7 @@ fn compact(fetched: &[&FetchedUsage], now: i64) -> String {
             match unpicked {
                 Some(i) if fetched[i].on_server => out.push_str(&format!(
                     "Next: claudectl run {}   (not picked automatically: it may bill)\n",
-                    claudectl::shell::arg(&names[i])
+                    claudectl::shell::arg(&fetched[i].alias)
                 )),
                 Some(i) => out.push_str(&format!(
                     "Next: claudectl use {}   (not picked automatically: it may bill)\n",
@@ -1826,7 +1843,10 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(
-                fetched[0].account_uuid.as_deref(),
+                fetched[0]
+                    .identity
+                    .as_ref()
+                    .map(|id| id.account_uuid.as_str()),
                 expected,
                 "live login {live}"
             );
@@ -2083,6 +2103,11 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        store
+            .write_oauth_account(
+                &serde_json::json!({"accountUuid":"earlier", "organizationUuid":"work"}),
+            )
+            .unwrap();
         let fresh =
             fetch_usages_with_refresh(&store, &paths, None, FetchMode::Refresh, async |_, _| {
                 panic!("Claude Code owns the live grant")
@@ -2092,7 +2117,80 @@ mod tests {
         assert!(
             fresh
                 .iter()
+                .find(|row| row.is_active)
+                .unwrap()
+                .identity
+                .is_none(),
+            "an unidentified alias must not inherit a workspace from an earlier activation"
+        );
+        assert!(
+            fresh
+                .iter()
                 .all(|f| f.snapshot.fresh && f.usage.is_some() && f.error.is_none())
+        );
+
+        // A direct login or a replaced alias can leave the active marker behind.
+        // Its old name must never inherit the other login's cached usage.
+        let mut unrelated = creds.clone();
+        unrelated.claude_ai_oauth.access_token = "other-access".into();
+        unrelated.claude_ai_oauth.refresh_token = Some("other-grant".into());
+        profile::save_profile_to(&paths, "active", &unrelated, None).unwrap();
+        let rows = fetch_usages_with_refresh(
+            &store,
+            &paths,
+            Some("active"),
+            FetchMode::Cached,
+            async |_, _| panic!("reading cached status must not refresh"),
+        )
+        .unwrap();
+        assert!(
+            rows[0].usage.is_none(),
+            "unverified active alias inherited live usage"
+        );
+        assert!(rows[0].error.is_some());
+    }
+
+    #[test]
+    fn status_keeps_a_replaced_alias_metadata_with_its_credentials() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = config::Paths::from_home(tmp.path().to_owned());
+        paths.ensure_dirs().unwrap();
+        let store = AuthStore::file_only(paths.clone());
+        let save = |alias: &str, workspace: &str, plan: &str| {
+            let credentials = serde_json::from_value(serde_json::json!({
+                "claudeAiOauth": {"accessToken":workspace,"refreshToken":format!("fixture-{workspace}"),
+                                  "subscriptionType":plan, "expiresAt":1}
+            })).unwrap();
+            profile::save_profile_to(
+                &paths,
+                alias,
+                &credentials,
+                Some(serde_json::json!({
+                    "accountUuid":"member", "organizationUuid":workspace
+                })),
+            )
+            .unwrap();
+        };
+        save("first", "probe", "team");
+        save("second", "work", "team");
+        let rows =
+            fetch_usages_with_refresh(&store, &paths, None, FetchMode::Normal, async |_, grant| {
+                if grant.access_token == "probe" {
+                    save("second", "personal", "pro");
+                }
+                anyhow::bail!("synthetic refresh unavailable")
+            })
+            .unwrap();
+        let second = rows.iter().find(|row| row.alias == "second").unwrap();
+        assert_eq!(second.plan.as_deref(), Some("pro"));
+        assert_eq!(
+            second
+                .identity
+                .as_ref()
+                .unwrap()
+                .organization_uuid
+                .as_deref(),
+            Some("personal")
         );
     }
 
@@ -2364,7 +2462,7 @@ mod tests {
             },
         ];
         let refs: Vec<&FetchedUsage> = rows.iter().collect();
-        let text = compact(&refs, now);
+        let text = compact(&refs, now, false);
         let lines: Vec<&str> = text.lines().collect();
         // Header, three accounts, a blank line, one Next line.
         assert_eq!(lines.len(), 6, "{text}");
@@ -2449,7 +2547,7 @@ mod tests {
         println!("{}", summary_table(&accounts, true));
         let refs: Vec<&FetchedUsage> = rows.iter().collect();
         println!("=== AFTER: claudectl ===");
-        print!("{}", compact(&refs, now));
+        print!("{}", compact(&refs, now, false));
     }
 
     #[test]
@@ -2459,7 +2557,7 @@ mod tests {
             "a@x.io",
             r#"{"five_hour":{"utilization":100},"seven_day":{"utilization":1},"extra_usage":{"is_enabled":false}}"#,
         );
-        let text = compact(&[&full], now);
+        let text = compact(&[&full], now, false);
         assert!(text.contains("5h limit"), "{text}");
         assert!(
             text.lines()
@@ -2469,7 +2567,7 @@ mod tests {
             "{text}"
         );
         assert_eq!(
-            compact(&[], now).lines().last().unwrap(),
+            compact(&[], now, false).lines().last().unwrap(),
             "Next: claudectl server connect <server-url> --name <machine>, then claudectl add <name>"
         );
     }
@@ -2483,7 +2581,7 @@ mod tests {
             Some("max"),
         );
         assert_eq!(
-            compact(&[&local], now).lines().last().unwrap(),
+            compact(&[&local], now, false).lines().last().unwrap(),
             "Next: claudectl use work"
         );
     }
@@ -2495,12 +2593,12 @@ mod tests {
         let may_bill = r#"{"five_hour":{"utilization":1},"seven_day":{"utilization":1}}"#;
         let remote = server("work; touch PWNED", may_bill);
         assert_eq!(
-            compact(&[&remote], now).lines().last().unwrap(),
+            compact(&[&remote], now, false).lines().last().unwrap(),
             "Next: claudectl run 'work; touch PWNED'   (not picked automatically: it may bill)"
         );
         let local = fetched_json("my work", may_bill, Some("max"));
         assert_eq!(
-            compact(&[&local], now).lines().last().unwrap(),
+            compact(&[&local], now, false).lines().last().unwrap(),
             "Next: claudectl use 'my work'   (not picked automatically: it may bill)"
         );
         let free = fetched_json(
@@ -2509,7 +2607,7 @@ mod tests {
             Some("max"),
         );
         assert_eq!(
-            compact(&[&free], now).lines().last().unwrap(),
+            compact(&[&free], now, false).lines().last().unwrap(),
             "Next: claudectl use 'my work'"
         );
     }
@@ -2520,17 +2618,32 @@ mod tests {
             "amir3@sawmills.ai",
             r#"{"five_hour":{"utilization":100},"extra_usage":{"is_enabled":false}}"#,
         );
-        let text = compact(&[&full], 1_500);
+        let text = compact(&[&full], 1_500, false);
         let row = text.lines().find(|l| l.contains("amir3")).unwrap();
         assert!(row.contains("5h limit"), "{text}");
         assert!(!text.contains("(picks"), "{text}");
     }
 
     #[test]
+    fn focused_billing_advice_uses_the_full_alias() {
+        let billed = server(
+            "work@example.org",
+            r#"{"five_hour":{"utilization":1},"seven_day":{"utilization":1}}"#,
+        );
+        let text = compact(&[&billed], 1500, false);
+        assert!(
+            text.lines()
+                .last()
+                .unwrap()
+                .contains("claudectl run work@example.org ")
+        );
+    }
+
+    #[test]
     fn compact_marks_every_account_that_may_bill() {
         let may_bill = r#"{"five_hour":{"utilization":1},"seven_day":{"utilization":1}}"#;
         let remote = server("amir3@sawmills.ai", may_bill);
-        let text = compact(&[&remote], 1_500);
+        let text = compact(&[&remote], 1_500, false);
         let row = text.lines().find(|l| l.contains("amir3")).unwrap();
         assert!(row.contains("ready (may bill)"), "{text}");
     }
@@ -2611,7 +2724,7 @@ mod tests {
             ),
         );
         let view = claudectl::central::ServerView::NotConnected;
-        let report = report_json(&[local], &view, &[remote], 1_500);
+        let report = report_json(&[local], &view, &[remote], 1_500, false);
         let is = |v: &Value, kind: &str| match kind {
             "string" => v.is_string(),
             "bool" => v.is_boolean(),

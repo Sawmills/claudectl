@@ -91,7 +91,7 @@ pub fn ensure_local_grant(
     if !migrations.try_exists()? {
         return Ok(());
     }
-    let candidate = identity(meta).ok();
+    let candidate = meta.identity();
     let hashes = digests(creds);
     for entry in std::fs::read_dir(migrations)? {
         let file = entry?.path().join("journal.json");
@@ -100,7 +100,9 @@ pub fn ensure_local_grant(
         }
         let journal: Journal = serde_json::from_slice(&private_read(&file)?)
             .context("invalid migration fence; local credentials unchanged")?;
-        if candidate.as_ref() == Some(&journal.identity)
+        if candidate
+            .as_ref()
+            .is_some_and(|local| journal.identity.may_own(local))
             || hashes.iter().any(|h| journal.grant_digests.contains(h))
         {
             bail!("account or grant is fenced for server migration; local restoration refused");
@@ -160,18 +162,23 @@ fn identity(meta: &profile::AccountMeta) -> Result<Identity> {
     )
 }
 fn identity_of(value: &Value) -> Result<Identity> {
-    let field = |key: &str| {
-        value
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .context("migration identity incomplete")
-    };
+    let id = profile::ProfileIdentity::from_oauth_account(value)
+        .context("migration identity incomplete")?;
     Ok(Identity {
-        account_uuid: field("accountUuid")?,
-        organization_uuid: field("organizationUuid")?,
+        account_uuid: id.account_uuid,
+        organization_uuid: id
+            .organization_uuid
+            .context("migration identity incomplete")?,
     })
+}
+impl Identity {
+    fn may_own(&self, local: &profile::ProfileIdentity) -> bool {
+        local.account_uuid == self.account_uuid
+            && local
+                .organization_uuid
+                .as_ref()
+                .is_none_or(|org| org == &self.organization_uuid)
+    }
 }
 /// The live login must not hold the grant or the account of an inactive profile.
 fn check_live(
@@ -195,8 +202,8 @@ fn check_live(
         bail!("profile shares the live refresh grant; migration refused");
     }
     if let Some(live) = store.read_oauth_account()?
-        && live.get("accountUuid").and_then(Value::as_str) == Some(&expected.account_uuid)
-        && live.get("organizationUuid").and_then(Value::as_str) == Some(&expected.organization_uuid)
+        && profile::ProfileIdentity::from_oauth_account(&live)
+            .is_some_and(|live| expected.may_own(&live))
     {
         bail!("profile matches the live account; migration refused");
     }
@@ -232,9 +239,10 @@ fn check_others(
             .read_credentials()
             .context("cannot establish ownership of another saved profile")?;
         if shared(creds, &candidate)
-            || identity(&other.meta)
-                .as_ref()
-                .is_ok_and(|id| id == expected)
+            || other
+                .meta
+                .identity()
+                .is_some_and(|local| expected.may_own(&local))
         {
             bail!(
                 "another saved profile holds this grant or account; retire duplicate holders first"
@@ -993,6 +1001,18 @@ mod tests {
         let partial = Some(json!({"accountUuid":"a"}));
         assert!(crate::central::retain_login(&paths, "other", &creds("new"), &partial).is_err());
         assert!(!paths.claudectl_dir().join("retained-logins").exists());
+    }
+
+    #[test]
+    fn saving_another_workspace_respects_the_existing_migration_fence() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path().into());
+        fence(&paths);
+        for (workspace, allowed) in [(Some("personal"), true), (Some("o"), false), (None, false)] {
+            let meta = json!({"accountUuid":"a", "organizationUuid":workspace});
+            let saved = profile::save_profile_to(&paths, "other", &creds("new"), Some(meta));
+            assert_eq!(saved.is_ok(), allowed, "migration ownership decision");
+        }
     }
 
     #[test]

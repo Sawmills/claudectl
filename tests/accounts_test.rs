@@ -68,6 +68,34 @@ fn short_names_drop_a_shared_domain_only() {
 }
 
 #[test]
+fn mixed_aliases_keep_unambiguous_short_names_that_select_the_same_account() {
+    let names = [
+        "dev@example.org",
+        "dev2@example.org",
+        "dev-personal",
+        "DEV@example.net",
+        "local@example.org",
+        "LOCAL",
+    ];
+    let short = accounts::short_names(&names);
+    assert_eq!(
+        short,
+        [
+            "dev@example.org",
+            "dev2",
+            "dev-personal",
+            "DEV@example.net",
+            "local@example.org",
+            "LOCAL"
+        ]
+    );
+    for (display, alias) in short.iter().zip(names) {
+        assert_eq!(accounts::resolve(display, &names).unwrap(), alias);
+    }
+    assert!(accounts::resolve("dev", &names).is_err());
+}
+
+#[test]
 fn a_full_window_is_a_limit_and_fable_counts() {
     assert_eq!(
         accounts::state(&[w("5h", 10.0, None), w("week", 20.0, None)]),

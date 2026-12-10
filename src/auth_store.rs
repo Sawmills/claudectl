@@ -192,6 +192,10 @@ impl AuthStore {
     /// Replace only the `oauthAccount` key in ~/.claude.json, preserving every
     /// other key. Errors on a malformed file rather than clobbering it.
     pub fn write_oauth_account(&self, account: &serde_json::Value) -> Result<()> {
+        self.replace_oauth_account(Some(account))
+    }
+
+    pub(crate) fn replace_oauth_account(&self, account: Option<&serde_json::Value>) -> Result<()> {
         let path = self.paths.claude_json();
         let mut root = if path.exists() {
             let contents = std::fs::read_to_string(&path)
@@ -204,7 +208,13 @@ impl AuthStore {
         let serde_json::Value::Object(obj) = &mut root else {
             bail!("refusing to modify {}: not a JSON object", path.display());
         };
-        obj.insert("oauthAccount".to_string(), account.clone());
+        match account {
+            Some(account) => {
+                obj.insert("oauthAccount".to_string(), account.clone());
+            }
+            None if obj.remove("oauthAccount").is_none() => return Ok(()),
+            None => {}
+        }
         write_atomic_0600(&path, &serde_json::to_string_pretty(&root)?)
     }
 

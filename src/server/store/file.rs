@@ -180,8 +180,11 @@ impl FileStore {
             let alias_taken = t.accounts.values().any(|o| {
                 o.id != a.id && o.user == a.user && o.alias.eq_ignore_ascii_case(&a.alias)
             });
-            if !same || identity_taken || alias_taken {
+            if !same || alias_taken {
                 return (AdmitOutcome::Conflict, false);
+            }
+            if identity_taken {
+                return (AdmitOutcome::IdentityTaken, false);
             }
             t.accounts.insert(a.id.clone(), a.clone());
             t.admissions.insert(
