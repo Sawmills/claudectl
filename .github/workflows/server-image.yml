@@ -8,6 +8,7 @@ on:
       - Cargo.lock
       - src/**
       - deploy/Dockerfile*
+      - experiments/settings-renewal/*.py
       - .github/workflows/server-image.yml
   workflow_dispatch: {}
 
@@ -16,7 +17,6 @@ permissions:
 
 env:
   AWS_REGION: us-east-1
-  IMAGE: 767398060436.dkr.ecr.us-east-1.amazonaws.com/claudectl-server
 
 jobs:
   build:
@@ -44,7 +44,9 @@ jobs:
         with:
           role-to-assume: ${{ vars.SERVER_IMAGE_PUBLISH_ROLE }}
           aws-region: ${{ env.AWS_REGION }}
-      - uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2
+          mask-aws-account-id: true
+      - id: registry
+        uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - id: image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -53,7 +55,9 @@ jobs:
           file: deploy/Dockerfile
           platforms: linux/${{ matrix.arch }}
           push: true
-          tags: ${{ env.IMAGE }}:sha-${{ github.sha }}-${{ matrix.arch }}
+          cache-from: type=gha,scope=claudectl-server-${{ matrix.arch }}
+          cache-to: type=gha,scope=claudectl-server-${{ matrix.arch }},mode=max
+          tags: ${{ steps.registry.outputs.registry }}/claudectl-server:sha-${{ github.sha }}-${{ matrix.arch }}
       - name: Record immutable digest
         env:
           DIGEST: ${{ steps.image.outputs.digest }}
@@ -71,6 +75,9 @@ jobs:
 
   manifest:
     needs: build
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+      artifact_url: ${{ steps.reference.outputs.artifact-url }}
     # trunk-ignore(actionlint/runner-label): Existing Namespace profile
     runs-on: namespace-profile-sawmills-runner
     permissions:
@@ -81,7 +88,9 @@ jobs:
         with:
           role-to-assume: ${{ vars.SERVER_IMAGE_PUBLISH_ROLE }}
           aws-region: ${{ env.AWS_REGION }}
-      - uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2
+          mask-aws-account-id: true
+      - id: registry
+        uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -89,6 +98,9 @@ jobs:
           merge-multiple: true
           path: digests
       - name: Publish manifest and deployment reference
+        id: publish
+        env:
+          IMAGE: ${{ steps.registry.outputs.registry }}/claudectl-server
         run: |
           set -euo pipefail
           amd64="$(cat digests/amd64)"
@@ -102,10 +114,99 @@ jobs:
             printf '::error::Invalid server image digest: %q\n' "$digest" >&2
             exit 1
           fi
-          printf 'Deploy after review: `%s@%s`\n' "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          printf 'Published multi-architecture digest `%s`\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
           printf '%s@%s\n' "$IMAGE" "$digest" > server-image.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: reference
         with:
           name: server-image
           path: server-image.txt
           retention-days: 30
+
+  pin-staging:
+    needs: manifest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'Sawmills/claudectl'
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: pin-staging-server
+      queue: max
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare staging digest
+        id: pin
+        env:
+          DIGEST: ${{ needs.manifest.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          # A slower build may finish after a newer change to the image inputs.
+          git merge-base --is-ancestor "$GITHUB_SHA" HEAD
+          newer=$(git rev-list --first-parent -1 "$GITHUB_SHA..HEAD" -- Cargo.toml Cargo.lock src \
+            ':(glob)deploy/Dockerfile*' ':(glob)experiments/settings-renewal/*.py' .github/workflows/server-image.yml)
+          if [[ -n "$newer" ]]; then
+            echo "Newer image inputs are already on main." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          overlay=deploy/k8s/overlays/staging/kustomization.yaml
+          yq -e '[.images[] | select(.name == "claudectl-server")] | length == 1' "$overlay" >/dev/null
+          yq -i '(.images[] | select(.name == "claudectl-server").digest) = strenv(DIGEST)' "$overlay"
+          echo "short=${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+      - name: Get a token for the staging PR
+        id: token
+        if: steps.pin.outputs.short != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.SAWMILLS_REPO_APP_ID }}
+          private-key: ${{ secrets.SAWMILLS_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Report manual staging recovery
+        if: steps.pin.outputs.short && steps.token.outcome != 'success'
+        env:
+          DIGEST: ${{ needs.manifest.outputs.digest }}
+          ARTIFACT_URL: ${{ needs.manifest.outputs.artifact_url }}
+        run: |
+          {
+            printf 'Download the [server-image artifact](%s) to verify the image reference.\n' "$ARTIFACT_URL"
+            printf 'Open or update a PR setting the server image digest in `deploy/k8s/overlays/staging/kustomization.yaml` to `%s`.\n' "$DIGEST"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::The staging PR needs a maintainer because the App token is unavailable."
+          exit 1
+      - name: Open or update the staging PR
+        id: pr
+        if: steps.pin.outputs.short && steps.token.outcome == 'success'
+        uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7
+        with:
+          token: ${{ steps.token.outputs.token }}
+          branch: automation/pin-staging-server
+          base: main
+          add-paths: deploy/k8s/overlays/staging/kustomization.yaml
+          title: "chore(staging): pin server image ${{ steps.pin.outputs.short }}"
+          commit-message: "chore(staging): pin server image ${{ steps.pin.outputs.short }}"
+          body: |
+            ## Summary
+
+            Pin staging to the multi-architecture server image built from ${{ github.sha }}.
+
+            ## Evidence
+
+            The [publishing run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) verified `${{ needs.manifest.outputs.digest }}`.
+
+            ## Merge Danger
+
+            Staging will use this image at its next sync. Revert this pin PR to restore the previous manifest.
+      - name: Enable auto-merge for the staging PR
+        if: steps.pr.outputs.pull-request-number && steps.pr.outputs.pull-request-operation != 'closed'
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          PR: ${{ steps.pr.outputs.pull-request-number }}
+          PIN_HEAD: ${{ steps.pr.outputs.pull-request-head-sha }}
+        run: |
+          gh pr merge "$PR" --squash --auto --delete-branch --match-head-commit "$PIN_HEAD" ||
+            echo "::warning::Auto-merge unavailable. The staging PR remains open."

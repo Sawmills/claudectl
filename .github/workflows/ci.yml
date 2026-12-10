@@ -18,19 +18,92 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -Dwarnings
 
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: "off"
+  CARGO_PROFILE_TEST_SPLIT_DEBUGINFO: "off"
+
 jobs:
-  check:
-    name: Check
-    # trunk-ignore(actionlint/runner-label): Existing Namespace profile
-    runs-on: ${{ vars.RUNNER_PROVIDER == 'runson' && format('runs-on={0}/cpu=4/ram=8/family=c8a.xlarge/image=ubuntu24-full-x64/spot=false/retry=false/ssh=false', github.run_id) || 'namespace-profile-fleet-small' }}
-    env:
-      CARGO_BUILD_JOBS: 1
-      CARGO_INCREMENTAL: 0
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
-      CARGO_PROFILE_RELEASE_DEBUG: 0
-      CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: off
-      CARGO_PROFILE_TEST_SPLIT_DEBUGINFO: off
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-slim
+    outputs:
+      full: ${{ steps.scope.outputs.full }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          full=true
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # The checkout is the test merge. Treat both sides of a rename as changes.
+            if git diff --quiet --no-renames "$BASE_SHA" HEAD -- . \
+              ':(exclude)*.md' ':(exclude)deploy/k8s/**'; then
+              full=false
+            else
+              status=$?
+              [[ $status == 1 ]] || exit "$status"
+            fi
+          fi
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+
+  lint:
+    name: Format and Clippy
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
+    runs-on: ${{ vars.RUNNER_PROVIDER == 'runson' && format('runs-on={0}/cpu=4/ram=8/family=c8a.xlarge/image=ubuntu24-full-x64/spot=false/retry=false/ssh=false', github.run_id) || 'namespace-profile-sawmills-runner' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-clippy
+      - run: cargo fmt --all -- --check
+      - name: Compile client targets without the server dependencies
+        run: cargo check --locked --all-targets
+      - run: cargo clippy --locked --all-targets --all-features
+
+  tests:
+    name: Tests (${{ matrix.shard }}/4)
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
+    runs-on: ${{ vars.RUNNER_PROVIDER == 'runson' && format('runs-on={0}/cpu=4/ram=8/family=c8a.xlarge/image=ubuntu24-full-x64/spot=false/retry=false/ssh=false', github.run_id) || 'namespace-profile-sawmills-runner' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: check
+          save-if: ${{ matrix.shard == 1 }}
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
+        with:
+          tool: nextest@0.9.152
+      - name: Test with the file store
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: cargo nextest run --locked --all-targets --features server --partition "hash:$SHARD/4" --no-fail-fast
+
+  postgres:
+    name: PostgreSQL tests
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
+    runs-on: ${{ vars.RUNNER_PROVIDER == 'runson' && format('runs-on={0}/cpu=4/ram=8/family=c8a.xlarge/image=ubuntu24-full-x64/spot=false/retry=false/ssh=false', github.run_id) || 'namespace-profile-sawmills-runner' }}
     services:
       postgres:
         image: postgres:16-alpine
@@ -39,52 +112,62 @@ jobs:
         ports:
           - 5432:5432
         options: >-
+          --tmpfs /var/lib/postgresql/data:rw
           --health-cmd "pg_isready -U postgres"
           --health-interval 2s
           --health-timeout 5s
           --health-retries 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Format
-        run: cargo fmt --all -- --check
-
-      - name: Clippy
-        run: cargo clippy --all-targets
-
-      - name: Clippy (account server)
-        run: cargo clippy --all-targets --all-features
-
-      - name: Test
-        run: cargo test --all-targets
-
-      - name: Test (account server, file store)
-        run: cargo test --all-targets --features server
-
-      - name: Test (account server, PostgreSQL)
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: check
+          save-if: false
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
+        with:
+          tool: nextest@0.9.152
+      - name: Test both replicas and the PostgreSQL store
         env:
           CLAUDECTL_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/postgres
-        run: cargo test --all-targets --features server
+        run: >-
+          cargo nextest run --locked --features server --lib
+          --test server_http_test --test server_sso_test --test reset_machine_test
+          -E 'test(/^server::engine::tests::/) | binary(server_http_test) | binary(server_sso_test) | binary(reset_machine_test)'
+          --test-threads 4 --no-fail-fast
 
-      - name: Build
-        run: cargo build --release
-
-      - name: Build (account server)
-        run: cargo build --release --features server --bin claudectl-server
+  check:
+    name: Check
+    needs: [changes, lint, tests, postgres]
+    if: always()
+    runs-on: ubuntu-slim
+    steps:
+      - name: Verify all required jobs
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          FULL: ${{ needs.changes.outputs.full }}
+          LINT: ${{ needs.lint.result }}
+          TESTS: ${{ needs.tests.result }}
+          POSTGRES: ${{ needs.postgres.result }}
+        run: |
+          [[ "$CHANGES" == success ]]
+          case "$FULL" in
+            true) expected=success ;;
+            false) expected=skipped ;;
+            *) exit 1 ;;
+          esac
+          [[ "$LINT" == "$expected" && "$TESTS" == "$expected" && "$POSTGRES" == "$expected" ]]
 
   trunk:
     permissions:
       contents: read
       checks: write
     name: Trunk Check
-    if: github.event_name != 'merge_group' && github.event_name != 'workflow_dispatch'
-    runs-on: ubuntu-slim
+    runs-on: namespace-profile-sawmills-runner
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 2
       - name: Fetch Trunk baseline
@@ -95,7 +178,7 @@ jobs:
         shell: bash
         run: |
           base="$TRUNK_BASE_SHA"
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             echo "all=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -115,9 +198,12 @@ jobs:
           done
           echo "base=$base" >> "$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Trunk tools
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          components: rustfmt, clippy
+          path: ~/.cache/trunk
+          key: trunk-${{ runner.os }}-${{ hashFiles('.trunk/trunk.yaml') }}
+          restore-keys: trunk-${{ runner.os }}-
       - name: Set up Trunk
         timeout-minutes: 2
         uses: trunk-io/trunk-action/setup@04ba50e7658c81db7356da96657e6e77f220bfa3 # v1
@@ -178,21 +264,33 @@ jobs:
 
   build-macos:
     name: Build (macOS)
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: macos-latest
+    needs: changes
+    runs-on: ${{ needs.changes.outputs.full == 'true' && 'macos-15' || 'ubuntu-slim' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Documentation or deployment manifests only
+        if: needs.changes.outputs.full == 'false'
+        run: echo "No build inputs changed."
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: needs.changes.outputs.full == 'true'
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        if: needs.changes.outputs.full == 'true'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: needs.changes.outputs.full == 'true'
+      - name: Build macOS client
+        if: needs.changes.outputs.full == 'true' && !startsWith(github.ref, 'refs/tags/')
+        run: cargo build --locked --bin claudectl
       - name: Build
+        if: startsWith(github.ref, 'refs/tags/')
         run: cargo build --release
-      # The macOS binary for on-device checks of a pull request (no local builds on the Macs).
+      # Keep the release artifact for tag builds.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: startsWith(github.ref, 'refs/tags/')
         with:
           name: claudectl-macos-arm64
           path: target/release/claudectl
           retention-days: 7
       - name: Test
+        if: startsWith(github.ref, 'refs/tags/')
         # Cargo may create jobserver pipes after starting; isolate each test binary.
         env:
           CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER: python3 .github/clean-test-runner.py
