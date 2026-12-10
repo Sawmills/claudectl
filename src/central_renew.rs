@@ -71,6 +71,10 @@ pub(super) enum SessionEnd {
 }
 
 impl SessionEnd {
+    fn session_id(record: &serde_json::Value) -> Option<&str> {
+        record["session_id"].as_str().filter(|id| !id.is_empty())
+    }
+
     fn from_record(value: &serde_json::Value) -> Self {
         if value["owned_shutdown"].as_bool() == Some(true) {
             Self::OwnedShutdown
@@ -130,7 +134,7 @@ pub(super) fn parse_events(text: &str) -> Vec<(i64, Event)> {
                 "Stop" => Event::Stop,
                 "Notification" if v["notification_type"] == "idle_prompt" => Event::IdlePrompt,
                 "SessionEnd" => Event::SessionEnd(
-                    v["session_id"].as_str().map(str::to_owned),
+                    SessionEnd::session_id(&v).map(str::to_owned),
                     SessionEnd::from_record(&v),
                 ),
                 _ => return None,
@@ -201,9 +205,9 @@ pub(super) fn fold(idle: &mut Idle, events: &[(i64, Event)]) {
             Event::Session(session) => {
                 if idle.session.as_ref() != Some(session) {
                     idle.auth_failed = None;
+                    idle.session = Some(session.clone());
+                    idle.ended = None;
                 }
-                idle.session = Some(session.clone());
-                idle.ended = None;
             }
             // Only the end of the current session (or of an unnamed one) means Claude is
             // exiting: after /clear, the old session's end can arrive after the new start.
@@ -769,10 +773,7 @@ pub(super) fn session_end_intent(
     match super::private_read(&dir.join("session-end-error")) {
         Ok(bytes) => {
             let failure: serde_json::Value = serde_json::from_slice(&bytes)?;
-            if !failure["session_id"]
-                .as_str()
-                .is_some_and(|id| Some(id) != session)
-            {
+            if !SessionEnd::session_id(&failure).is_some_and(|id| Some(id) != session) {
                 anyhow::bail!("SessionEnd intent publication failed");
             }
         }
@@ -807,10 +808,7 @@ pub(super) fn session_end_intent(
         value["at"]
             .as_i64()
             .ok_or_else(|| anyhow::anyhow!("SessionEnd intent time unavailable"))?;
-        if value["session_id"]
-            .as_str()
-            .is_some_and(|id| Some(id) != session)
-        {
+        if SessionEnd::session_id(&value).is_some_and(|id| Some(id) != session) {
             continue;
         }
         ended = ended.max(Some(SessionEnd::from_record(&value)));
@@ -1009,6 +1007,21 @@ pub(super) fn record_hook(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_exit_survives_later_idle_notifications_for_the_same_conversation() {
+        let mut idle = idle_state(&parse_events(
+            r#"{"at":1,"event":"SessionStart","session_id":"s"}
+{"at":2,"event":"SessionEnd","session_id":"s","owned_shutdown":false}"#,
+        ));
+        fold(
+            &mut idle,
+            &parse_events(
+                r#"{"at":3,"event":"Notification","session_id":"s","notification_type":"idle_prompt"}"#,
+            ),
+        );
+        assert_eq!(idle.ended, Some(SessionEnd::Stop));
+    }
+
     #[test]
     fn an_ended_session_is_never_restarted_until_a_new_one_starts() {
         // /exit fires SessionEnd, then Claude shuts down: never a restart (CX-0119).

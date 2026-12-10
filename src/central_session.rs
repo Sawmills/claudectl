@@ -531,8 +531,8 @@ struct Failover {
 struct Outcome {
     /// Set only after the monitor itself sent SIGTERM for a renewal.
     restart: Option<Restart>,
-    /// The conversation still active in the old child after the final hook drain.
-    observed_session: Option<String>,
+    /// Also used to drain hooks that finish while the old process group is stopping.
+    activity: Activity,
     /// A renewal state change to record (for example, hooks missing).
     note: Option<String>,
     /// A failover notice for stderr once Claude no longer owns the terminal.
@@ -540,9 +540,25 @@ struct Outcome {
 }
 #[cfg(unix)]
 impl Outcome {
-    fn restart_after_teardown(&self, directory: &Path) -> Result<bool> {
-        let intent = super::renew::session_end_intent(directory, self.observed_session.as_deref())?;
-        Ok(self.restart.is_some() && intent != Some(super::renew::SessionEnd::Stop))
+    fn restart_after_teardown(&mut self, directory: &Path) -> Result<bool> {
+        loop {
+            let session = self.activity.idle.session.clone();
+            // Each hook publishes its intent before appending the event and removing
+            // its marker. Read in that order so a completed exit cannot fall between reads.
+            let pending = super::renew::session_end_intent(directory, session.as_deref())?;
+            read_new_events(&directory.join("events"), &mut self.activity)?;
+            if self.activity.idle.session != session {
+                continue; // Check pending exits for the newly observed conversation.
+            }
+            if pending.max(self.activity.idle.ended) == Some(super::renew::SessionEnd::Stop) {
+                return Ok(false);
+            }
+            self.restart = self
+                .restart
+                .take()
+                .and_then(|restart| restart.with_current_session(session.as_deref()));
+            return Ok(self.restart.is_some());
+        }
     }
 }
 
@@ -617,9 +633,10 @@ fn read_new_events(path: &Path, activity: &mut Activity) -> std::io::Result<()> 
         let valid = record.as_ref().is_ok_and(|record| {
             record["at"].as_i64().is_some()
                 && record["event"].as_str().is_some()
-                && record["session_id"]
-                    .as_str()
-                    .is_some_and(|id| !id.is_empty())
+                && (record["event"] == "SessionEnd"
+                    || record["session_id"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty()))
         });
         if !valid {
             failure = Some(std::io::Error::new(
@@ -1133,7 +1150,7 @@ impl Monitor {
                 // intent above was checked for this final observed conversation.
                 restart.with_current_session(activity.idle.session.as_deref())
             });
-        outcome.observed_session = activity.idle.session;
+        outcome.activity = activity;
         outcome.notice = match (pending.notice.take(), cron_log_error) {
             (Some(notice), Some(error)) => Some(format!("{notice}\n{error}")),
             (notice, error) => notice.or(error),
@@ -1525,7 +1542,7 @@ pub fn run(
         let watcher = std::thread::spawn(move || monitor.watch(stopped));
         let waited = exec::wait_exit_no_reap(pid, terminal.is_some());
         let _ = stop.send(());
-        let outcome = watcher
+        let mut outcome = watcher
             .join()
             .map_err(|_| anyhow::anyhow!("session monitor stopped unexpectedly"))?;
         if let Some(restart) = &outcome.restart {
@@ -2744,7 +2761,7 @@ if os.read(int(sys.argv[3]), 1) == b"G":
             assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
         }
         stop.send(()).unwrap();
-        let outcome = watcher.join().unwrap();
+        let mut outcome = watcher.join().unwrap();
         finished.store(true, Ordering::SeqCst);
         server.join().unwrap();
         if wrapper_stop {
@@ -2758,9 +2775,31 @@ if os.read(int(sys.argv[3]), 1) == b"G":
         }
         if scenario == "late-hook-exit" {
             assert!(outcome.restart.is_some());
-            // A surviving hook can publish after the monitor drains the old leader.
-            super::super::renew::record_hook(directory.parent().unwrap(), &directory,
-                &json!({"hook_event_name":"SessionEnd","session_id":"s","reason":"prompt_input_exit"}).to_string(), now()).unwrap();
+            let record = |event, session, reason| {
+                super::super::renew::record_hook(
+                    directory.parent().unwrap(),
+                    &directory,
+                    &json!({"hook_event_name":event,"session_id":session,"reason":reason})
+                        .to_string(),
+                    now(),
+                )
+                .unwrap();
+            };
+            record("SessionEnd", "s", "other");
+            assert!(outcome.restart_after_teardown(&directory).unwrap());
+            record("SessionStart", "next", "resume");
+            record("SessionEnd", "s", "resume");
+            assert!(outcome.restart_after_teardown(&directory).unwrap());
+            assert_eq!(outcome.restart.as_ref().unwrap().session_id, "next");
+
+            // A surviving hook can still be reading its native SessionEnd payload.
+            let pending = directory.join("session-end-intent.1");
+            atomic(&pending, &json!({"at":now(),"session_id":null})).unwrap();
+            assert!(!outcome.restart_after_teardown(&directory).unwrap());
+            std::fs::remove_file(pending).unwrap();
+
+            // Once the hook completes, only the event log retains the user's exit.
+            record("SessionEnd", "next", "prompt_input_exit");
             assert!(
                 !outcome.restart_after_teardown(&directory).unwrap(),
                 "exit arrived during descendant teardown"
@@ -3275,6 +3314,30 @@ if os.read(int(sys.argv[3]), 1) == b"G":
         assert!(read_new_events(&log, &mut activity).is_err());
         // Missing before any event is no error.
         assert!(read_new_events(&log, &mut Activity::default()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unnamed_exit_stops_the_current_conversation() {
+        let root = tempfile::tempdir().unwrap();
+        let log = root.path().join("events");
+        for session_id in [Value::Null, json!("")] {
+            let end = json!({"event":"SessionEnd","session_id":session_id,"at":2});
+            std::fs::write(
+                &log,
+                format!(
+                    "{}\n{end}\n",
+                    json!({"event":"SessionStart","session_id":"s","at":1})
+                ),
+            )
+            .unwrap();
+            let mut activity = Activity::default();
+            read_new_events(&log, &mut activity).unwrap();
+            assert_eq!(
+                activity.idle.ended,
+                Some(super::super::renew::SessionEnd::Stop)
+            );
+        }
     }
 
     #[cfg(unix)]
