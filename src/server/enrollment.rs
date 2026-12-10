@@ -340,31 +340,101 @@ fn error_page(reason: &str) -> Response {
         detail = detail
     ))
 }
-/// The dashboard's error page: same reasons, wording for a browser sign-in.
+const GOOGLE_SIGN_IN: &str = r#"<a href="/accounts/sign-in">Sign in with Google</a>"#;
+const BACK_TO_ACCOUNTS: &str = r#"<a href="/accounts">Back to accounts</a>"#;
+
 pub(super) fn dashboard_error(error: HttpError) -> Response {
-    let (title, detail) = match error.reason {
+    dashboard_error_page(error, BACK_TO_ACCOUNTS)
+}
+
+pub(super) fn dashboard_sign_in_error(error: HttpError) -> Response {
+    dashboard_error_page(error, GOOGLE_SIGN_IN)
+}
+
+fn dashboard_error_page(error: HttpError, fallback_link: &str) -> Response {
+    let (title, detail, link) = match error.reason {
         "company_identity_required" => (
             "Use your company account",
             "This Google account is not a verified company account. Sign in again with your work account.",
+            GOOGLE_SIGN_IN,
         ),
         "user_not_allowed" | "user_unavailable" | "user_disabled" => (
             "No access to this server",
             "Your account is not on this server's allow list. Ask your admin for access.",
+            GOOGLE_SIGN_IN,
         ),
         "session_expired" => (
             "Your session ended",
             "You signed out, or the session is older than one hour. Sign in again.",
+            GOOGLE_SIGN_IN,
         ),
         "sso_denied" | "invalid_browser_login" | "invalid_sso_state" => (
             "Sign-in did not finish",
             "Google did not confirm who you are, or the link expired. Sign in again.",
+            GOOGLE_SIGN_IN,
+        ),
+        "sso_unavailable" => (
+            "Google sign-in is unavailable",
+            "Wait a minute, then try signing in again.",
+            GOOGLE_SIGN_IN,
+        ),
+        "login_not_started" => (
+            "Claude sign-in could not start",
+            "Return to Accounts and try starting the sign-in or renewal again. If it keeps failing, contact your server administrator.",
+            BACK_TO_ACCOUNTS,
+        ),
+        "login_alias_unavailable" => (
+            "Check the server account alias",
+            "To add an account, enter a new alias without a slash or backslash. If the alias already exists, open that account and renew its sign-in.",
+            BACK_TO_ACCOUNTS,
+        ),
+        "login_not_completed" => (
+            "Claude sign-in could not finish",
+            "Check your accounts. If the account still needs a sign-in, start a new Claude sign-in from Accounts.",
+            BACK_TO_ACCOUNTS,
+        ),
+        "login_invalid_code" => (
+            "The sign-in code is incomplete",
+            "Return to the form and paste the full code#state value from the Claude sign-in tab opened by that form.",
+            BACK_TO_ACCOUNTS,
+        ),
+        "login_state_mismatch" => (
+            "The code does not match this sign-in",
+            "Return to the form and copy the full code#state value from the same Claude sign-in tab you opened for it.",
+            BACK_TO_ACCOUNTS,
+        ),
+        "login_expired" => (
+            "The Claude sign-in expired",
+            "Start the sign-in or renewal again from Accounts. Paste the new code within five minutes.",
+            BACK_TO_ACCOUNTS,
+        ),
+        "login_exchange_rejected" => (
+            "Claude rejected the sign-in code",
+            "Start a new Claude sign-in from Accounts and paste the newest code.",
+            BACK_TO_ACCOUNTS,
+        ),
+        "login_identity_lookup_failed" => (
+            "Claude could not confirm the account",
+            "The server kept the sign-in result. To retry verification, reload this page and confirm that your browser can resubmit the form.",
+            BACK_TO_ACCOUNTS,
+        ),
+        "login_identity_changed" => (
+            "The Claude account or organization changed",
+            "Renew with the original Claude account and organization. To switch to the new identity, remove the server account and add it again.",
+            BACK_TO_ACCOUNTS,
+        ),
+        "login_incomplete_grant_retained" => (
+            "Claude sign-in needs another check",
+            "Open Accounts to check whether the account was saved. If it still needs a sign-in, try again.",
+            BACK_TO_ACCOUNTS,
         ),
         _ => (
             "Something went wrong",
-            "The server could not finish this step. Wait a minute, then sign in again.",
+            "The server could not finish this step. Wait a minute, then try again.",
+            fallback_link,
         ),
     };
-    let detail = format!(r#"{detail}</p><p><a href="/accounts/sign-in">Sign in with Google</a>"#);
+    let detail = format!("{detail}</p><p>{link}");
     let mut response = page(format!(
         include_str!("enrollment/error.html"),
         title = title,
@@ -604,7 +674,7 @@ async fn callback(
         if cookie(&headers, sso.cookie_name("login")).is_some()
             || cookie(&headers, sso.cookie_name("session")).is_some()
         {
-            return Ok(dashboard_error(error));
+            return Ok(dashboard_sign_in_error(error));
         }
         return Err(error);
     };
@@ -618,7 +688,7 @@ async fn callback(
             let proof = (login.verifier, login.nonce);
             return dashboard_callback(&server, sso, &browser, proof, input.code, &headers)
                 .await
-                .or_else(|e| Ok(dashboard_error(e)));
+                .or_else(|e| Ok(dashboard_sign_in_error(e)));
         }
         Destination::Enrollment { device } => device,
     };

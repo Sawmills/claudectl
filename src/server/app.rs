@@ -264,6 +264,20 @@ impl Server {
         self.record_failure(status, reason);
         HttpError { status, reason }
     }
+    pub(super) fn login_error(
+        &self,
+        status: StatusCode,
+        operation: &'static str,
+        reason: &'static str,
+        error: &anyhow::Error,
+    ) -> HttpError {
+        let error = engine::login_diagnostic(error);
+        eprintln!(
+            "{}",
+            json!({"operation":operation, "reason":reason, "error":format!("{error:#}")})
+        );
+        self.error(status, reason)
+    }
     /// Count one failed attempt and log it. The request itself may still succeed.
     fn record_failure(&self, status: StatusCode, reason: &'static str) {
         self.record_failure_for(status, reason, None);
@@ -913,13 +927,13 @@ async fn login_complete(
         })
         .await?
         .map_err(|error| {
-            let reason = engine::login_reason(&error);
-            // Engine errors are fixed texts; no token or code reaches them.
-            eprintln!(
-                "{}",
-                json!({"operation":"login_complete","reason":reason,"error":format!("{error:#}")})
-            );
-            server.error(StatusCode::CONFLICT, reason)
+            // Keep the v2 machine protocol's fallback for incomplete input and a
+            // missing flow. The browser can offer more specific recovery steps.
+            let reason = match engine::login_reason(&error) {
+                "login_invalid_code" | "login_not_completed" => "login_incomplete_grant_retained",
+                reason => reason,
+            };
+            server.login_error(StatusCode::CONFLICT, "login_complete", reason, &error)
         })?;
     server.authorize(&headers).await?;
     Ok(private(result))

@@ -7,6 +7,15 @@ use store::FlowRow;
 const AUTHORIZE: &str = "https://claude.com/cai/oauth/authorize";
 const REDIRECT: &str = "https://platform.claude.com/oauth/code/callback";
 const SCOPES: &str = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins";
+
+#[derive(Debug)]
+pub(super) struct ExchangeRejected(u16);
+impl std::fmt::Display for ExchangeRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Claude rejected the login exchange (HTTP {})", self.0)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Flow {
     machine: String,
@@ -29,7 +38,7 @@ impl Engine {
         alias: &str,
         renew: bool,
     ) -> Result<Login> {
-        let alias = validate_alias(alias)?;
+        let alias = validate_alias(alias).context(LoginRefused("login_alias_unavailable"))?;
         let existing = self
             .store
             .accounts(user)
@@ -37,7 +46,10 @@ impl Engine {
             .into_iter()
             .find(|a| a.alias.eq_ignore_ascii_case(alias));
         if existing.is_some() != renew {
-            bail!("use login renewal for an existing alias, or a new alias for login");
+            return Err(super::refused(
+                "login_alias_unavailable",
+                "use login renewal for an existing alias, or a new alias for login",
+            ));
         }
         let target = match &existing {
             Some(a) => store::FlowTarget::Renew {
@@ -99,7 +111,10 @@ impl Engine {
         pasted: &str,
     ) -> Result<Receipt> {
         if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
-            bail!("invalid login identifier");
+            return Err(super::refused(
+                "login_not_completed",
+                "invalid login identifier",
+            ));
         }
         if let Some(receipt) = self.receipt(user, id).await? {
             // The first call may have failed on its audit append after the admission
@@ -116,7 +131,12 @@ impl Engine {
             .flow(user, id)
             .await?
             .filter(|f| !f.cancelled && !f.consumed)
-            .context("login not found, finished, or cancelled; start a new login")?;
+            .ok_or_else(|| {
+                super::refused(
+                    "login_not_completed",
+                    "login not found, finished, or cancelled; start a new login",
+                )
+            })?;
         let flow: Flow = self.unseal(&row.sealed)?;
         if flow.machine != machine {
             bail!("login does not belong to this user and machine");
@@ -130,10 +150,12 @@ impl Engine {
                 if flow.expires_at < now() {
                     return Err(super::refused("login_expired", "login expired"));
                 }
-                let (code, state) = pasted
-                    .trim()
-                    .split_once('#')
-                    .context("paste code#state from the Claude sign-in page")?;
+                let (code, state) = pasted.trim().split_once('#').ok_or_else(|| {
+                    super::refused(
+                        "login_invalid_code",
+                        "paste code#state from the Claude sign-in page",
+                    )
+                })?;
                 if code.is_empty() || state != flow.state {
                     return Err(super::refused(
                         "login_state_mismatch",
@@ -157,10 +179,7 @@ impl Engine {
                 if !response.status().is_success() {
                     return Err(super::refused(
                         "login_exchange_rejected",
-                        format!(
-                            "Claude rejected the login exchange (HTTP {})",
-                            response.status().as_u16()
-                        ),
+                        ExchangeRejected(response.status().as_u16()),
                     ));
                 }
                 let bytes = match capped_body(response).await {

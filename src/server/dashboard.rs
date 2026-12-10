@@ -309,8 +309,15 @@ async fn start_login(
             &login.id,
             &browser.csrf,
         )),
-        // An invalid name, or a new name that already exists.
-        Err(_) => refuse(server, StatusCode::BAD_REQUEST, "login_not_started"),
+        Err(error) => {
+            let reason = super::engine::login_reason_or(&error, "login_not_started");
+            enrollment::dashboard_error(server.login_error(
+                StatusCode::BAD_REQUEST,
+                "dashboard_login_start",
+                reason,
+                &error,
+            ))
+        }
     }
 }
 #[derive(serde::Deserialize)]
@@ -428,8 +435,15 @@ async fn finish_login(
         .await
     {
         Ok(_) => after("saved"),
-        // The reason only: the code is never logged or shown again.
-        Err(_) => refuse(&server, StatusCode::BAD_REQUEST, "login_not_completed"),
+        Err(error) => {
+            let reason = super::engine::login_reason(&error);
+            enrollment::dashboard_error(server.login_error(
+                StatusCode::BAD_REQUEST,
+                "dashboard_login_complete",
+                reason,
+                &error,
+            ))
+        }
     }
 }
 #[derive(serde::Deserialize)]
@@ -668,7 +682,7 @@ pub(super) fn routes(router: Router<Arc<Server>>) -> Router<Arc<Server>> {
             get(|state| async move {
                 enrollment::sign_in(state)
                     .await
-                    .unwrap_or_else(enrollment::dashboard_error)
+                    .unwrap_or_else(enrollment::dashboard_sign_in_error)
             }),
         )
         .route("/accounts/add", get(add_form).post(add))

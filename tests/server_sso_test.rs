@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
+#[path = "server_sso/dashboard_login.rs"]
+mod dashboard_login;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Hd {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -81,6 +84,7 @@ struct Issuer {
     next: Arc<Mutex<Option<String>>>,
     /// Discovery names a token endpoint nobody listens on: the provider is unreachable.
     dead_token: Arc<std::sync::atomic::AtomicBool>,
+    claude_exchange: Arc<Mutex<Option<(axum::http::StatusCode, Value)>>>,
     usage: Arc<Mutex<Option<Value>>>,
     usage_reads: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -127,6 +131,7 @@ async fn issuer() -> (Issuer, tokio::task::JoinHandle<()>) {
         rogue: Arc::new(key()),
         next: Arc::default(),
         dead_token: Arc::default(),
+        claude_exchange: Arc::default(),
         usage: Arc::default(),
         usage_reads: Arc::default(),
     };
@@ -162,12 +167,22 @@ async fn issuer() -> (Issuer, tokio::task::JoinHandle<()>) {
                 Json(json!({"access_token":"at","token_type":"Bearer","expires_in":3600,"id_token":id_token}))
             }),
         )
+        .route(
+            "/claude-token",
+            post(|State(i): State<Issuer>| async move {
+                let (status, body) = i.claude_exchange.lock().unwrap().take().expect("prepared Claude exchange");
+                (status, Json(body))
+            }),
+        )
         // The synthetic Claude profile: one identity per access token, for seeded accounts.
         .route(
             "/api/oauth/profile",
             get(|headers: axum::http::HeaderMap| async move {
                 let token = headers["authorization"].to_str().unwrap().trim_start_matches("Bearer ");
-                Json(json!({"account":{"uuid":format!("acct-{token}")},"organization":{"uuid":"org"}}))
+                if token == dashboard_login::UNRECOGNIZED_ACCESS {
+                    return Err(axum::http::StatusCode::FORBIDDEN);
+                }
+                Ok(Json(json!({"account":{"uuid":format!("acct-{token}")},"organization":{"uuid":"org"}})))
             }),
         )
         .route(
@@ -221,6 +236,9 @@ impl Drop for Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
+        Self::with_database(claudectl::server::testing::fresh_database().await.unwrap()).await
+    }
+    async fn with_database(database: Option<String>) -> Self {
         let (issuer, issuer_task) = issuer().await;
         let root = tempfile::tempdir().unwrap();
         let (state, key) = (root.path().join("state"), root.path().join("key"));
@@ -242,7 +260,7 @@ impl Fixture {
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
-        let store = match claudectl::server::testing::fresh_database().await.unwrap() {
+        let store = match database {
             Some(url) => app::StoreConfig::Postgres(url),
             None => app::StoreConfig::File(state),
         };
@@ -257,7 +275,7 @@ impl Fixture {
             metrics_token_hash: None,
             endpoints: Endpoints {
                 api: issuer.origin.clone(),
-                token: "http://127.0.0.1:9/token".into(),
+                token: format!("{}/claude-token", issuer.origin),
             },
         })
         .await
@@ -588,7 +606,13 @@ async fn the_home_page_offers_google_sign_in_and_accounts_needs_a_session() {
         set_cookie(&forged, "claudectl-session").is_some_and(|c| c == "claudectl-session="),
         "the stale cookie is expired"
     );
-    assert!(forged.text().await.unwrap().contains("/accounts/sign-in"));
+    assert!(
+        forged
+            .text()
+            .await
+            .unwrap()
+            .contains(r#"<a href="/accounts/sign-in">Sign in with Google</a>"#)
+    );
     // The public page ignores it.
     assert_eq!(
         f.get("/", Some("claudectl-session=forged"))
@@ -597,6 +621,23 @@ async fn the_home_page_offers_google_sign_in_and_accounts_needs_a_session() {
             .as_u16(),
         200
     );
+}
+
+#[tokio::test]
+async fn an_accounts_read_failure_offers_a_retry_from_accounts() {
+    let f = Fixture::new().await;
+    let session = f.session("amir@sawmills.ai").await;
+    // The signed-in session exists, but its sealed record cannot be read.
+    std::fs::rename(
+        f._root.path().join("key"),
+        f._root.path().join("offline-key"),
+    )
+    .unwrap();
+    let response = f.get("/accounts", Some(&session)).await;
+    assert_eq!(response.status().as_u16(), 503);
+    let html = response.text().await.unwrap();
+    assert!(html.contains("Back to accounts"));
+    assert!(!html.contains("/accounts/sign-in"));
 }
 
 #[tokio::test]
@@ -611,6 +652,7 @@ async fn a_personal_google_account_cannot_open_the_dashboard() {
         assert!(set_cookie(&response, "claudectl-session").is_none());
         let body = response.text().await.unwrap();
         assert!(body.contains("Use your company account"), "{body}");
+        assert!(body.contains(r#"<a href="/accounts/sign-in">Sign in with Google</a>"#));
     }
     assert_eq!(f.users().await, 0);
 }
@@ -626,6 +668,18 @@ async fn a_callback_from_another_browser_is_refused() {
         .await;
     assert_eq!(response.status().as_u16(), 401);
     assert!(set_cookie(&response, "claudectl-session").is_none());
+}
+
+#[tokio::test]
+async fn a_denied_google_sign_in_offers_google_sign_in_again() {
+    let f = Fixture::new().await;
+    let mut token = Token::new("amir@sawmills.ai", Some("sawmills.ai"));
+    token.rogue = true;
+    let response = f.dashboard_callback(token, None).await;
+    assert_eq!(response.status().as_u16(), 401);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("Sign-in did not finish"));
+    assert!(body.contains(r#"<a href="/accounts/sign-in">Sign in with Google</a>"#));
 }
 
 #[tokio::test]
@@ -1120,6 +1174,9 @@ async fn a_dashboard_action_needs_the_session_token_and_the_same_origin() {
     ] {
         let response = remove(csrf, origin).await;
         assert_eq!(response.status().as_u16(), 403);
+        let body = response.text().await.unwrap();
+        assert!(body.contains(r#"<a href="/accounts">Back to accounts</a>"#));
+        assert!(!body.contains("/accounts/sign-in"));
     }
     assert!(f.account_id(&amir, "amir-pilot").await.is_some());
 }

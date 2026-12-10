@@ -666,6 +666,9 @@ claudectl-server audit --key-file /keys/vault-key
   whether the provider rotated the refresh token. No line holds a token. A login retry that
   returns the kept receipt writes one more `login` or `renew` line with `reason: retry`, so a
   first line lost to an audit failure is recovered.
+  When a dashboard Claude sign-in fails, stderr identifies the step as
+  `dashboard_login_start` or `dashboard_login_complete`. The `reason` field
+  identifies the failure, and the dashboard shows how to recover.
   Dashboard actions (`account_remove`, `machine_revoke`, `account_reset`) and every Google sign-in that the
   provider answered (`dashboard_sign_in`, `enroll_sign_in`) also write one line, with the
   person as `actor` (`dashboard:<email>` or `enrollment:<email>`; a refusal names the person
