@@ -47,9 +47,24 @@ pub(crate) fn refused(
 }
 /// The reason for a failed login completion; untagged errors keep the generic one.
 pub fn login_reason(error: &anyhow::Error) -> &'static str {
+    login_reason_or(error, "login_incomplete_grant_retained")
+}
+
+pub(super) fn login_reason_or(error: &anyhow::Error, fallback: &'static str) -> &'static str {
     error
         .downcast_ref::<LoginRefused>()
-        .map_or("login_incomplete_grant_retained", |refused| refused.0)
+        .map_or(fallback, |refused| refused.0)
+}
+
+/// Only a literal engine message or the provider's numeric status can enter a login log.
+/// Store, I/O, and provider errors can carry arbitrary data in their source chains.
+pub(super) fn login_diagnostic(error: &anyhow::Error) -> &dyn std::fmt::Display {
+    if let Some(rejection) = error.downcast_ref::<login::ExchangeRejected>() {
+        return rejection;
+    }
+    error
+        .downcast_ref::<&'static str>()
+        .unwrap_or(&"internal login operation failed")
 }
 /// Stable rotation labels, including historical `margin`. `/metrics` exports each from
 /// startup, so the first refresh of a reason shows as an increase.

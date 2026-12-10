@@ -3856,3 +3856,19 @@ async fn a_rejected_refresh_on_a_usage_read_is_an_error_then_login_required() {
     assert_eq!(usage.error.as_deref(), Some("login_required"));
     assert_eq!(refreshes.load(Ordering::SeqCst), 2);
 }
+#[test]
+fn login_diagnostics_only_format_safe_engine_details() {
+    let private = "pasted-code-sentinel#state-sentinel";
+    let external = anyhow::anyhow!("provider response: {private}");
+    assert_eq!(
+        format!("{:#}", super::login_diagnostic(&external)),
+        "internal login operation failed"
+    );
+    let wrapped = external
+        .context("login response incomplete")
+        .context(format!("request: {private}"));
+    assert_eq!(
+        format!("{:#}", super::login_diagnostic(&wrapped)),
+        "login response incomplete"
+    );
+}
