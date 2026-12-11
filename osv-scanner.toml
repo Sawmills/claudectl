@@ -1,29 +1,26 @@
-# GHSA-4grx-2x9w-596c is RUSTSEC-2023-0071 (CVE-2023-49092). The GHSA record ends at rsa 0.9.6,
-# but its RustSec alias (updated 2026-09-14) marks every rsa version affected with no fixed
-# release, so rsa 0.9.10 matches. osv-scanner 1.3.6 (pinned in .trunk/trunk.yaml) reports the
-# finding as RUSTSEC-2023-0071, and Trunk displays its GHSA alias. IgnoredVulns matches IDs
-# exactly, so both IDs are listed below.
-#
-# At production runtime, rsa comes only from openidconnect (the `server` feature), which uses
-# it to verify SSO ID-token signatures with the provider's public keys. The Marvin attack needs
-# a private-key operation (decryption or signing) that an attacker can time; the shipped
-# client and server perform none. Only tests sign ID tokens, with throwaway generated keys.
-# Remove this entry when openidconnect drops rsa or a fixed rsa release ships.
+# On 2026-12-11, `cargo tree -i rsa --all-features` resolved rsa 0.9.10 only
+# through openidconnect 4.1.0. This latest release requires rsa ^0.9.2, which
+# excludes the fixed release, 0.10.0. Recheck that requirement at expiry.
+# The account server verifies SSO ID-token signatures with the provider's public
+# keys. Only tests sign tokens, using throwaway keys.
+# OSV returns both IDs below for rsa 0.9.10 (CVE-2023-49092).
+# GHSA-4grx-2x9w-596c was withdrawn as a duplicate of GHSA-c38w-74pg-36hr.
 [[IgnoredVulns]]
-id = "GHSA-4grx-2x9w-596c"
+id = "GHSA-c38w-74pg-36hr"
 ignoreUntil = 2027-01-09
-reason = "RUSTSEC-2023-0071, all rsa versions, no fix; runtime use is public-key signature verification only (openidconnect); tests sign with throwaway keys"
+reason = "openidconnect requires rsa 0.9.x. The fix is in 0.10.0. The account server only verifies signatures."
 
-# The ID osv-scanner 1.3.6 reports for this finding (see above).
 [[IgnoredVulns]]
 id = "RUSTSEC-2023-0071"
 ignoreUntil = 2027-01-09
-reason = "Same advisory as GHSA-4grx-2x9w-596c above; runtime use is public-key signature verification only (openidconnect); tests sign with throwaway keys"
+reason = "Same RSA advisory as GHSA-c38w-74pg-36hr. The account server only verifies signatures."
 
-# Chrono parses and formats timestamps in the client and account server. The
-# lockfile also includes it through croner, oauth2 and openidconnect.
-# RustSec marks every version unmaintained. Track replacement under FLT-905.
+# On 2026-12-11, `cargo tree -i chrono --all-features` resolved chrono 0.4.45
+# for claudectl timestamps, croner 4.0.3, oauth2 5.0.0 and openidconnect 4.1.0.
+# Both croner 4.0.3 and the latest 5.0.2 default to chrono and can use jiff.
+# The latest openidconnect (4.1.0) and its oauth2 dependency (latest 5.0.0)
+# each require chrono. RustSec still marks the latest chrono (0.4.46) unmaintained.
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0543"
 ignoreUntil = 2027-01-09
-reason = "Informational maintenance advisory with no fixed release. Track chrono replacement in FLT-905."
+reason = "Informational maintenance advisory with no fixed release. Track chrono replacement in FLT-2459."
