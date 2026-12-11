@@ -50,8 +50,9 @@ Each step needs the one before it. Stop at the first failure.
 
 3. **Image.** The Server image workflow publishes a multi-architecture manifest on
    pushes to main and opens or updates a PR to pin its digest in
-   `deploy/k8s/overlays/staging/kustomization.yaml`. GitHub can merge the pin
-   once its required checks pass. The run summary shows the digest, and the `server-image`
+   `deploy/k8s/overlays/staging/kustomization.yaml`. Verify that the PR checks and
+   main push CI for both the image commit and the current main tip have passed,
+   then merge the pin manually. The run summary shows the digest, and the `server-image`
    artifact contains the complete image reference for a manual pin. Configure the Google
    client ID in `overlays/staging/sso.yaml` before the first sync.
 
