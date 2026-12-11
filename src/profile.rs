@@ -57,6 +57,16 @@ impl AccountMeta {
         ProfileIdentity::from_oauth_account(self.oauth_account.as_ref()?)
     }
 
+    /// The identity required by exec and launchers, with the repair command for the requested alias.
+    pub fn exec_identity(&self, alias: &str) -> Result<ProfileIdentity> {
+        self.identity().with_context(|| {
+            format!(
+                "'{alias}' has no saved accountUuid; run `{}` again",
+                crate::shell::login_command(alias)
+            )
+        })
+    }
+
     pub fn email(&self) -> Option<&str> {
         self.oauth_account.as_ref()?.get("emailAddress")?.as_str()
     }

@@ -224,6 +224,40 @@ fn unnamed_save_requires_both_identity_and_email() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn save_reports_the_recovery_copy_even_if_marking_it_active_fails() {
+    let (home, paths, store) = local_store();
+    let creds = serde_json::from_value(serde_json::json!({
+        "claudeAiOauth": {"accessToken": "fixture"}
+    }))
+    .unwrap();
+    store.write_credentials(&creds).unwrap();
+    std::os::unix::fs::symlink(home.path().join("missing/active"), paths.active_file()).unwrap();
+
+    let failure = local_cli(home.path())
+        .args(["save", "work"])
+        .assert()
+        .failure();
+    let error = String::from_utf8_lossy(&failure.get_output().stderr);
+    for detail in [
+        "recovery-only",
+        "claudectl login work",
+        "could not mark it active",
+    ] {
+        assert!(error.contains(detail), "{error}");
+    }
+    let saved = claudectl::profile::get_profile_from(&paths, "work").unwrap();
+    assert!(
+        saved
+            .read_credentials()
+            .unwrap()
+            .claude_ai_oauth
+            .access_token
+            == creds.claude_ai_oauth.access_token
+    );
+}
+
 // The local CLI uses the file-backed live store on Linux.
 #[cfg(target_os = "linux")]
 #[test]
@@ -375,7 +409,7 @@ fn named_save_preserves_recovery_credentials_and_explains_exec_repair() {
         for detail in [
             "recovery-only",
             "cannot be used with `claudectl exec`",
-            "another alias active",
+            "another profile active",
             repair,
         ] {
             assert!(warning.contains(detail), "{warning}");

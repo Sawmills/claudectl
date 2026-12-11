@@ -44,22 +44,24 @@ pub fn run(alias: Option<&str>) -> Result<()> {
     claudectl::central::ensure_login_unfenced(&paths.claudectl_dir(), &alias, &creds, &account)?;
     let saved = profile::save_profile_to(&paths, &alias, &creds, account)?;
     // What we just saved IS the live login, so it is the active profile.
-    profile::set_active_from(&paths, &alias)?;
+    let marked_active = profile::set_active_from(&paths, &alias)
+        .with_context(|| format!("saved profile '{alias}' but could not mark it active"));
     if saved.meta.identity().is_none() {
         eprintln!(
             "warning: saved profile '{alias}' as recovery-only (no saved accountUuid). \
              It cannot be used with `claudectl exec` until its identity is resolved.\n\
-             Fix ~/.claude.json if it is malformed. Make another alias active with `claudectl use <other-profile>` \
+             Fix ~/.claude.json if it is malformed. Make another profile active with `claudectl use <other-profile>` \
              or `claudectl save <unused-alias>`, then run `{}`.",
             claudectl::shell::login_command(&alias)
         );
-    } else {
-        println!(
-            "saved profile '{}' ({})",
-            alias,
-            saved.meta.email().unwrap_or("unknown")
-        );
+        return marked_active;
     }
+    marked_active?;
+    println!(
+        "saved profile '{}' ({})",
+        alias,
+        saved.meta.email().unwrap_or("unknown")
+    );
     Ok(())
 }
 

@@ -22,7 +22,7 @@ Saving without an alias requires both an email and a valid `accountUuid`.
 If Claude's local settings cannot identify the live account, a named save keeps
 the credentials and marks the profile `"recovery_only": true` in `account.json`.
 To repair `work-main`, first fix `~/.claude.json` if it contains malformed JSON.
-Make another alias active with `claudectl use <other-profile>`. If this is your
+Make another profile active with `claudectl use <other-profile>`. If this is your
 only profile, use `claudectl save <unused-alias>` to keep a separate copy of
 the live credentials. Then run `claudectl login work-main` and choose the
 intended workspace. Switch to an independent login before using `claudectl exec`.

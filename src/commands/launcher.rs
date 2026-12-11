@@ -13,16 +13,7 @@ pub fn run(alias: &str, claude: &Path, out: &Path, min_valid: Duration) -> Resul
     let paths = config::default_paths()?;
     let alias = profile::validate_alias(alias)?;
     let saved = profile::get_profile_from(&paths, alias)?;
-    let account = saved
-        .meta
-        .account_uuid()
-        .with_context(|| {
-            format!(
-                "'{alias}' has no saved accountUuid; run `{}` again",
-                claudectl::shell::login_command(alias)
-            )
-        })?
-        .to_string();
+    let account = saved.meta.exec_identity(alias)?.account_uuid;
     if profile::get_active_from(&paths)?
         .as_deref()
         .is_some_and(|active| claudectl::exec::same_profile(&paths, active, alias))
