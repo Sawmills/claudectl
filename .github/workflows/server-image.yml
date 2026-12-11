@@ -128,11 +128,6 @@ jobs:
     needs: manifest
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'Sawmills/claudectl'
     runs-on: ubuntu-24.04
-    permissions:
-      actions: read
-      contents: read
-    env:
-      PIN_BRANCH: automation/pin-staging-server
     concurrency:
       group: pin-staging-server
       queue: max
@@ -179,27 +174,18 @@ jobs:
         run: |
           {
             printf 'Download the [server-image artifact](%s) to verify the image reference.\n' "$ARTIFACT_URL"
-            printf 'Open or update a PR setting the server image digest in `deploy/k8s/overlays/staging/kustomization.yaml` to `%s`.\n' "$DIGEST"
+            printf 'Open or update a PR setting the server image digest in deploy/k8s/overlays/staging/kustomization.yaml to %s.\n' "$DIGEST"
+            printf 'Verify that main push CI passed for image commit %s and the current main tip before merging the pin manually.\n' "$GITHUB_SHA"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "::error::The staging PR needs a maintainer because the App token is unavailable."
           exit 1
-      - name: Clear any previous auto-merge request before updating the staging PR
-        if: steps.pin.outputs.short && steps.token.outcome == 'success'
-        env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-        run: |
-          pulls="repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&head=$GITHUB_REPOSITORY_OWNER:$PIN_BRANCH"
-          armed_pr=$(gh api "$pulls" --jq '.[] | select(.auto_merge != null) | .number')
-          if [[ -n "$armed_pr" ]]; then
-            gh pr merge "$armed_pr" --disable-auto
-          fi
       - name: Open or update the staging PR
         id: pr
         if: steps.pin.outputs.short && steps.token.outcome == 'success'
         uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7
         with:
           token: ${{ steps.token.outputs.token }}
-          branch: ${{ env.PIN_BRANCH }}
+          branch: automation/pin-staging-server
           base: main
           add-paths: deploy/k8s/overlays/staging/kustomization.yaml
           title: "chore(staging): pin server image ${{ steps.pin.outputs.short }}"
@@ -215,37 +201,15 @@ jobs:
 
             ## Merge Danger
 
+            Verify that main push CI passed for the image commit and the current main tip before merging this pin manually.
             Staging will use this image at its next sync. Revert this pin PR to restore the previous manifest.
-      - name: Check main CI for the image commit and current main tip
-        id: ci
+      - name: Report staging pin for maintainer review
         if: steps.pr.outputs.pull-request-number && steps.pr.outputs.pull-request-operation != 'closed'
         env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ steps.pr.outputs.pull-request-number }}
+          DIGEST: ${{ needs.manifest.outputs.digest }}
+          PR_URL: ${{ steps.pr.outputs.pull-request-url }}
         run: |
-          runs="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=1"
-          green_head() {
-            gh api "$1" --jq '.workflow_runs[0] | select(.status == "completed" and .conclusion == "success") | .head_sha'
-          }
-          # A successful newest push is also the latest completed push. Check the
-          # live ref in case a newer main commit does not have a registered run yet.
-          if image_ci_sha=$(green_head "$runs&head_sha=$GITHUB_SHA") && [[ "$image_ci_sha" == "$GITHUB_SHA" ]] &&
-            latest_ci_sha=$(green_head "$runs") && [[ -n "$latest_ci_sha" ]] &&
-            main_tip_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha) &&
-            [[ "$latest_ci_sha" == "$main_tip_sha" ]]; then
-            echo "green=true" >> "$GITHUB_OUTPUT"
-          else
-            # A pending run also leaves this pin for a maintainer to review.
-            note="Cannot confirm successful main push CI for image commit $GITHUB_SHA and the current main tip. Leaving staging PR #$PR open for maintainer review."
-            echo "::warning::$note"
-            echo "$note" >> "$GITHUB_STEP_SUMMARY"
-          fi
-      - name: Enable auto-merge for the staging PR
-        if: steps.ci.outputs.green == 'true'
-        env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-          PR: ${{ steps.pr.outputs.pull-request-number }}
-          PIN_HEAD: ${{ steps.pr.outputs.pull-request-head-sha }}
-        run: |
-          gh pr merge "$PR" --squash --auto --delete-branch --match-head-commit "$PIN_HEAD" ||
-            echo "::warning::Auto-merge unavailable. The staging PR remains open."
+          {
+            printf 'The [staging pin PR](%s) pins image digest %s.\n\n' "$PR_URL" "$DIGEST"
+            printf 'Verify that main push CI passed for image commit %s and the current main tip before merging the pin manually.\n' "$GITHUB_SHA"
+          } >> "$GITHUB_STEP_SUMMARY"
