@@ -229,11 +229,13 @@ jobs:
           }
           # A successful newest push is also the latest completed push. Check the
           # live ref in case a newer main commit does not have a registered run yet.
-          if source=$(green_head "$runs&head_sha=$GITHUB_SHA") && [[ "$source" == "$GITHUB_SHA" ]] &&
-            latest=$(green_head "$runs") && [[ -n "$latest" ]] &&
-            main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha) && [[ "$latest" == "$main" ]]; then
+          if image_ci_sha=$(green_head "$runs&head_sha=$GITHUB_SHA") && [[ "$image_ci_sha" == "$GITHUB_SHA" ]] &&
+            latest_ci_sha=$(green_head "$runs") && [[ -n "$latest_ci_sha" ]] &&
+            main_tip_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha) &&
+            [[ "$latest_ci_sha" == "$main_tip_sha" ]]; then
             echo "green=true" >> "$GITHUB_OUTPUT"
           else
+            # A pending run also leaves this pin for a maintainer to review.
             note="Cannot confirm successful main push CI for image commit $GITHUB_SHA and the current main tip. Leaving staging PR #$PR open for maintainer review."
             echo "::warning::$note"
             echo "$note" >> "$GITHUB_STEP_SUMMARY"

@@ -235,10 +235,12 @@ jobs:
             annotations=("--github-annotate-file=$RUNNER_TEMP/annotations.bin")
           fi
           trunk_started=$SECONDS
-          set -x
-          if timeout --kill-after=5s 590s "$TRUNK_PATH" check --ci \
-            "${baseline[@]}" --github-commit "$TRUNK_HEAD_SHA" \
-            "${annotations[@]}"; then
+          # Record the executed scope and commit in the job log.
+          if (
+            set -x
+            timeout --kill-after=5s 590s "$TRUNK_PATH" check --ci \
+              "${baseline[@]}" --github-commit "$TRUNK_HEAD_SHA" "${annotations[@]}"
+          ); then
             exit 0
           else
             status=$?
