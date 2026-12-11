@@ -17,7 +17,10 @@ pub fn run(alias: &str, claude: &Path, out: &Path, min_valid: Duration) -> Resul
         .meta
         .account_uuid()
         .with_context(|| {
-            format!("'{alias}' has no saved accountUuid; run `claudectl login {alias}` again")
+            format!(
+                "'{alias}' has no saved accountUuid; run `{}` again",
+                claudectl::shell::login_command(alias)
+            )
         })?
         .to_string();
     if profile::get_active_from(&paths)?

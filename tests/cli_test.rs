@@ -170,18 +170,28 @@ fn saved_profile(home: &std::path::Path, alias: &str) {
 }
 
 #[cfg(target_os = "linux")]
+fn local_store() -> (
+    tempfile::TempDir,
+    claudectl::config::Paths,
+    claudectl::auth_store::AuthStore,
+) {
+    let home = tempfile::tempdir().unwrap();
+    let paths = claudectl::config::Paths::from_home(home.path().to_owned());
+    let store = claudectl::auth_store::AuthStore::file_only(paths.clone());
+    (home, paths, store)
+}
+
+#[cfg(target_os = "linux")]
 fn local_cli(home: &std::path::Path) -> Command {
     let mut command = Command::cargo_bin("claudectl").unwrap();
-    command.env_clear().env("HOME", home);
+    command.env_clear().env("HOME", home).current_dir(home);
     command
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn unnamed_save_requires_both_identity_and_email() {
-    let home = tempfile::tempdir().unwrap();
-    let paths = claudectl::config::Paths::from_home(home.path().to_owned());
-    let store = claudectl::auth_store::AuthStore::file_only(paths.clone());
+    let (home, paths, store) = local_store();
     let creds = serde_json::from_value(serde_json::json!({
         "claudeAiOauth": {"accessToken": "fixture"}
     }))
@@ -218,9 +228,7 @@ fn unnamed_save_requires_both_identity_and_email() {
 #[cfg(target_os = "linux")]
 #[test]
 fn save_prompts_for_a_distinct_alias_when_the_default_email_has_another_workspace() {
-    let home = tempfile::tempdir().unwrap();
-    let paths = claudectl::config::Paths::from_home(home.path().to_owned());
-    let store = claudectl::auth_store::AuthStore::file_only(paths.clone());
+    let (home, paths, store) = local_store();
     let email = "member@example.org";
     let login = |workspace| {
         store
@@ -295,9 +303,7 @@ fn cached_status_filters_before_loading_other_profiles() {
 #[cfg(target_os = "linux")]
 #[test]
 fn recovery_save_keeps_rotated_credentials_without_a_stale_workspace() {
-    let home = tempfile::tempdir().unwrap();
-    let paths = claudectl::config::Paths::from_home(home.path().to_owned());
-    let store = claudectl::auth_store::AuthStore::file_only(paths.clone());
+    let (home, paths, store) = local_store();
     saved_profile(home.path(), "legacy");
     claudectl::profile::set_active_from(&paths, "legacy").unwrap();
     store
@@ -339,9 +345,7 @@ fn named_save_preserves_recovery_credentials_and_explains_exec_repair() {
         Some("{broken"),
         Some(r#"{"oauthAccount":{"emailAddress":"member@example.org","accountUuid":" "}}"#),
     ] {
-        let home = tempfile::tempdir().unwrap();
-        let paths = claudectl::config::Paths::from_home(home.path().to_owned());
-        let store = claudectl::auth_store::AuthStore::file_only(paths.clone());
+        let (home, paths, store) = local_store();
         let identified =
             serde_json::json!({"accountUuid":"other", "emailAddress":"other@example.org"});
         let other = serde_json::from_value(serde_json::json!({
@@ -371,6 +375,7 @@ fn named_save_preserves_recovery_credentials_and_explains_exec_repair() {
         for detail in [
             "recovery-only",
             "cannot be used with `claudectl exec`",
+            "another alias active",
             repair,
         ] {
             assert!(warning.contains(detail), "{warning}");
@@ -402,13 +407,38 @@ fn named_save_preserves_recovery_credentials_and_explains_exec_repair() {
             "{error}"
         );
 
-        // Saving an identified login over this alias clears the recovery marker.
-        local_cli(home.path())
-            .args(["save", "--", alias])
+        let launcher = local_cli(home.path())
+            .args([
+                "launcher",
+                "--profile=-recovery copy",
+                "--claude",
+                "/bin/true",
+                "--out",
+                "launcher",
+            ])
             .assert()
-            .success()
-            .stderr("");
+            .failure();
+        assert!(String::from_utf8_lossy(&launcher.get_output().stderr).contains(repair));
+
+        // Replay login's save and activation after a fresh OAuth grant is returned.
+        let identified = serde_json::json!({"accountUuid":"recovered-user", "organizationUuid":"recovered-workspace"});
+        let renewed = serde_json::from_value(serde_json::json!({
+            "claudeAiOauth":{"accessToken":"renewed-fixture", "refreshToken":"renewed-refresh-fixture"}
+        })).unwrap();
+        claudectl::profile::save_profile_to(&paths, alias, &renewed, Some(identified)).unwrap();
+        local_cli(home.path())
+            .args(["use", "--", alias])
+            .assert()
+            .success();
         assert!(metadata().get("recovery_only").is_none());
+        assert!(
+            store
+                .read_credentials()
+                .unwrap()
+                .claude_ai_oauth
+                .access_token
+                == renewed.claude_ai_oauth.access_token
+        );
     }
 }
 

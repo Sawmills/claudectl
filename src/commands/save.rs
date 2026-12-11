@@ -48,7 +48,9 @@ pub fn run(alias: Option<&str>) -> Result<()> {
     if saved.meta.identity().is_none() {
         eprintln!(
             "warning: saved profile '{alias}' as recovery-only (no saved accountUuid). \
-             It cannot be used with `claudectl exec` until its identity is resolved. Run `{}`.",
+             It cannot be used with `claudectl exec` until its identity is resolved.\n\
+             Fix ~/.claude.json if it is malformed. Make another alias active with `claudectl use <other-profile>` \
+             or `claudectl save <unused-alias>`, then run `{}`.",
             claudectl::shell::login_command(&alias)
         );
     } else {
