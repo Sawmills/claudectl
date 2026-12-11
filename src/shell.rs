@@ -24,6 +24,12 @@ pub fn run_command(alias: &str) -> String {
     format!("claudectl run {selector}{}", arg(alias))
 }
 
+/// A copyable login command, including for aliases starting with a dash.
+pub fn login_command(alias: &str) -> String {
+    let separator = if alias.starts_with('-') { "-- " } else { "" };
+    format!("claudectl login {separator}{}", arg(alias))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

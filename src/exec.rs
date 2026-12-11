@@ -557,7 +557,8 @@ pub fn prepare(
 
     let saved_identity = saved.meta.identity().ok_or_else(|| {
         ExecError::Identity(format!(
-            "'{alias}' has no saved accountUuid; run `claudectl login {alias}` again"
+            "'{alias}' has no saved accountUuid; run `{}` again",
+            crate::shell::login_command(&alias)
         ))
     })?;
     if let Some(expected) = &req.expect_account

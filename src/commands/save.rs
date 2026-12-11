@@ -21,13 +21,14 @@ pub fn run(alias: Option<&str>) -> Result<()> {
         account.unwrap_or(None)
     } else {
         account?
-    };
+    }
+    .filter(|account| profile::ProfileIdentity::from_oauth_account(account).is_some());
 
     let alias = match alias {
         Some(a) => profile::validate_alias(a)?.to_string(),
         None => {
             let email = default_alias_from_account(account.as_ref())?;
-            let email = profile::validate_alias(&email)?;
+            let email = profile::validate_alias(email)?;
             if paths.profiles_dir().join(email).try_exists()? {
                 let saved = profile::get_profile_from(&paths, email)?;
                 if !saved.matches_login(account.as_ref(), &creds)? {
@@ -44,20 +45,31 @@ pub fn run(alias: Option<&str>) -> Result<()> {
     let saved = profile::save_profile_to(&paths, &alias, &creds, account)?;
     // What we just saved IS the live login, so it is the active profile.
     profile::set_active_from(&paths, &alias)?;
-    println!(
-        "saved profile '{}' ({})",
-        alias,
-        saved.meta.email().unwrap_or("unknown")
-    );
+    if saved.meta.identity().is_none() {
+        eprintln!(
+            "warning: saved profile '{alias}' as recovery-only (no saved accountUuid). \
+             It cannot be used with `claudectl exec` until its identity is resolved. Run `{}`.",
+            claudectl::shell::login_command(&alias)
+        );
+    } else {
+        println!(
+            "saved profile '{}' ({})",
+            alias,
+            saved.meta.email().unwrap_or("unknown")
+        );
+    }
     Ok(())
 }
 
-fn default_alias_from_account(account: Option<&serde_json::Value>) -> Result<String> {
+fn default_alias_from_account(account: Option<&serde_json::Value>) -> Result<&str> {
     account
         .and_then(|a| a.get("emailAddress"))
         .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .context("no email found in ~/.claude.json; pass an alias: claudectl save <alias>")
+        .filter(|email| !email.trim().is_empty())
+        .context(
+            "Saving without an alias requires both an email and a valid accountUuid in ~/.claude.json. \
+             Run `claudectl save <alias>` to name the profile.",
+        )
 }
 
 #[cfg(test)]
@@ -66,7 +78,7 @@ mod tests {
 
     #[test]
     fn default_alias_comes_from_email() {
-        let account = serde_json::json!({"emailAddress": "a@x"});
+        let account = serde_json::json!({"emailAddress": "a@x", "accountUuid": "u1"});
         assert_eq!(default_alias_from_account(Some(&account)).unwrap(), "a@x");
     }
 

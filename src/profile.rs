@@ -447,7 +447,12 @@ fn read_account_meta(dir: &std::path::Path) -> Result<AccountMeta> {
 
 /// Replace account.json atomically, so a reader never sees a partial file.
 fn write_account_meta(dir: &std::path::Path, meta: &AccountMeta) -> Result<()> {
-    let json = serde_json::to_string_pretty(meta)?;
+    let mut record = serde_json::to_value(meta)?;
+    // Derive the marker on every write so a repaired profile clears it.
+    if meta.identity().is_none() {
+        record["recovery_only"] = true.into();
+    }
+    let json = serde_json::to_string_pretty(&record)?;
     let tmp = dir.join(".account.json.tmp");
     std::fs::write(&tmp, json).with_context(|| format!("failed to write {}", tmp.display()))?;
     let path = dir.join("account.json");
