@@ -166,9 +166,12 @@ jobs:
       checks: write
     name: Trunk Check
     runs-on: namespace-profile-sawmills-runner
+    env:
+      TRUNK_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ env.TRUNK_HEAD_SHA }}
           fetch-depth: 2
       - name: Fetch Trunk baseline
         id: baseline
@@ -186,17 +189,23 @@ jobs:
             echo "::error::Trunk Check requires a valid baseline commit."
             exit 1
           fi
-          git fetch --no-tags --no-recurse-submodules --depth=2 origin "$base" "$GITHUB_SHA"
+          git fetch --no-tags --no-recurse-submodules --depth=2 origin "$base" "$TRUNK_HEAD_SHA"
           depth=16
-          while ! git merge-base "$base" "$GITHUB_SHA" >/dev/null; do
+          while ! git merge-base "$base" "$TRUNK_HEAD_SHA" >/dev/null; do
             if [[ "$(git rev-parse --is-shallow-repository)" != true ]]; then
               echo "::error::Trunk baseline and head have no common Git ancestor."
               exit 1
             fi
-            git fetch --no-tags --no-recurse-submodules --deepen="$depth" origin "$base" "$GITHUB_SHA"
+            git fetch --no-tags --no-recurse-submodules --deepen="$depth" origin "$base" "$TRUNK_HEAD_SHA"
             depth=$((depth * 2))
           done
-          echo "base=$base" >> "$GITHUB_OUTPUT"
+          if git diff --quiet --no-renames "$base...$TRUNK_HEAD_SHA" -- .github/workflows/ .trunk/; then
+            echo "base=$base" >> "$GITHUB_OUTPUT"
+          else
+            status=$?
+            [[ "$status" == 1 ]] || exit "$status"
+            echo "all=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Cache Trunk tools
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -215,7 +224,6 @@ jobs:
           TRUNK_BASE_SHA: ${{ steps.baseline.outputs.base }}
           TRUNK_ALL: ${{ steps.baseline.outputs.all == 'true' }}
           TRUNK_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
-          TRUNK_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         shell: bash
         run: |
           baseline=(--upstream "$TRUNK_BASE_SHA")
@@ -227,6 +235,7 @@ jobs:
             annotations=("--github-annotate-file=$RUNNER_TEMP/annotations.bin")
           fi
           trunk_started=$SECONDS
+          set -x
           if timeout --kill-after=5s 590s "$TRUNK_PATH" check --ci \
             "${baseline[@]}" --github-commit "$TRUNK_HEAD_SHA" \
             "${annotations[@]}"; then

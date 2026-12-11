@@ -128,6 +128,11 @@ jobs:
     needs: manifest
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'Sawmills/claudectl'
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    env:
+      PIN_BRANCH: automation/pin-staging-server
     concurrency:
       group: pin-staging-server
       queue: max
@@ -178,13 +183,23 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "::error::The staging PR needs a maintainer because the App token is unavailable."
           exit 1
+      - name: Clear any previous auto-merge request before updating the staging PR
+        if: steps.pin.outputs.short && steps.token.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          pulls="repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&head=$GITHUB_REPOSITORY_OWNER:$PIN_BRANCH"
+          armed_pr=$(gh api "$pulls" --jq '.[] | select(.auto_merge != null) | .number')
+          if [[ -n "$armed_pr" ]]; then
+            gh pr merge "$armed_pr" --disable-auto
+          fi
       - name: Open or update the staging PR
         id: pr
         if: steps.pin.outputs.short && steps.token.outcome == 'success'
         uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7
         with:
           token: ${{ steps.token.outputs.token }}
-          branch: automation/pin-staging-server
+          branch: ${{ env.PIN_BRANCH }}
           base: main
           add-paths: deploy/k8s/overlays/staging/kustomization.yaml
           title: "chore(staging): pin server image ${{ steps.pin.outputs.short }}"
@@ -201,8 +216,30 @@ jobs:
             ## Merge Danger
 
             Staging will use this image at its next sync. Revert this pin PR to restore the previous manifest.
-      - name: Enable auto-merge for the staging PR
+      - name: Check main CI for the image commit and current main tip
+        id: ci
         if: steps.pr.outputs.pull-request-number && steps.pr.outputs.pull-request-operation != 'closed'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ steps.pr.outputs.pull-request-number }}
+        run: |
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=1"
+          green_head() {
+            gh api "$1" --jq '.workflow_runs[0] | select(.status == "completed" and .conclusion == "success") | .head_sha'
+          }
+          # A successful newest push is also the latest completed push. Check the
+          # live ref in case a newer main commit does not have a registered run yet.
+          if source=$(green_head "$runs&head_sha=$GITHUB_SHA") && [[ "$source" == "$GITHUB_SHA" ]] &&
+            latest=$(green_head "$runs") && [[ -n "$latest" ]] &&
+            main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha) && [[ "$latest" == "$main" ]]; then
+            echo "green=true" >> "$GITHUB_OUTPUT"
+          else
+            note="Cannot confirm successful main push CI for image commit $GITHUB_SHA and the current main tip. Leaving staging PR #$PR open for maintainer review."
+            echo "::warning::$note"
+            echo "$note" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Enable auto-merge for the staging PR
+        if: steps.ci.outputs.green == 'true'
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           PR: ${{ steps.pr.outputs.pull-request-number }}
