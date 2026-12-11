@@ -57,6 +57,16 @@ impl AccountMeta {
         ProfileIdentity::from_oauth_account(self.oauth_account.as_ref()?)
     }
 
+    /// The identity required by exec and launchers, with the repair command for the requested alias.
+    pub fn exec_identity(&self, alias: &str) -> Result<ProfileIdentity> {
+        self.identity().with_context(|| {
+            format!(
+                "'{alias}' has no saved accountUuid; run `{}` again",
+                crate::shell::login_command(alias)
+            )
+        })
+    }
+
     pub fn email(&self) -> Option<&str> {
         self.oauth_account.as_ref()?.get("emailAddress")?.as_str()
     }
@@ -447,7 +457,12 @@ fn read_account_meta(dir: &std::path::Path) -> Result<AccountMeta> {
 
 /// Replace account.json atomically, so a reader never sees a partial file.
 fn write_account_meta(dir: &std::path::Path, meta: &AccountMeta) -> Result<()> {
-    let json = serde_json::to_string_pretty(meta)?;
+    let mut record = serde_json::to_value(meta)?;
+    // Derive the marker on every write so a repaired profile clears it.
+    if meta.identity().is_none() {
+        record["recovery_only"] = true.into();
+    }
+    let json = serde_json::to_string_pretty(&record)?;
     let tmp = dir.join(".account.json.tmp");
     std::fs::write(&tmp, json).with_context(|| format!("failed to write {}", tmp.display()))?;
     let path = dir.join("account.json");

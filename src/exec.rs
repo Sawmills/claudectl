@@ -555,11 +555,10 @@ pub fn prepare(
     let oauth = &creds.claude_ai_oauth;
     let expires_at_ms = oauth.expires_at.unwrap_or_default();
 
-    let saved_identity = saved.meta.identity().ok_or_else(|| {
-        ExecError::Identity(format!(
-            "'{alias}' has no saved accountUuid; run `claudectl login {alias}` again"
-        ))
-    })?;
+    let saved_identity = saved
+        .meta
+        .exec_identity(&alias)
+        .map_err(|error| ExecError::Identity(error.to_string()))?;
     if let Some(expected) = &req.expect_account
         && expected != &saved_identity.account_uuid
     {
