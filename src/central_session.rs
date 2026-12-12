@@ -1344,7 +1344,8 @@ impl Monitor {
             pending.handled = Some(failed_at);
             return None;
         }
-        if now() - pending.last_read < timing.retry_ms {
+        if pending.deadline.waiting(failed_at, now()) || now() - pending.last_read < timing.retry_ms
+        {
             return None;
         }
         pending.last_read = now();
@@ -1430,13 +1431,17 @@ impl Monitor {
         );
         match taken {
             Ok(failover::Reserved::Taken(_, target)) => Some(target),
+            Ok(failover::Reserved::StaggeredUntil(until)) => {
+                pending.deadline.wait_until(until);
+                None
+            }
             // The lock or the record failed, or the account had no token now: try again.
             Err(_) | Ok(failover::Reserved::NotTaken) => None,
-            Ok(failover::Reserved::NoRoom) => {
+            Ok(failover::Reserved::NoRoom(reasons)) => {
                 pending.handled = Some(failed_at);
                 // Never printed over Claude's screen: session.json now, stderr at exit.
                 let notice = format!(
-                    "{} reached its usage limit and no other account has room now\nTry: claudectl status",
+                    "{} reached its usage limit and no other account has room now\n{reasons}\nTry: claudectl status",
                     self.account.alias
                 );
                 let mut status = self.status.clone();
