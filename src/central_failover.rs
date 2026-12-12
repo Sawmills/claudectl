@@ -100,7 +100,9 @@ pub(super) fn recent(paths: &Paths, now: i64, within: i64) -> Vec<Record> {
         .unwrap_or_default()
         .lines()
         .filter_map(|line| serde_json::from_str::<Record>(line).ok())
-        .filter(|r| now - r.at < within)
+        // Allow one window of clock skew so a small backwards step cannot release
+        // a fresh reservation. An implausible timestamp must not stall a session.
+        .filter(|r| r.at <= now.saturating_add(within) && now.saturating_sub(r.at) < within)
         .collect()
 }
 
@@ -137,51 +139,112 @@ pub(super) fn live_sessions(paths: &Paths, own: &Path) -> HashMap<String, usize>
     live
 }
 
+/// A failover target must have Ready included capacity before stagger can matter.
+/// Reasons use only account and window metadata, never a provider error body.
+fn eligible_target(
+    row: &ServerRow,
+    tried: &[String],
+    live: &HashMap<String, usize>,
+    total: usize,
+) -> Result<crate::accounts::Candidate, String> {
+    use crate::accounts::{State, state};
+    if tried
+        .iter()
+        .any(|alias| alias.eq_ignore_ascii_case(&row.alias))
+    {
+        return Err("already tried".into());
+    }
+    if !row.available {
+        return Err("unavailable".into());
+    }
+    let usage = row.usage.as_ref().map_err(|_| "usage unavailable")?;
+    if usage.error.is_some() || usage.data.is_none() {
+        return Err("usage unavailable".into());
+    }
+    if usage.stale {
+        return Err("stale usage".into());
+    }
+    let (account, extra_usage) = candidate_with_extra_usage(row);
+    if !account.fresh {
+        return Err("usage unavailable".into());
+    }
+    if account.billed {
+        return Err(match extra_usage {
+            Some(true) => "extra usage enabled",
+            _ => "extra usage unknown",
+        }
+        .into());
+    }
+    match state(&account.windows) {
+        State::Limit { window, .. } => return Err(format!("{window} limit")),
+        State::Low { window } => return Err(format!("low ({window})")),
+        State::Unknown => return Err("5h or weekly usage missing".into()),
+        State::Ready => {}
+    }
+    let after = 1 + live
+        .iter()
+        .filter(|(alias, _)| alias.eq_ignore_ascii_case(&row.alias))
+        .map(|(_, count)| count)
+        .sum::<usize>();
+    if total >= 2 && after * 2 > total {
+        return Err(format!("crowded ({after}/{total} live sessions)"));
+    }
+    Ok(account)
+}
+
 /// The account to move to: a fresh, never-billed account in the Ready state (not Low, not
 /// at a limit), not the current or an already tried one, not a recent failover target, and
 /// not one that would then hold more than half of the live sessions. The cap is best-effort:
 /// failovers take the records lock (`reserve`), but a plain `claudectl run` starts without it
 /// and never applies the cap, so a run that starts meanwhile is not counted.
-pub(super) fn choose(
+fn choose_and_take<T>(
     rows: &[ServerRow],
     current: &str,
     tried: &[String],
     live: &HashMap<String, usize>,
     recent: &[Record],
-) -> Option<String> {
-    let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    take: impl FnOnce(&str) -> Option<T>,
+) -> Reserved<T> {
     // This session moves too: it counts on the target after the switch.
     let total = live.values().sum::<usize>() + 1;
-    let crowded = |alias: &str| {
-        let after = live
-            .iter()
-            .filter(|(a, _)| same(a, alias))
-            .map(|(_, n)| n)
-            .sum::<usize>()
-            + 1;
-        total >= 2 && after * 2 > total
-    };
-    let open: Vec<&ServerRow> = rows
+    let mut candidates = Vec::new();
+    let mut rejected = Vec::new();
+    let mut retry_at: Option<i64> = None;
+    for row in rows
         .iter()
-        .filter(|r| {
-            !same(&r.alias, current)
-                && !tried.iter().any(|t| same(t, &r.alias))
-                && !recent.iter().any(|f| same(&f.to, &r.alias))
-                && !crowded(&r.alias)
-        })
-        .collect();
-    let candidates: Vec<_> = open
-        .iter()
-        .map(|r| candidate(r))
-        .map(|mut c| {
-            // Ready only: a Low account would hit its own limit soon after the switch.
-            if crate::accounts::state(&c.windows) != crate::accounts::State::Ready {
-                c.fresh = false;
+        .filter(|r| !r.alias.eq_ignore_ascii_case(current))
+    {
+        let account = match eligible_target(row, tried, live, total) {
+            Ok(account) => account,
+            Err(reason) => {
+                rejected.push(format!("{}: {reason}", row.alias));
+                continue;
             }
-            c
-        })
-        .collect();
-    crate::accounts::best(&candidates).map(|i| open[i].alias.clone())
+        };
+        if let Some(last) = recent
+            .iter()
+            .filter(|r| r.to.eq_ignore_ascii_case(&row.alias))
+            .map(|r| r.at)
+            .max()
+        {
+            let until = last.saturating_add(STAGGER_MS);
+            retry_at = Some(retry_at.map_or(until, |at| at.min(until)));
+        } else {
+            candidates.push(account);
+        }
+    }
+    let Some(index) = crate::accounts::best(&candidates) else {
+        return match retry_at {
+            Some(until) => Reserved::StaggeredUntil(until),
+            None if rejected.is_empty() => Reserved::NoRoom("no other server accounts".into()),
+            None => Reserved::NoRoom(rejected.join("; ")),
+        };
+    };
+    let alias = &candidates[index].name;
+    match take(alias) {
+        Some(taken) => Reserved::Taken(alias.clone(), taken),
+        None => Reserved::NotTaken,
+    }
 }
 
 /// The prompt a moved session resumes with, so the failed turn continues.
@@ -411,21 +474,31 @@ fn parse_launch_args(args: &[OsString]) -> Result<LaunchArgs<'_>> {
 
 /// The time limit for confirming one limit. It starts when Claude is first idle enough to
 /// move (the idle gate), not at the failure: a user who typed after the error still gets the
-/// full window once the terminal is quiet. It keeps running if the gate closes again.
+/// full window once the terminal is quiet. A confirmed stagger starts the next
+/// confirmation window at the target's retry time.
 #[derive(Default)]
 pub(super) struct Deadline {
     failure: Option<i64>,
-    opened_at: i64,
+    confirm_from: i64,
 }
 impl Deadline {
-    /// Called on each tick the idle gate passes; true once `CONFIRM_FOR_MS` passed since the
-    /// first such tick for this failure.
+    /// A confirmed limit can wait for a target. Reconfirm after that target's
+    /// stagger ends, even if the first confirmation arrived near its deadline.
+    pub(super) fn wait_until(&mut self, until: i64) {
+        self.confirm_from = until;
+    }
+
+    pub(super) fn waiting(&self, failed_at: i64, now: i64) -> bool {
+        self.failure == Some(failed_at) && now < self.confirm_from
+    }
+
+    /// Called on each admitted tick. A new failure gets its own confirmation window.
     pub(super) fn expired(&mut self, failed_at: i64, now: i64) -> bool {
         if self.failure != Some(failed_at) {
             self.failure = Some(failed_at);
-            self.opened_at = now;
+            self.confirm_from = now;
         }
-        now - self.opened_at > CONFIRM_FOR_MS
+        now.saturating_sub(self.confirm_from) > CONFIRM_FOR_MS
     }
 }
 /// How long a limit may wait for a usage read that confirms it (ms): the server reads the
@@ -440,8 +513,10 @@ pub(super) const CONFIRM_FOR_MS: i64 = 6 * 60_000;
 pub(super) enum Reserved<T> {
     /// The account to move to, taken and recorded.
     Taken(String, T),
-    /// No account has room.
-    NoRoom,
+    /// Why each other account was rejected, for the terminal notice.
+    NoRoom(String),
+    /// The earliest time an otherwise eligible target clears its stagger.
+    StaggeredUntil(i64),
     /// An account has room but could not be taken now (no token): try again.
     NotTaken,
 }
@@ -468,22 +543,19 @@ pub(super) fn reserve<T>(
     lock.lock()?;
     let live = live_sessions(paths, own);
     let recent = recent(paths, now(), STAGGER_MS);
-    let Some(to) = choose(rows, current, tried, &live, &recent) else {
-        return Ok(Reserved::NoRoom);
-    };
-    let Some(taken) = take(&to) else {
-        return Ok(Reserved::NotTaken);
-    };
-    record(
-        paths,
-        &Record {
-            at: now(),
-            from: current.to_string(),
-            to: to.clone(),
-            session_id: session_id.to_string(),
-        },
-    )?;
-    Ok(Reserved::Taken(to, taken))
+    let reservation = choose_and_take(rows, current, tried, &live, &recent, take);
+    if let Reserved::Taken(to, _) = &reservation {
+        record(
+            paths,
+            &Record {
+                at: now(),
+                from: current.to_string(),
+                to: to.clone(),
+                session_id: session_id.to_string(),
+            },
+        )?;
+    }
+    Ok(reservation)
 }
 
 #[cfg(test)]
@@ -566,9 +638,10 @@ mod tests {
         ];
         let none = HashMap::new();
         let tried = vec!["tried".to_string()];
+        let take = |_: &str| Some(());
         assert_eq!(
-            choose(&rows, "cur", &tried, &none, &[]).as_deref(),
-            Some("free")
+            choose_and_take(&rows, "cur", &tried, &none, &[], take),
+            Reserved::Taken("free".into(), ())
         );
         // A recent failover target is skipped (stagger), then the next best is used.
         let recent = [Record {
@@ -578,18 +651,21 @@ mod tests {
             session_id: "s".into(),
         }];
         assert_eq!(
-            choose(&rows, "cur", &tried, &none, &recent).as_deref(),
-            Some("busy")
+            choose_and_take(&rows, "cur", &tried, &none, &recent, take),
+            Reserved::Taken("busy".into(), ())
         );
         // The 50% cap: 4 live sessions, 2 already on `free`: a third would hold 3 of 4.
         let live = HashMap::from([("free".to_string(), 2), ("cur".to_string(), 2)]);
         assert_eq!(
-            choose(&rows, "cur", &tried, &live, &[]).as_deref(),
-            Some("busy")
+            choose_and_take(&rows, "cur", &tried, &live, &[], take),
+            Reserved::Taken("busy".into(), ())
         );
         // Nothing left: no switch.
         let only = vec![row("cur", full()), row("low", room(85.0, 1.0))];
-        assert_eq!(choose(&only, "cur", &[], &none, &[]), None);
+        assert_eq!(
+            choose_and_take(&only, "cur", &[], &none, &[], take),
+            Reserved::NoRoom("low: low (5h)".into())
+        );
     }
 
     #[test]
@@ -605,8 +681,103 @@ mod tests {
             row("amir", with_reset(62.0, "2099-01-02T00:00:00Z")),
         ];
         assert_eq!(
-            choose(&rows, "current", &[], &HashMap::new(), &[]).as_deref(),
-            Some("amir")
+            choose_and_take(&rows, "current", &[], &HashMap::new(), &[], |_| Some(())),
+            Reserved::Taken("amir".into(), ())
+        );
+    }
+
+    #[test]
+    fn a_recent_ready_account_can_take_the_same_failure_once_the_stagger_expires() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path().into());
+        let mut low = room(20.0, 85.0);
+        low["seven_day"]["resets_at"] = json!("2099-01-02T00:00:00Z");
+        let mut ready = room(20.0, 50.0);
+        ready["seven_day"]["resets_at"] = json!("2099-01-07T00:00:00Z");
+        let rows = [
+            row("current", room(20.0, 100.0)),
+            row("early", low),
+            row("later", ready),
+        ];
+        let previous = Record {
+            at: now(),
+            from: "other".into(),
+            to: "LATER".into(),
+            session_id: "previous".into(),
+        };
+        record(&paths, &previous).unwrap();
+        let attempt = |take: fn(&str) -> Option<()>| {
+            reserve(&paths, &rows, "current", &[], home.path(), "waiting", take).unwrap()
+        };
+        let waiting = attempt(|_| panic!("no target should be taken during stagger"));
+        assert_eq!(waiting, Reserved::StaggeredUntil(previous.at + STAGGER_MS));
+        assert_eq!(
+            recent(&paths, now(), STAGGER_MS),
+            std::slice::from_ref(&previous)
+        );
+        // Age the existing fixture record, leaving the same failure and account set.
+        let expired = Record {
+            at: now() - STAGGER_MS,
+            ..previous
+        };
+        std::fs::write(records_path(&paths), format!("{}\n", json!(expired))).unwrap();
+        assert_eq!(attempt(|_| Some(())), Reserved::Taken("later".into(), ()));
+        assert_eq!(recent(&paths, now(), STAGGER_MS).len(), 1);
+    }
+
+    #[test]
+    fn no_room_reports_one_reason_for_each_other_account() {
+        let mut stale = row("old", room(10.0, 10.0));
+        stale.usage.as_mut().unwrap().stale = true;
+        let mut unavailable = row("offline", room(10.0, 10.0));
+        unavailable.available = false;
+        let mut errored = row("failed", room(10.0, 10.0));
+        errored.usage.as_mut().unwrap().error = Some("private provider detail".into());
+        let mut billed = room(10.0, 10.0);
+        billed["extra_usage"]["is_enabled"] = true.into();
+        let mut scoped = room(10.0, 10.0);
+        scoped["seven_day_opus"] = json!({"utilization": 100});
+        let rows = [
+            row("CURRENT", full()),
+            row("low", room(5.0, 85.0)),
+            row("weekly", room(5.0, 100.0)),
+            row("short", full()),
+            row("scoped", scoped),
+            row("metered", billed),
+            row("unknown", json!({"seven_day": {"utilization": 5}})),
+            stale,
+            unavailable,
+            errored,
+            ServerRow {
+                alias: "unread".into(),
+                available: true,
+                usage: Err("private transport detail".into()),
+            },
+            row("missing", json!({"extra_usage": {"is_enabled": false}})),
+            row("used", room(5.0, 5.0)),
+            row("busy", room(5.0, 5.0)),
+        ];
+        let live = HashMap::from([("BUSY".into(), 1), ("current".into(), 1)]);
+        // A staggered Low account will still be Low when its timer elapses.
+        let recent = [Record {
+            at: now(),
+            from: "current".into(),
+            to: "low".into(),
+            session_id: "s".into(),
+        }];
+        let take = |_: &str| -> Option<()> { panic!("no target has room") };
+        assert_eq!(
+            choose_and_take(&rows, "current", &["USED".into()], &live, &recent, take),
+            Reserved::NoRoom(concat!(
+                "low: low (week); weekly: week limit; short: 5h limit; scoped: Opus limit; ",
+                "metered: extra usage enabled; unknown: extra usage unknown; old: stale usage; ",
+                "offline: unavailable; failed: usage unavailable; unread: usage unavailable; ",
+                "missing: 5h or weekly usage missing; used: already tried; busy: crowded (2/3 live sessions)"
+            ).into())
+        );
+        assert_eq!(
+            choose_and_take(&rows[..1], "current", &[], &live, &[], take),
+            Reserved::NoRoom("no other server accounts".into())
         );
     }
 
@@ -615,8 +786,8 @@ mod tests {
         let rows = vec![row("cur", full()), row("free", room(1.0, 1.0))];
         let live = HashMap::from([("cur".to_string(), 1)]);
         assert_eq!(
-            choose(&rows, "cur", &[], &live, &[]).as_deref(),
-            Some("free")
+            choose_and_take(&rows, "cur", &[], &live, &[], |_| Some(())),
+            Reserved::Taken("free".into(), ())
         );
     }
 
@@ -638,6 +809,16 @@ mod tests {
         };
         record(&paths, &old).unwrap();
         record(&paths, &new).unwrap();
+        let future = Record {
+            at: i64::MAX,
+            ..new.clone()
+        };
+        record(&paths, &future).unwrap();
+        // A small backwards wall-clock step does not release a just-reserved target.
+        assert_eq!(
+            recent(&paths, new.at - 1_000, STAGGER_MS),
+            std::slice::from_ref(&new)
+        );
         assert_eq!(recent(&paths, now(), STAGGER_MS), vec![new]);
         assert_eq!(recent(&paths, now(), 3 * STAGGER_MS).len(), 2);
     }
@@ -770,6 +951,21 @@ mod tests {
     }
 
     #[test]
+    fn stagger_after_a_late_confirmation_allows_a_bounded_fresh_read() {
+        let mut deadline = Deadline::default();
+        let failure = 1;
+        assert!(!deadline.expired(failure, 0));
+        assert!(!deadline.expired(failure, CONFIRM_FOR_MS - 1));
+        let until = CONFIRM_FOR_MS - 1 + STAGGER_MS;
+        deadline.wait_until(until);
+        assert!(deadline.waiting(failure, until - 1));
+        assert!(!deadline.waiting(failure + 1, until - 1));
+        assert!(!deadline.waiting(failure, until));
+        assert!(!deadline.expired(failure, until));
+        assert!(deadline.expired(failure, until + CONFIRM_FOR_MS + 1));
+    }
+
+    #[test]
     fn sessions_that_hit_the_limit_together_choose_different_accounts() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::from_home(home.path().to_path_buf());
@@ -787,10 +983,10 @@ mod tests {
         let records = recent(&paths, now(), STAGGER_MS);
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].session_id, "s-1");
-        // Nothing left, or the account could not be taken: no record.
+        // Both targets are staggered. Neither a wait nor a failed take writes a record.
         assert_eq!(
             reserve(&paths, &rows, "cur", &[], &own, "s-3", take).unwrap(),
-            Reserved::NoRoom
+            Reserved::StaggeredUntil(records[0].at + STAGGER_MS)
         );
         let rows = vec![row("cur", full()), row("c", room(1.0, 1.0))];
         let failed = reserve(&paths, &rows, "cur", &[], &own, "s-4", |_| None::<()>).unwrap();

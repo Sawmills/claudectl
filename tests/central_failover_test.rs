@@ -271,6 +271,11 @@ while time.monotonic()<sample_until and status.get('cause')!='renewal':
 # Preserve only native status metadata before the wrapper cleans its run directory.
 with open(os.environ["FAKE_LOG"] + ".deferred", "w") as out:
     json.dump(status, out)
+with open(os.path.join(os.environ["CLAUDECTL_SERVER_RUN"], "session.json")) as session:
+    notice = json.load(session).get("failover")
+if notice:
+    with open(os.environ["FAKE_LOG"] + ".notice", "w") as out:
+        out.write(notice)
 sys.exit(99)
 "#;
 
@@ -1077,6 +1082,57 @@ fn a_full_pool_does_not_turn_unknown_admission_into_a_claimed_failover() {
     let output = env.run(&["run", "work", "--failover"], "3");
     assert_deferred(&env, &output, "failover");
     assert!(!String::from_utf8_lossy(&output.stderr).contains("no other account has room"));
+}
+
+#[test]
+fn no_room_names_the_rejected_account_in_session_status_and_on_exit() {
+    let mut env = Env::new();
+    env.limit_crons = true;
+    {
+        let mut fake = env.fake.lock().unwrap();
+        fake.weekly_limit = true;
+        fake.spare_full = true;
+    }
+    let output = env.run(&["run", "work", "--failover"], "3");
+    assert_eq!(output.status.code(), Some(99));
+    let notice = std::fs::read_to_string(env.log.with_extension("log.notice")).unwrap();
+    assert_eq!(
+        notice,
+        "work reached its usage limit and no other account has room now\nspare: 5h limit\nTry: claudectl status"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains(&notice));
+    assert!(env.records().is_empty());
+}
+
+#[test]
+fn a_confirmed_failure_waits_quietly_while_the_only_ready_target_is_staggered() {
+    let env = Env::new();
+    env.fake.lock().unwrap().weekly_limit = true;
+    let previous = json!({"at": chrono::Utc::now().timestamp_millis(),
+        "from": "work", "to": "spare", "session_id": "previous"});
+    private_write(
+        &env.home.path().join(".claudectl/server/failovers.jsonl"),
+        &format!("{previous}\n"),
+    );
+    let output = env.run(&["run", "work", "--failover"], "3");
+    assert_eq!(
+        output.status.code(),
+        Some(99),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(env.records(), [previous]);
+    assert!(!env.log.with_extension("log.notice").exists());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("no other account has room"));
+    // One attempt for the original failure across many 100 ms monitor ticks.
+    let fake = env.fake.lock().unwrap();
+    assert_eq!(
+        fake.usage_reads
+            .iter()
+            .filter(|(id, _)| id == SPARE)
+            .count(),
+        1
+    );
 }
 
 #[test]

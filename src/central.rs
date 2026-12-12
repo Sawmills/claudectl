@@ -901,23 +901,29 @@ fn cached_rows(
 /// available account. Never billed only when the usage says extra usage is off: missing
 /// data is not proof.
 pub fn candidate(row: &ServerRow) -> crate::accounts::Candidate {
+    candidate_with_extra_usage(row).0
+}
+
+/// Keep the provider's billing flag so failover can distinguish enabled from unknown.
+fn candidate_with_extra_usage(row: &ServerRow) -> (crate::accounts::Candidate, Option<bool>) {
     let usage = row.usage.as_ref().ok();
     let parsed = usage
         .and_then(|u| u.data.clone())
         .and_then(|d| serde_json::from_value::<crate::api::UsageResponse>(d).ok());
-    crate::accounts::Candidate {
+    let extra_usage = parsed
+        .as_ref()
+        .and_then(|u| u.extra_usage.as_ref())
+        .and_then(|e| e.is_enabled);
+    let candidate = crate::accounts::Candidate {
         name: row.alias.clone(),
         windows: parsed
             .as_ref()
             .map(crate::accounts::windows)
             .unwrap_or_default(),
         fresh: row.available && usage.is_some_and(|u| !u.stale) && parsed.is_some(),
-        billed: parsed
-            .as_ref()
-            .and_then(|u| u.extra_usage.as_ref())
-            .and_then(|e| e.is_enabled)
-            != Some(false),
-    }
+        billed: extra_usage != Some(false),
+    };
+    (candidate, extra_usage)
 }
 
 const NOT_CONNECTED: &str = "this machine is not connected to an account server\nTry: claudectl server connect <server-url> --name <machine>";
