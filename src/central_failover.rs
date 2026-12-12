@@ -17,10 +17,6 @@ pub(super) enum Confirm {
 }
 
 /// Whether `usage` confirms the limit a turn hit at `failed_at` (ms).
-pub(super) fn confirm(usage: &Usage, failed_at: i64) -> Confirm {
-    confirm_with_clock(usage, failed_at, now)
-}
-
 pub(super) fn confirm_with_clock(
     usage: &Usage,
     failed_at: i64,
@@ -522,13 +518,14 @@ pub(super) enum Reserved<T> {
 }
 
 /// `take` gets the chosen account ready (its token); only a taken account is recorded.
+/// Sample the clock under the lock, then date the record after a successful take.
 pub(super) fn reserve<T>(
     paths: &Paths,
     rows: &[ServerRow],
     current: &str,
     tried: &[String],
-    own: &Path,
-    session_id: &str,
+    (own, session_id): (&Path, &str),
+    clock: impl Fn() -> i64,
     take: impl FnOnce(&str) -> Option<T>,
 ) -> Result<Reserved<T>> {
     private_dir(&root(paths))?;
@@ -542,13 +539,13 @@ pub(super) fn reserve<T>(
     let lock = options.open(root(paths).join("failovers.lock"))?;
     lock.lock()?;
     let live = live_sessions(paths, own);
-    let recent = recent(paths, now(), STAGGER_MS);
+    let recent = recent(paths, clock(), STAGGER_MS);
     let reservation = choose_and_take(rows, current, tried, &live, &recent, take);
     if let Reserved::Taken(to, _) = &reservation {
         record(
             paths,
             &Record {
-                at: now(),
+                at: clock(),
                 from: current.to_string(),
                 to: to.clone(),
                 session_id: session_id.to_string(),
@@ -589,6 +586,7 @@ mod tests {
 
     #[test]
     fn only_a_fresh_full_window_confirms_a_limit() {
+        let confirm = |usage: &Usage, at| confirm_with_clock(usage, at, now);
         assert_eq!(
             confirm(&usage(full(), 2_000, false), 1_000),
             Confirm::Limit { weekly_until: None }
@@ -707,7 +705,16 @@ mod tests {
         };
         record(&paths, &previous).unwrap();
         let attempt = |take: fn(&str) -> Option<()>| {
-            reserve(&paths, &rows, "current", &[], home.path(), "waiting", take).unwrap()
+            reserve(
+                &paths,
+                &rows,
+                "current",
+                &[],
+                (home.path(), "waiting"),
+                now,
+                take,
+            )
+            .unwrap()
         };
         let waiting = attempt(|_| panic!("no target should be taken during stagger"));
         assert_eq!(waiting, Reserved::StaggeredUntil(previous.at + STAGGER_MS));
@@ -976,8 +983,8 @@ mod tests {
         ];
         let own = home.path().join("none");
         let take = |_: &str| Some(());
-        let first = reserve(&paths, &rows, "cur", &[], &own, "s-1", take).unwrap();
-        let second = reserve(&paths, &rows, "cur", &[], &own, "s-2", take).unwrap();
+        let first = reserve(&paths, &rows, "cur", &[], (&own, "s-1"), now, take).unwrap();
+        let second = reserve(&paths, &rows, "cur", &[], (&own, "s-2"), now, take).unwrap();
         assert_eq!(first, Reserved::Taken("a".into(), ()));
         assert_eq!(second, Reserved::Taken("b".into(), ()));
         let records = recent(&paths, now(), STAGGER_MS);
@@ -985,11 +992,20 @@ mod tests {
         assert_eq!(records[0].session_id, "s-1");
         // Both targets are staggered. Neither a wait nor a failed take writes a record.
         assert_eq!(
-            reserve(&paths, &rows, "cur", &[], &own, "s-3", take).unwrap(),
+            reserve(&paths, &rows, "cur", &[], (&own, "s-3"), now, take).unwrap(),
             Reserved::StaggeredUntil(records[0].at + STAGGER_MS)
         );
         let rows = vec![row("cur", full()), row("c", room(1.0, 1.0))];
-        let failed = reserve(&paths, &rows, "cur", &[], &own, "s-4", |_| None::<()>).unwrap();
+        let failed = reserve(
+            &paths,
+            &rows,
+            "cur",
+            &[],
+            (&own, "s-4"),
+            now,
+            |_| None::<()>,
+        )
+        .unwrap();
         assert_eq!(failed, Reserved::NotTaken);
         assert_eq!(recent(&paths, now(), STAGGER_MS).len(), 2);
     }

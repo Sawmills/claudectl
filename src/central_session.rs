@@ -981,8 +981,14 @@ impl Monitor {
             gate.check(&activity.idle, cause, self.held_expires_at);
             if failover_pending
                 && let Some((session_id, failed_at)) = activity.idle.limited.clone()
-                && let Some((account, access)) =
-                    self.failover_target(&mut activity, &mut gate, &timing, &mut pending, failed_at)
+                && let Some((account, access)) = self.failover_target(
+                    &mut activity,
+                    &mut gate,
+                    &timing,
+                    &mut pending,
+                    failed_at,
+                    now,
+                )
             {
                 match self.stop_for_restart(&mut activity, &mut gate, &timing, cause) {
                     Ok(Some(_)) => {
@@ -1318,6 +1324,7 @@ impl Monitor {
         timing: &super::renew::Timing,
         pending: &mut Pending,
         failed_at: i64,
+        clock: impl Fn() -> i64,
     ) -> Option<(Account, Access)> {
         use super::failover::{self, Confirm};
         // Usage observation can establish a weekly limit while quiet is pending.
@@ -1339,19 +1346,20 @@ impl Monitor {
         ) && gate
             .idle_gate(&inputs, super::restart_gate::Cause::Failover)
             .is_ok()
-            && pending.deadline.expired(failed_at, now())
+            && pending.deadline.expired(failed_at, clock())
         {
             pending.handled = Some(failed_at);
             return None;
         }
-        if pending.deadline.waiting(failed_at, now()) || now() - pending.last_read < timing.retry_ms
+        if pending.deadline.waiting(failed_at, clock())
+            || clock() - pending.last_read < timing.retry_ms
         {
             return None;
         }
-        pending.last_read = now();
+        pending.last_read = clock();
         // A fresh read, not this machine's copy: only a current full window is a limit.
         let usage = self.client.usage(&self.account.account_id, false).ok()?;
-        let confirmation = failover::confirm(&usage, failed_at);
+        let confirmation = failover::confirm_with_clock(&usage, failed_at, &clock);
         gate.confirm_weekly_limit(inputs.idle, &confirmation);
         if !gate.check(
             inputs.idle,
@@ -1363,7 +1371,7 @@ impl Monitor {
         {
             return None;
         }
-        if pending.deadline.expired(failed_at, now()) {
+        if pending.deadline.expired(failed_at, clock()) {
             pending.handled = Some(failed_at);
             return None;
         }
@@ -1387,8 +1395,8 @@ impl Monitor {
             &rows,
             &self.account.alias,
             &state.tried,
-            &self.directory,
-            &session_id,
+            (&self.directory, &session_id),
+            clock,
             |to| {
                 let account = self.client.account(to).ok()?;
                 // Automatic failover observes the target's current grant. The Engine owns
@@ -3145,6 +3153,7 @@ if os.read(int(sys.argv[3]), 1) == b"G":
                     &super::super::renew::timing(),
                     &mut pending,
                     failed_at,
+                    now,
                 )
                 .is_none()
         );
@@ -3158,29 +3167,98 @@ if os.read(int(sys.argv[3]), 1) == b"G":
         );
     }
 
+    // Run with only the synthetic machine credentials and the loopback opt-in.
+    #[cfg(all(unix, feature = "server"))]
+    fn rerun_in_loopback_child(test: &str) -> bool {
+        const CHILD: &str = "CLAUDECTL_TEST_MONITOR_LOOPBACK";
+        if std::env::var(CHILD).as_deref() == Ok(test) {
+            return false;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("central::session::tests::{test}"),
+                "--nocapture",
+            ])
+            .env_clear()
+            .env(CHILD, test)
+            .env("CLAUDECTL_ALLOW_INSECURE_LOOPBACK", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
+    #[cfg(all(unix, feature = "server"))]
+    fn with_monitor_server<T>(
+        monitor: &mut Monitor,
+        reply: impl Fn(&str) -> Option<Value> + Send + Sync + 'static,
+        run: impl FnOnce(&Monitor, &dyn Fn() -> Vec<String>) -> T,
+    ) -> T {
+        use axum::{Json, Router, extract::Request, http::StatusCode};
+        use std::sync::{Arc, Mutex};
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new().fallback({
+            let reply = Arc::new(reply);
+            let requests = requests.clone();
+            move |request: Request| {
+                let request = format!("{} {}", request.method(), request.uri());
+                let body = reply(&request);
+                requests.lock().unwrap().push(request);
+                async move {
+                    match body {
+                        Some(body) => (StatusCode::OK, Json(body)),
+                        None => (StatusCode::NOT_FOUND, Json(Value::Null)),
+                    }
+                }
+            }
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server_dir = root(&monitor.paths);
+        let machine = server_dir.join("machine.json");
+        atomic(&machine, &"synthetic").unwrap();
+        atomic(
+            &server_dir.join("connection.json"),
+            &json!({
+                "server": format!("http://{}", listener.local_addr().unwrap()),
+                "user_id": "synthetic", "token_file": machine,
+            }),
+        )
+        .unwrap();
+        monitor.client = Client::load(&monitor.paths).unwrap();
+        std::thread::scope(|scope| {
+            let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            scope.spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        axum::serve(tokio::net::TcpListener::from_std(listener).unwrap(), app)
+                            .with_graceful_shutdown(async {
+                                let _ = stopped.await;
+                            })
+                            .await
+                            .unwrap();
+                    });
+            });
+            run(monitor, &|| std::mem::take(&mut *requests.lock().unwrap()))
+        })
+    }
+
     #[cfg(all(unix, feature = "server"))]
     #[test]
     fn initially_invalid_weekly_evidence_does_not_start_failover() {
         use super::super::restart_gate::{Cause, Gate};
-        use axum::{Json, Router, extract::Request, http::StatusCode};
-        use std::sync::{Arc, Mutex};
 
-        // Isolate the loopback opt-in and machine credentials from other tests.
-        const CHILD: &str = "CLAUDECTL_TEST_INVALID_WEEKLY_EVIDENCE_CHILD";
-        if std::env::var(CHILD).as_deref() != Ok("1") {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "central::session::tests::initially_invalid_weekly_evidence_does_not_start_failover", "--nocapture"])
-                .env_clear()
-                .env(CHILD, "1")
-                .env("CLAUDECTL_ALLOW_INSECURE_LOOPBACK", "1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if rerun_in_loopback_child("initially_invalid_weekly_evidence_does_not_start_failover") {
             return;
         }
 
@@ -3204,76 +3282,215 @@ if os.read(int(sys.argv[3]), 1) == b"G":
         ));
         assert!(gate.check_at(&activity.idle, Cause::Failover, i64::MAX, quiet_at));
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
+        let stale_usage = |request: &str| {
+            request.starts_with("GET /v2/anthropic/usage?").then(|| {
+                json!({
+                    "data": {"five_hour": {"utilization": 0.0}, "seven_day": {
+                        "utilization": 100.0, "resets_at": "9999-01-01T00:00:00Z"}},
+                    "observed_at": 0, "next_retry_at": i64::MAX, "stale": true, "error": null
+                })
+            })
+        };
+        with_monitor_server(&mut monitor, stale_usage, |monitor, take_requests| {
+            let target = monitor.failover_target(
+                &mut activity,
+                &mut gate,
+                &super::super::renew::timing(),
+                &mut Pending::default(),
+                failed_at,
+                now,
+            );
+            assert!(target.is_none());
+            assert_eq!(
+                take_requests(),
+                [format!(
+                    "GET /v2/anthropic/usage?account_id={}&cached=false",
+                    monitor.account.account_id
+                )]
+            );
+        });
         let server_dir = root(&monitor.paths);
-        let machine = server_dir.join("machine.json");
-        atomic(&machine, &"synthetic").unwrap();
-        atomic(
-            &server_dir.join("connection.json"),
-            &json!({
-                "server": format!("http://{}", listener.local_addr().unwrap()),
-                "user_id": "synthetic", "token_file": machine,
-            }),
-        )
-        .unwrap();
-        monitor.client = Client::load(&monitor.paths).unwrap();
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let app = Router::new().fallback({
-            let requests = requests.clone();
-            move |request: Request| {
-                requests.lock().unwrap().push(format!("{} {}", request.method(), request.uri()));
-                let is_usage = request.uri().path() == "/v2/anthropic/usage";
-                async move {
-                    if is_usage {
-                        (StatusCode::OK, Json(json!({
-                            "data": {"five_hour": {"utilization": 0.0}, "seven_day": {
-                                "utilization": 100.0, "resets_at": "9999-01-01T00:00:00Z"}},
-                            "observed_at": 0, "next_retry_at": i64::MAX, "stale": true, "error": null
-                        })))
-                    } else {
-                        (StatusCode::NOT_FOUND, Json(json!({"error": "unexpected request"})))
-                    }
-                }
-            }
-        });
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let server = std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    axum::serve(tokio::net::TcpListener::from_std(listener).unwrap(), app)
-                        .with_graceful_shutdown(async {
-                            let _ = stopped.await;
-                        })
-                        .await
-                        .unwrap();
-                });
-        });
-        let mut pending = Pending::default();
-        let target = monitor.failover_target(
-            &mut activity,
-            &mut gate,
-            &super::super::renew::timing(),
-            &mut pending,
-            failed_at,
-        );
-        stop.send(()).unwrap();
-        server.join().unwrap();
-
-        assert!(target.is_none());
-        assert_eq!(
-            *requests.lock().unwrap(),
-            [format!(
-                "GET /v2/anthropic/usage?account_id={}&cached=false",
-                monitor.account.account_id
-            )]
-        );
         assert!(!server_dir.join("failovers.lock").exists());
         assert!(!server_dir.join("failovers.jsonl").exists());
         assert!(child.0.try_wait().unwrap().is_none());
+    }
+
+    #[cfg(all(unix, feature = "server"))]
+    const STAGGER_FAILURE_AT: i64 = 1_000_000;
+
+    #[cfg(all(unix, feature = "server"))]
+    #[test]
+    fn stagger_expiry_reserves_the_ready_target() {
+        if rerun_in_loopback_child("stagger_expiry_reserves_the_ready_target") {
+            return;
+        }
+        let (target, pending, records) = monitor_after_stagger(20);
+        let (account, access) = target.expect("the ready target should be reserved on expiry");
+        assert_eq!(account.alias, "spare");
+        assert_eq!(access.account_id, account.account_id);
+        assert!(pending.notice.is_none());
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records[1],
+            super::super::failover::Record {
+                at: records[0].at + super::super::failover::STAGGER_MS + 1,
+                from: "work".into(),
+                to: "spare".into(),
+                session_id: "s".into(),
+            }
+        );
+    }
+
+    #[cfg(all(unix, feature = "server"))]
+    #[test]
+    fn stagger_expiry_reports_the_now_low_weekly_target() {
+        if rerun_in_loopback_child("stagger_expiry_reports_the_now_low_weekly_target") {
+            return;
+        }
+        let (target, pending, records) = monitor_after_stagger(85);
+        assert!(target.is_none());
+        assert_eq!(pending.handled, Some(STAGGER_FAILURE_AT));
+        assert_eq!(
+            pending.notice.as_deref(),
+            Some(
+                "work reached its usage limit and no other account has room now\nspare: low (week)\nTry: claudectl status"
+            )
+        );
+        assert_eq!(records.len(), 1);
+    }
+
+    #[cfg(all(unix, feature = "server"))]
+    fn monitor_after_stagger(
+        retry_week: u8,
+    ) -> (
+        Option<(Account, Access)>,
+        Pending,
+        Vec<super::super::failover::Record>,
+    ) {
+        use super::super::failover::{Record, STAGGER_MS, record};
+        use std::sync::{Arc, Mutex};
+
+        let (_home, _child, mut monitor, mut activity) = admission_fixture();
+        monitor.held_expires_at = i64::MAX;
+        let failed_at = STAGGER_FAILURE_AT;
+        activity.idle.since = Some(failed_at);
+        activity.idle.limited = Some(("s".into(), failed_at));
+        let mut gate = super::super::restart_gate::Gate::new(
+            &monitor.paths.home,
+            &monitor.directory,
+            monitor.pid,
+            &monitor.account.alias,
+        );
+        let previous = Record {
+            at: failed_at - 1_000,
+            from: "other".into(),
+            to: "spare".into(),
+            session_id: "previous".into(),
+        };
+        record(&monitor.paths, &previous).unwrap();
+        let log = root(&monitor.paths).join("failovers.jsonl");
+        let records = || {
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Record>(line).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let spare = Account {
+            alias: "spare".into(),
+            account_id: "b".repeat(64),
+            ..monitor.account.clone()
+        };
+        let live_usage = |account: &Account| {
+            format!(
+                "GET /v2/anthropic/usage?account_id={}&cached=false",
+                account.account_id
+            )
+        };
+        let current_usage = live_usage(&monitor.account);
+        let spare_usage = live_usage(&spare);
+        let target_week = Arc::new(Mutex::new(20));
+        let reply = {
+            let accounts = json!([monitor.account, spare]);
+            let grant = json!({
+                "provider": "anthropic", "account_id": spare.account_id, "identity": spare.identity,
+                "user_id": "synthetic", "access_token": "synthetic", "expires_at": i64::MAX,
+                "scopes": [], "revision": "r", "generation": 1,
+            });
+            let (current_usage, spare_usage) = (current_usage.clone(), spare_usage.clone());
+            let target_week = target_week.clone();
+            move |request: &str| match request {
+                "GET /v2/anthropic/accounts" => Some(accounts.clone()),
+                "POST /v2/anthropic/token" => Some(grant.clone()),
+                _ if request == current_usage || request == spare_usage => {
+                    let used = if request == current_usage {
+                        100
+                    } else {
+                        *target_week.lock().unwrap()
+                    };
+                    Some(json!({
+                        "data": {
+                            "five_hour": {"utilization": 10}, "seven_day": {"utilization": used},
+                            "extra_usage": {"is_enabled": false},
+                        },
+                        "observed_at": failed_at, "next_retry_at": i64::MAX, "stale": false, "error": null
+                    }))
+                }
+                _ => None,
+            }
+        };
+
+        with_monitor_server(&mut monitor, reply, |monitor, take_requests| {
+            let mut pending = Pending::default();
+            let timing = super::super::renew::timing();
+            let mut tick = |pending: &mut Pending, at: i64| {
+                monitor.failover_target(
+                    &mut activity,
+                    &mut gate,
+                    &timing,
+                    pending,
+                    failed_at,
+                    || at,
+                )
+            };
+            let until = previous.at + STAGGER_MS;
+            assert!(tick(&mut pending, failed_at).is_none());
+            let first = take_requests();
+            assert_eq!(first.first(), Some(&current_usage));
+            assert!(first.contains(&spare_usage));
+            assert!(!first.iter().any(|r| r == "POST /v2/anthropic/token"));
+            assert!(pending.handled.is_none() && pending.notice.is_none());
+            assert_eq!(records(), std::slice::from_ref(&previous));
+
+            assert!(tick(&mut pending, until - 1).is_none());
+            assert!(
+                take_requests().is_empty(),
+                "the stagger should suppress all remote reads"
+            );
+            assert!(pending.handled.is_none() && pending.notice.is_none());
+            assert_eq!(records(), std::slice::from_ref(&previous));
+
+            *target_week.lock().unwrap() = retry_week;
+            let target = tick(&mut pending, until + 1);
+            let retry = take_requests();
+            assert_eq!(
+                retry.first(),
+                Some(&current_usage),
+                "expiry requires fresh confirmation"
+            );
+            assert!(
+                retry.contains(&spare_usage),
+                "expiry requires fresh target usage"
+            );
+            let status: Value = serde_json::from_slice(
+                &private_read(&monitor.directory.join("session.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(status["failover"].as_str(), pending.notice.as_deref());
+            let records = records();
+            assert_eq!(records.first(), Some(&previous));
+            (target, pending, records)
+        })
     }
 
     #[cfg(unix)]
@@ -3293,6 +3510,7 @@ if os.read(int(sys.argv[3]), 1) == b"G":
             &super::super::renew::timing(),
             &mut pending,
             now(),
+            now,
         );
         assert!(target.is_none());
         assert_eq!(pending.last_read, 0);
