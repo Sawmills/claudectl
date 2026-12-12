@@ -4,6 +4,7 @@ use anyhow::Result;
 use claudectl::api::{self, UsageResponse, UsageWindow};
 use claudectl::auth_store::AuthStore;
 use claudectl::config;
+use claudectl::output::print as out;
 use claudectl::profile;
 use claudectl::usage_cache::{FetchMode, Snapshot, UsageCache};
 use comfy_table::{
@@ -69,7 +70,12 @@ impl AccountStatus {
     }
 }
 
+/// `claudectl status`. A reader that closes stdout early (`| head -n1`) ends it as a success.
 pub fn run(alias: Option<&str>, mode: FetchMode, details: bool, json: bool) -> Result<()> {
+    claudectl::output::finish(render(alias, mode, details, json))
+}
+
+fn render(alias: Option<&str>, mode: FetchMode, details: bool, json: bool) -> Result<()> {
     let paths = config::default_paths()?;
     let service = claudectl::central::service_account::configured();
     // The short names the compact view shows (`amir2`) name accounts here too.
@@ -157,7 +163,7 @@ pub fn run(alias: Option<&str>, mode: FetchMode, details: bool, json: bool) -> R
         {
             report["sessions"] = serde_json::json!(deferred_status(&paths));
         }
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        out(&format!("{}\n", serde_json::to_string_pretty(&report)?))?;
         return Ok(());
     }
     // A migrated alias shows once: as its server row.
@@ -172,15 +178,16 @@ pub fn run(alias: Option<&str>, mode: FetchMode, details: bool, json: bool) -> R
         .chain(&remote)
         .collect();
     if !details {
-        print!(
-            "{}",
-            compact(&fetched, chrono::Utc::now().timestamp(), alias.is_some())
-        );
+        out(&compact(
+            &fetched,
+            chrono::Utc::now().timestamp(),
+            alias.is_some(),
+        ))?;
         print_restart_status(&paths)?;
         return Ok(());
     }
     if fetched.is_empty() {
-        println!("no profiles saved. Use 'claudectl save' or 'claudectl login <alias>'.");
+        out("no profiles saved. Use 'claudectl save' or 'claudectl login <alias>'.\n")?;
         print_restart_status(&paths)?;
         return Ok(());
     }
@@ -193,9 +200,9 @@ pub fn run(alias: Option<&str>, mode: FetchMode, details: bool, json: bool) -> R
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    print_fetched_at();
-    print_table(&accounts);
-    print!("{reset_notes}");
+    out(&fetched_at())?;
+    out(&details_table(&accounts))?;
+    out(&reset_notes)?;
     print_restart_status(&paths)?;
     Ok(())
 }
@@ -203,12 +210,12 @@ pub fn run(alias: Option<&str>, mode: FetchMode, details: bool, json: bool) -> R
 fn print_restart_status(paths: &config::Paths) -> Result<()> {
     #[cfg(unix)]
     for session in deferred_status(paths) {
-        println!(
-            "{}: restart deferred: {} ({})",
+        out(&format!(
+            "{}: restart deferred: {} ({})\n",
             session["run"].as_str().unwrap_or("unknown"),
             session["reason"].as_str().unwrap_or("evidence_unknown"),
             session["stage"].as_str().unwrap_or("blocked")
-        );
+        ))?;
     }
     #[cfg(not(unix))]
     let _ = paths;
@@ -864,14 +871,9 @@ fn to_account_status(f: &FetchedUsage) -> AccountStatus {
     }
 }
 
-fn print_fetched_at() {
+fn fetched_at() -> String {
     let local = chrono::Local::now();
-    println!("Usage checked at {}", local.format("%a %b %d %H:%M:%S"));
-    println!();
-}
-
-fn print_table(accounts: &[AccountStatus]) {
-    print!("{}", details_table(accounts));
+    format!("Usage checked at {}\n\n", local.format("%a %b %d %H:%M:%S"))
 }
 
 /// The `status --details` table and its two notes. Its columns and cells are a contract:

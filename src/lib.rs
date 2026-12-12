@@ -6,6 +6,7 @@ pub mod exec;
 pub mod lane;
 pub mod limit_resets;
 pub mod oauth;
+pub mod output;
 pub mod profile;
 pub mod rate;
 pub mod shell;
