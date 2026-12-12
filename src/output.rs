@@ -1,8 +1,9 @@
 //! Standard output for commands whose reader may stop early.
 //!
 //! Rust ignores SIGPIPE, so `print!` panics when a reader such as `head -n1` closes the
-//! pipe. Commands write through [`print`] and end through [`finish`] instead: a closed
+//! pipe. `claudectl status` writes through [`print`] and ends through [`finish`]: a closed
 //! reader ends the command as a success, and every other write failure stays an error.
+//! Other commands still use `print!`; move one here when its output is read by scripts.
 
 use std::fmt;
 use std::io::{self, Write};

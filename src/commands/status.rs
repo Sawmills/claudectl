@@ -4,7 +4,7 @@ use anyhow::Result;
 use claudectl::api::{self, UsageResponse, UsageWindow};
 use claudectl::auth_store::AuthStore;
 use claudectl::config;
-use claudectl::output::print as out;
+use claudectl::output;
 use claudectl::profile;
 use claudectl::usage_cache::{FetchMode, Snapshot, UsageCache};
 use comfy_table::{
@@ -163,7 +163,7 @@ fn render(alias: Option<&str>, mode: FetchMode, details: bool, json: bool) -> Re
         {
             report["sessions"] = serde_json::json!(deferred_status(&paths));
         }
-        out(&format!("{}\n", serde_json::to_string_pretty(&report)?))?;
+        output::print(&format!("{}\n", serde_json::to_string_pretty(&report)?))?;
         return Ok(());
     }
     // A migrated alias shows once: as its server row.
@@ -178,7 +178,7 @@ fn render(alias: Option<&str>, mode: FetchMode, details: bool, json: bool) -> Re
         .chain(&remote)
         .collect();
     if !details {
-        out(&compact(
+        output::print(&compact(
             &fetched,
             chrono::Utc::now().timestamp(),
             alias.is_some(),
@@ -187,7 +187,7 @@ fn render(alias: Option<&str>, mode: FetchMode, details: bool, json: bool) -> Re
         return Ok(());
     }
     if fetched.is_empty() {
-        out("no profiles saved. Use 'claudectl save' or 'claudectl login <alias>'.\n")?;
+        output::print("no profiles saved. Use 'claudectl save' or 'claudectl login <alias>'.\n")?;
         print_restart_status(&paths)?;
         return Ok(());
     }
@@ -200,9 +200,9 @@ fn render(alias: Option<&str>, mode: FetchMode, details: bool, json: bool) -> Re
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    out(&fetched_at())?;
-    out(&details_table(&accounts))?;
-    out(&reset_notes)?;
+    output::print(&fetched_at())?;
+    output::print(&details_table(&accounts))?;
+    output::print(&reset_notes)?;
     print_restart_status(&paths)?;
     Ok(())
 }
@@ -210,7 +210,7 @@ fn render(alias: Option<&str>, mode: FetchMode, details: bool, json: bool) -> Re
 fn print_restart_status(paths: &config::Paths) -> Result<()> {
     #[cfg(unix)]
     for session in deferred_status(paths) {
-        out(&format!(
+        output::print(&format!(
             "{}: restart deferred: {} ({})\n",
             session["run"].as_str().unwrap_or("unknown"),
             session["reason"].as_str().unwrap_or("evidence_unknown"),

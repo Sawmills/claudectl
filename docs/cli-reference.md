@@ -83,6 +83,10 @@ claudectl reset <alias>           # apply one offer after confirmation
 claudectl reset <alias> --yes     # apply from a non-interactive shell
 ```
 
+A reader can close the `status` output early, as in `claudectl status | head -n1`.
+`status` then stops writing and exits 0. Other stdout write failures, such as a full
+disk, exit 1 with an error.
+
 `reset` requires fresh usage and a usable offer (an exhausted window that the offer
 clears, including Fable weekly limits and grants that give back weekly usage, or an
 explicit provider anytime offer). It chooses the offer closest to expiry, preferring
