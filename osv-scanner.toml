@@ -1,6 +1,7 @@
-# On 2026-12-11, `cargo tree -i rsa --all-features` resolved rsa 0.9.10 only
-# through openidconnect 4.1.0. This latest release requires rsa ^0.9.2, which
-# excludes the fixed release, 0.10.0. Recheck that requirement at expiry.
+# On 2026-12-12, `cargo tree --locked -i rsa --all-features` resolved rsa 0.9.10
+# only through openidconnect 4.1.0. This latest release requires rsa ^0.9.2,
+# which excludes the fixed release, 0.10.0. FLT-2498 owns the recheck of that
+# requirement before both RSA exceptions expire on 2027-01-09.
 # The account server verifies SSO ID-token signatures with the provider's public
 # keys. Only tests sign tokens, using throwaway keys.
 # OSV returns both IDs below for rsa 0.9.10 (CVE-2023-49092).
