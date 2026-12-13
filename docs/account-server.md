@@ -458,7 +458,8 @@ A lost login also moves a session when failover is on. All of these must hold: t
 token expired or the session reported an authentication failure, the token endpoint
 answers `account_unavailable_or_login_required`, and the account list or usage confirms
 that the account is not ready. The token endpoint must give that answer twice in a row;
-any other answer starts the count over. The move skips the quiet window and post-cron
+any other answer starts the count over. A usage error of `account_unverified` never
+confirms a lost login. The move skips the quiet window and post-cron
 cooldown. Running turns, background tasks, production markers, pending hooks, exit intent
 and explicit holds still block it, and it has no forced deadline. While blocked, a
 move attempt reads neither the account list nor usage. It shares the failover
@@ -668,6 +669,8 @@ claudectl-server audit --key-file /keys/vault-key
   token of a Ready account (that token is dead for every holder). It never refreshes an
   unexpired grant, so an idle account does not report `login_required` while its refresh
   grant is good. If that refresh fails, or its audit row cannot be stored, the read fails.
+  When the provider refreshes a token but its identity check fails, token requests and usage
+  reads report `account_unverified` until a later token request verifies it or it expires.
   A cached usage read never contacts the provider.
 - **Revoke.** `server revoke` stops a machine, also during a refresh in progress.
   `server remove` deletes the account, its grant, and every pending login or admission for

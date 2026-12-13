@@ -41,6 +41,13 @@ impl Usage {
             || self.observed_at.is_some_and(|t| t > at + USABLE)
             || self.selected_offer_expired_at(at / 1000)
     }
+    /// Keeps the stored observation: only the account's identity check is missing.
+    fn unverified(mut self) -> Self {
+        self.error = Some("account_unverified".into());
+        self.stale = true;
+        self.failure = Some("usage_account_unverified");
+        self
+    }
     fn while_refreshing(mut self) -> Result<Self> {
         if self.data.is_none() {
             return Err(RefreshInProgress.into());
@@ -95,7 +102,8 @@ impl Engine {
     /// holder, so no session loses it (SAW-12610), and an idle account would otherwise report
     /// `login_required` with a good refresh grant (SAW-12870). It never refreshes a token that
     /// running sessions still use. A failed refresh is an error; without a usable token a
-    /// later read reports `login_required`.
+    /// later read reports `login_required`, or `account_unverified` while a refreshed token
+    /// waits for its identity check.
     pub async fn usage_for(
         &self,
         user: &str,
@@ -148,8 +156,12 @@ impl Engine {
         user: &str,
         id: &str,
     ) -> Result<Usage> {
-        self.selected(user, id).await?;
-        self.stored::<Usage>(id).await?.while_refreshing()
+        let loaded = self.selected(user, id).await?;
+        let stored: Usage = self.stored(id).await?;
+        if loaded.awaits_identity() {
+            return Ok(stored.unverified());
+        }
+        stored.while_refreshing()
     }
     async fn read_usage(
         &self,
@@ -158,11 +170,15 @@ impl Engine {
         cached: bool,
         deadline: tokio::time::Instant,
     ) -> Result<Usage> {
-        self.selected(user, id).await?;
+        let loaded = self.selected(user, id).await?;
         if cached {
             let mut result: Usage = self.stored(id).await?;
             result.stale = result.is_stale_at(now());
             return Ok(result);
+        }
+        // Before the retry window: a cached answer would hide why the account is unavailable.
+        if loaded.awaits_identity() {
+            return Ok(self.stored::<Usage>(id).await?.unverified());
         }
         if tokio::time::Instant::now() >= deadline {
             return self.usage_while_refreshing(user, id).await;
@@ -207,6 +223,10 @@ impl Engine {
         mut result: Usage,
         deadline: tokio::time::Instant,
     ) -> Result<Usage> {
+        // The phase can change while this read waits for its turn to poll.
+        if loaded.awaits_identity() {
+            return Ok(result.unverified());
+        }
         let mut throttle: Throttle = self.stored(THROTTLE).await?;
         if now() < throttle.cooldown_until {
             result.next_retry_at = result.next_retry_at.max(throttle.cooldown_until);

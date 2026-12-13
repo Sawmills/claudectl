@@ -979,6 +979,9 @@ fn next_step(s: &AccountStatus) -> (String, String) {
                 ),
             );
         }
+        if error.contains("account_unverified") {
+            return ("Verification pending".into(), status());
+        }
         if error.contains("no saved usage") {
             return ("Usage unknown".into(), "Run claudectl status".into());
         }
@@ -1871,6 +1874,29 @@ mod tests {
                     .map(|id| id.account_uuid.as_str()),
                 expected,
                 "live login {live}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unverified_server_account_is_not_shown_as_a_lost_login() {
+        for (error, label, action) in [
+            (
+                "account_unverified",
+                "Verification pending",
+                "claudectl server status 'work'",
+            ),
+            (
+                "login_required",
+                "Login needed",
+                "claudectl server renew 'work'",
+            ),
+        ] {
+            let mut fetched = server("work", "{}");
+            fetched.error = Some(format!("account server: {error}"));
+            assert_eq!(
+                next_step(&to_account_status(&fetched)),
+                (label.into(), action.into())
             );
         }
     }

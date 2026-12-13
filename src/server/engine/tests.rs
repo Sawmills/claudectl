@@ -2231,6 +2231,61 @@ async fn concurrent_live_usage_keeps_stored_data_when_the_poll_budget_runs_out()
 }
 
 #[tokio::test]
+async fn an_unverified_account_is_reported_over_cached_usage() {
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lookup = down.clone();
+    let provider = Router::new()
+        .route(
+            "/api/oauth/profile",
+            get(move || async move {
+                if lookup.load(Ordering::SeqCst) {
+                    return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                }
+                Ok(profile())
+            }),
+        )
+        .route(
+            "/token",
+            post(|| async {
+                Json(json!({"access_token":"next","refresh_token":"next-refresh",
+                    "expires_in":3600,"scope":"user:inference user:profile"}))
+            }),
+        );
+    let fixture = Fixture::new(provider).await;
+    let engine = fixture.engine().await;
+    let grant = grant_until("old", now() + 3_600_000);
+    let account = engine.admit("person", "work", "m", grant, None).await;
+    let id = account.unwrap().account_id;
+    let held = engine.acquire("person", &id, None).await.unwrap();
+    let fresh = Usage {
+        data: Some(json!({"seven_day":{"utilization":98}})),
+        observed_at: Some(now()),
+        next_retry_at: now() + 300_000,
+        ..Usage::default()
+    };
+    down.store(true, Ordering::SeqCst);
+    let refused = engine.acquire("person", &id, Some(&held.revision)).await;
+    assert!(refused.is_err_and(|error| error.is::<AccountUnverified>()));
+
+    // The retry window of an earlier poll, the read budget, or an empty cache hide nothing.
+    for stored in [fresh, Usage::default()] {
+        let sealed = engine.seal(&stored).unwrap();
+        engine.store.put_usage(&id, &sealed).await.unwrap();
+        for read in [
+            engine.usage("person", &id, false).await,
+            engine.usage_while_refreshing("person", &id).await,
+        ] {
+            let read = read.unwrap();
+            assert_eq!(read.error.as_deref(), Some("account_unverified"));
+            assert_eq!(read.failure, Some("usage_account_unverified"));
+            assert!(read.stale);
+            assert_eq!(read.data, stored.data);
+            assert_eq!(read.next_retry_at, stored.next_retry_at);
+        }
+    }
+}
+
+#[tokio::test]
 async fn two_replicas_reading_usage_poll_the_provider_once() {
     let count = Arc::new(AtomicUsize::new(0));
     let calls = count.clone();

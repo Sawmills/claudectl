@@ -2,8 +2,8 @@
 use super::{
     audit, dashboard,
     engine::{
-        self, Endpoints, Engine, ExpiredRefreshFailed, Gone, NotFound, RefreshInProgress,
-        Superseded, Unrotated,
+        self, AccountUnverified, Endpoints, Engine, ExpiredRefreshFailed, Gone, NotFound,
+        RefreshInProgress, Superseded, Unrotated,
     },
     enrollment,
     store::{self, Machine, Store},
@@ -372,6 +372,9 @@ impl Server {
             self.error(StatusCode::CONFLICT, "migration_superseded")
         } else if error.downcast_ref::<NotFound>().is_some() {
             self.error(StatusCode::NOT_FOUND, "account_not_found")
+        // Before ExpiredRefreshFailed: a usage read can carry both, and its new grant is valid.
+        } else if error.downcast_ref::<AccountUnverified>().is_some() {
+            self.error(StatusCode::SERVICE_UNAVAILABLE, "account_unverified")
         } else if error.downcast_ref::<ExpiredRefreshFailed>().is_some() {
             self.error(
                 StatusCode::SERVICE_UNAVAILABLE,

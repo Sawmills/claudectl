@@ -228,6 +228,10 @@ impl Loaded {
             organization_uuid: self.row.organization_uuid.clone(),
         }
     }
+    /// A refresh stored a valid token whose identity check has not passed yet.
+    fn awaits_identity(&self) -> bool {
+        self.record.phase == Phase::Unverified && self.record.grant.expires_at > now()
+    }
     fn needs_refresh(&self, previous: Option<&str>) -> bool {
         let r = &self.record;
         r.phase != Phase::Ready
@@ -291,6 +295,10 @@ marker_error!(Gone, "server account was deleted");
 marker_error!(
     ExpiredRefreshFailed,
     "refreshing the expired token failed; login renewal may be required"
+);
+marker_error!(
+    AccountUnverified,
+    "the refreshed token's identity is not verified yet; retry"
 );
 marker_error!(
     AdmissionCancelled,
@@ -872,6 +880,14 @@ impl Engine {
         if loaded.record.grant.expires_at <= now() {
             bail!("unverified successor expired; login renewal required");
         }
+        let verified = self.promote_successor(lease, loaded).await;
+        // The kept successor can still be verified only while it is valid.
+        if verified.is_err() && loaded.record.grant.expires_at > now() {
+            return verified.context(AccountUnverified);
+        }
+        verified
+    }
+    async fn promote_successor(&self, lease: &mut Lease, loaded: &mut Loaded) -> Result<()> {
         self.budget(lease, &loaded.row.id).await?;
         if self.identify(&loaded.record.grant.access_token).await? != loaded.identity() {
             bail!("refreshed identity mismatch; successor retained");
