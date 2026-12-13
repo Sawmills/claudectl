@@ -127,7 +127,9 @@ target version is a conflict. It reads four kinds of row and ignores the others:
   uses the last `ARMED` row before it, and uses it up: a second attempt needs
   its own `ARMED` row.
 - `RECEIPT` is a manual receipt for a tab that was recovered without the roll
-  helper. It needs no `ARMED` row. It must start with a UTC time and give the
+  helper. No `ARMED` row binds it to the starting PID, so it closes the tab only
+  when a `--current` census from the time of the row or later shows the tab on
+  the target version. Without that census the tab is `missing`. It must start with a UTC time and give the
   tab (`tab=`), the new PID (`new_pid=`) and the loaded version (`ver=`, with
   or without `claudectl` before the number). Text after a semicolon is a
   comment.

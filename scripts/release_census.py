@@ -203,7 +203,7 @@ def read_manual(row, log_tab, source):
         "row": "RECEIPT",
         "source": source,
         # Without one whole tab= field, "" makes the set too large for one tab.
-        "tabs": {log_tab, tab.group(0) if tab else ""},
+        "tabs": {log_tab, *row_values(words, "tab")} | (set() if tab else {""}),
         "armed": None,
         "at": row_time(row.group(1)),
         "pid": int(pid.group(0)) if pid else None,
@@ -304,7 +304,10 @@ def armed_fault(armed, receipt, wrapper):
 
 
 def manual_fault(receipt, wrapper, receipts, window, target, current):
-    """What contradicts a RECEIPT row, which no ARMED row supports, or None."""
+    """Why a RECEIPT row alone does not close the tab, or None.
+
+    No ARMED row binds it to the starting PID, so a later census must agree.
+    """
     opened, cutoff = window
     claims = {
         (other["pid"], other["version"])
@@ -313,14 +316,29 @@ def manual_fault(receipt, wrapper, receipts, window, target, current):
         and other["at"] is not None and opened <= other["at"] <= cutoff
     }
     if len(claims) > 1:
-        return "RECEIPT rows give different new PIDs or versions"
-    if receipt["version"] != target or current is None or current["captured_at"] < receipt["at"]:
+        return "conflict", "RECEIPT rows give different new PIDs or versions"
+    if receipt["version"] != target:
         return None
-    for row in current["wrappers"]:
-        if row["tab"] == wrapper["tab"] and row["form"] != UNCLASSIFIED:
-            if row["version"] not in (target, UNKNOWN):
-                taken = show_time(current["captured_at"])
-                return f"tab runs {row['version']} in the census of {taken}"
+    if current is None or current["captured_at"] < receipt["at"]:
+        return "missing", "RECEIPT row needs a --current census from after it"
+    taken = show_time(current["captured_at"])
+    fault = census_fault(wrapper, receipt["at"], receipt["pid"], current, target)
+    if fault:
+        return "conflict", f"{fault} in the census of {taken}"
+    rows = [
+        row
+        for row in current["wrappers"]
+        if row["tab"] == wrapper["tab"] and row["form"] != UNCLASSIFIED
+    ]
+    for row in rows:
+        if row["version"] not in (target, UNKNOWN):
+            return "conflict", f"tab runs {row['version']} in the census of {taken}"
+    # Only the new PID of the receipt can have an unknown form.
+    if not any(
+        row["version"] == target and (row["form"] != UNKNOWN or row["pid"] == receipt["pid"])
+        for row in rows
+    ):
+        return "missing", f"tab is not known to run {target} in the census of {taken}"
     return None
 
 
@@ -353,8 +371,9 @@ def dispose(wrapper, snapshot, receipts, dispositions, target, window, shared_pi
         elif receipt["at"] <= cutoff:
             fault = receipt_fault(receipt, wrapper, opened, target, taken_pids)
             if receipt["row"] == "RECEIPT" and (fault is None or fault[0] == "missing"):
-                contradiction = manual_fault(receipt, wrapper, receipts, window, target, current)
-                fault = ("conflict", contradiction) if contradiction else fault
+                fault = (
+                    manual_fault(receipt, wrapper, receipts, window, target, current) or fault
+                )
             if fault:
                 faults.append((fault[0], f"{fault[1]} ({receipt['source']})"))
             else:

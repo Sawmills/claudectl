@@ -806,28 +806,56 @@ class CheckTests(unittest.TestCase):
             with self.subTest(rows=rows):
                 self.t1014_log(*rows)
 
-                result = self.check("2026-12-12T10:14:20Z")
+                census = self.recovered_census(54793, "0.1.60")
+                result = self.check("2026-12-12T10:14:20Z", *census)
 
                 self.assertEqual(self.row(result, "t1014")[5], state)
                 self.assertEqual(result.returncode, 0 if state == "rolled" else 1)
 
-    def test_a_later_census_must_agree_with_a_manual_receipt(self):
-        self.t1014_log("2026-12-12T10:14:20Z RECEIPT tab=t1014 new_pid=54793 ver=0.1.60")
-        for state, pid, version in (
-            ("rolled", 54793, "0.1.60"),
-            ("rolled", 60000, "0.1.60"),
-            ("conflict", 54793, "0.1.59"),
-            ("conflict", 60000, "0.1.59"),
-            ("conflict", 73012, "0.1.59"),
-        ):
-            with self.subTest(pid=pid, version=version):
-                def change(later):
-                    row = [row for row in later["wrappers"] if row["tab"] == "t1014"]
-                    row[0].update(pid=pid, version=version)
+    def recovered_census(self, pid, version, **fields):
+        def change(later):
+            later["captured_at"] = fields.pop("at", "2026-12-12T10:14:20Z")
+            row = [row for row in later["wrappers"] if row["tab"] == "t1014"]
+            row[0].update(pid=pid, version=version, **fields)
 
-                result = self.check("2026-12-13T01:14:00Z", *self.later_census(change))
+        return self.later_census(change)
+
+    def test_a_later_census_must_confirm_a_manual_receipt(self):
+        self.t1014_log("2026-12-12T10:14:20Z RECEIPT tab=t1014 new_pid=54793 ver=0.1.60")
+        for state, pid, version, fields in (
+            ("rolled", 54793, "0.1.60", {}),
+            ("rolled", 54793, "0.1.60", {"form": "unknown"}),
+            ("rolled", 60000, "0.1.60", {}),
+            ("missing", None, None, {}),
+            ("missing", 54793, "0.1.60", {"at": "2026-12-12T10:14:19Z"}),
+            ("missing", 54793, "unknown", {}),
+            ("missing", 54793, "0.1.60", {"tab": "unknown"}),
+            # A process that is not certainly a wrapper, and not the one of the receipt.
+            ("missing", 60000, "0.1.60", {"form": "unknown"}),
+            ("conflict", 54793, "0.1.60", {"tab": "t10zz"}),
+            ("conflict", 54793, "0.1.60", {"form": "unclassified"}),
+            ("conflict", 54793, "0.1.59", {}),
+            ("conflict", 60000, "0.1.59", {}),
+            ("conflict", 73012, "0.1.59", {}),
+            ("conflict", 73012, "0.1.60", {}),
+        ):
+            with self.subTest(pid=pid, version=version, fields=fields):
+                extra = self.recovered_census(pid, version, **fields) if pid else ()
+
+                result = self.check("2026-12-12T10:14:20Z", *extra)
 
                 self.assertEqual(self.row(result, "t1014")[5], state)
+                self.assertEqual(result.returncode, 0 if state == "rolled" else 1)
+
+    def test_a_manual_receipt_counts_for_each_tab_that_it_names(self):
+        self.t1014_log("2026-12-12T10:14:20Z RECEIPT tab=t1014 new_pid=54793 ver=0.1.60")
+        (self.inputs / "receipts/roll160-t10zz-20261212.log").write_text(
+            "2026-12-12T10:14:20Z RECEIPT tab=t1014 tab=t1014 new_pid=54794 ver=0.1.60\n"
+        )
+
+        result = self.check("2026-12-12T10:14:20Z", *self.recovered_census(54793, "0.1.60"))
+
+        self.assertEqual(self.row(result, "t1014")[5], "conflict")
 
     def test_a_manual_receipt_takes_its_pid(self):
         self.t1014_log("2026-12-12T10:14:20Z RECEIPT tab=t1014 new_pid=23101 ver=0.1.60")
