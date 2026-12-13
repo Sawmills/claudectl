@@ -1476,18 +1476,16 @@ impl Monitor {
     ) -> Option<(Account, Access)> {
         use super::failover;
         pending.login_retry_at = now() + timing.retry_ms;
+        // The idle gate lets a dead token past the restart budget. A move does not get that.
+        if self.failover.as_ref()?.last_hour() >= super::renew::RESTARTS_PER_HOUR {
+            return None;
+        }
         let ServerView::Rows(rows) = server_view(&self.paths, false, &[], None) else {
             return None;
         };
         let confirmed = failover::needs_login(&rows, &self.account.alias);
         gate.confirm_login_loss(confirmed);
-        // The idle gate lets a dead token past the restart budget. A move does not get that.
-        let spent = self
-            .failover
-            .as_ref()
-            .is_none_or(|f| f.last_hour() >= super::renew::RESTARTS_PER_HOUR);
         if !confirmed
-            || spent
             || !gate.check(
                 &activity.idle,
                 super::restart_gate::Cause::Failover,
