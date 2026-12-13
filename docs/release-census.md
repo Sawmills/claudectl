@@ -26,10 +26,10 @@ version is the one that the process loaded, not the one of a newer binary on
 disk. On macOS it comes from the Homebrew Cellar path of the process image.
 The tab is the one `hc` terminal whose root process is the wrapper or its
 ancestor. The time of the snapshot, `captured_at`, is the time when `pgrep`
-returned the PID list. A wrapper that started while `pgrep` ran can be in the
-list, so the census does not date it earlier. Other process reads come after
-this time. A receipt older than this time is a conflict, so capture the
-snapshot before the first roll.
+returned the PID list. The reads for the tab, the form and the version come
+after this time. A wrapper that started while `pgrep` ran can be in the list,
+and its row is not dated before that start. A receipt older than
+`captured_at` is a conflict, so capture the snapshot before the first roll.
 
 The census never runs the image of a process. On Linux it asks the
 `claudectl` on `PATH` for its version, and only when the process runs that
