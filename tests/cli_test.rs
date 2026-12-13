@@ -509,6 +509,52 @@ fn cached_and_refresh_flags_conflict() {
         .failure();
 }
 
+/// FLT-2518: a reader that closes its end of stdout (`claudectl status | head -n1`) ends
+/// the output early. That is success, not a panic.
+#[test]
+fn status_treats_a_closed_reader_as_early_completion() {
+    for args in [
+        &["status", "--cached"][..],
+        &["status", "--cached", "--json"],
+        &["status", "--cached", "--details"],
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let (reader, writer) = std::io::pipe().unwrap();
+        // The reader is gone before claudectl writes its first line.
+        drop(reader);
+        let output = std::process::Command::new(assert_cmd::cargo::cargo_bin("claudectl"))
+            .env("HOME", home.path())
+            .args(args)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+    }
+}
+
+/// FLT-2518: other stdout write failures stay errors, without a panic.
+#[cfg(target_os = "linux")]
+#[test]
+fn status_reports_other_stdout_write_failures() {
+    let home = tempfile::tempdir().unwrap();
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let output = std::process::Command::new(assert_cmd::cargo::cargo_bin("claudectl"))
+        .env("HOME", home.path())
+        .args(["status", "--cached"])
+        .stdout(full)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.starts_with("error: "), "{stderr}");
+}
+
 #[test]
 fn status_default_explains_login_without_token_columns() {
     let home = tempfile::tempdir().unwrap();
