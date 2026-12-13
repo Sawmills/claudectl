@@ -1561,6 +1561,8 @@ impl Monitor {
                 // Automatic failover observes the target's current grant. The Engine owns
                 // expiry, migration and explicit rotation.
                 let access = self.client.observe(&account.account_id).ok()?;
+                // Claude still runs: an unusable grant must not cost it its process.
+                validate(&account, &access).ok()?;
                 // All remote reads have completed. Do not reserve an account for work
                 // that became busy during them; the signal still has its final admission.
                 let _admission = gate
@@ -3474,9 +3476,12 @@ if os.read(int(sys.argv[3]), 1) == b"G":
             return;
         }
         let hour = 3_600_000;
-        for (login_required, moved_ago, moves) in
-            [(false, hour, false), (true, 0, false), (true, hour, true)]
-        {
+        for (login_required, moved_ago, scope, moves) in [
+            (false, hour, "user:inference", false),
+            (true, 0, "user:inference", false),
+            (true, hour, "user:profile", false),
+            (true, hour, "user:inference", true),
+        ] {
             let (_home, _child, mut monitor, mut activity) = admission_fixture();
             monitor.held_expires_at = now() - 1;
             // Three failovers use up the budget of one hour.
@@ -3509,7 +3514,7 @@ if os.read(int(sys.argv[3]), 1) == b"G":
             let grant = json!({
                 "provider": "anthropic", "account_id": spare.account_id, "identity": spare.identity,
                 "user_id": "synthetic", "access_token": "synthetic", "expires_at": i64::MAX,
-                "scopes": [], "revision": "r", "generation": 1,
+                "scopes": [scope], "revision": "r", "generation": 1,
             });
             let reply = move |request: &str| match request {
                 "GET /v2/anthropic/accounts" => Some(accounts.clone()),
@@ -3534,7 +3539,9 @@ if os.read(int(sys.argv[3]), 1) == b"G":
                     target.map(|(account, _)| account.alias).as_deref(),
                     moves.then_some("spare")
                 );
-                assert_eq!(pending.login_notice.is_none(), moves);
+                // A spare that has room makes the notice wrong, even if its grant is unusable.
+                let has_room = login_required && moved_ago == hour;
+                assert_eq!(pending.login_notice.is_none(), has_room);
             });
             let moved = root(&monitor.paths).join("failovers.jsonl").exists();
             assert_eq!(moved, moves);
@@ -3687,7 +3694,7 @@ if os.read(int(sys.argv[3]), 1) == b"G":
             let grant = json!({
                 "provider": "anthropic", "account_id": spare.account_id, "identity": spare.identity,
                 "user_id": "synthetic", "access_token": "synthetic", "expires_at": i64::MAX,
-                "scopes": [], "revision": "r", "generation": 1,
+                "scopes": ["user:inference"], "revision": "r", "generation": 1,
             });
             let (current_usage, spare_usage) = (current_usage.clone(), spare_usage.clone());
             let target_week = target_week.clone();
