@@ -457,14 +457,16 @@ reads and the final signal checks.
 A lost login also moves a session when failover is on. All of these must hold: the held
 token expired or the session reported an authentication failure, the token endpoint
 answers `account_unavailable_or_login_required`, and the account list or usage confirms
-that the account is not ready. One retry interval (30 seconds) must pass, and the token
-endpoint must then give the same answer again. The move skips the quiet window and post-cron
+that the account is not ready. The token endpoint must give that answer twice in a row;
+any other answer starts the count over. The move skips the quiet window and post-cron
 cooldown. Running turns, background tasks, production markers, pending hooks, exit intent
 and explicit holds still block it, and it has no forced deadline. Timeouts, lost
 connections and other server errors keep the same-account retry. When no account has
 room, `session.json` and the exit message name `login_required` and each rejected
 account. The session keeps observing its account, so `claudectl renew <account>` still
-recovers it. With `--no-failover`, that renewal is the only recovery.
+recovers it. With `--no-failover`, that renewal is the only recovery. After the move, the
+session continues its previous request only if that turn failed. An idle session gets the
+same cron note as a renewal.
 
 After admission opens, `restart_pending` retains expiry attention while a token read,
 restart budget or account choice still prevents a restart. Gate eligibility does not clear

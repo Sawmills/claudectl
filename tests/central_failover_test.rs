@@ -1334,6 +1334,18 @@ fn an_expired_token_whose_account_needs_login_moves_the_idle_session() {
     env.fake.lock().unwrap().work_life_ms = Some(3_000);
     let output = env.run(&["run", "work", "--failover"], "10");
     assert_moved_for_login(&env, &output);
+    // The last turn completed: nothing to continue, only session crons to restore.
+    let runs = env.runs();
+    let prompt = runs[1]["args"].as_array().unwrap().last().unwrap();
+    let prompt = prompt.as_str().unwrap();
+    assert!(
+        !prompt.contains("Continue the previous request"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.starts_with("claudectl restarted this session"),
+        "{prompt}"
+    );
 }
 
 #[test]
