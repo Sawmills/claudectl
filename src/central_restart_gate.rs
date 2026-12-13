@@ -778,6 +778,20 @@ impl Gate {
         self.login_lost = lost;
     }
 
+    /// Whether a move could start now if the server confirmed the login loss. Call before
+    /// the server reads: it applies the same vetoes as `check` after the confirmation.
+    pub(super) fn can_confirm_login_loss(
+        &mut self,
+        idle: &super::renew::Idle,
+        held_expires_at: i64,
+    ) -> bool {
+        let confirmed = std::mem::replace(&mut self.login_lost, true);
+        let clear =
+            self.check_at_mode(idle, Cause::Failover, held_expires_at, Instant::now(), true);
+        self.login_lost = confirmed;
+        clear
+    }
+
     /// A dead token whose account needs a login cannot do any work here. Quiet timing
     /// protects nothing; holds and workload vetoes still apply.
     fn leaves_lost_login(&self, idle: &super::renew::Idle, cause: Cause, expires_at: i64) -> bool {
@@ -819,7 +833,7 @@ impl Gate {
         cause: Cause,
         held_expires_at: i64,
         observed_at: std::time::Instant,
-        observe_limit: bool,
+        observe: bool,
     ) -> bool {
         if cause == Cause::AuthRecovery {
             if idle.auth_failed.is_none() {
@@ -942,6 +956,10 @@ impl Gate {
             self.quiet = None;
             reason
         } else if skips_quiet {
+            if observe {
+                // Keep the current status until account evidence admits a restart.
+                return true;
+            }
             // The held credential was rejected, or it expired and needs a new login.
             None
         } else {
@@ -952,7 +970,7 @@ impl Gate {
                     .unwrap_or_default()
                     >= QUIET_WINDOW
             });
-            if observe_limit && terminal_quiet {
+            if observe && terminal_quiet {
                 // Keep the current deferred status until account evidence admits a restart.
                 return true;
             }
@@ -2199,6 +2217,11 @@ mod tests {
         std::fs::write(transcript, format!("{fire}\n")).unwrap();
         idle.since = Some(now());
         idle.auth_failed = idle.since;
+        assert!(!gate.check(&idle, Cause::Failover, i64::MAX));
+        // The check before the server reads neither confirms the loss nor counts a deferral.
+        let deferred = gate.total;
+        assert!(gate.can_confirm_login_loss(&idle, i64::MAX));
+        assert_eq!(gate.total, deferred);
         assert!(!gate.check(&idle, Cause::Failover, i64::MAX));
         gate.confirm_login_loss(true);
         assert!(gate.check(&idle, Cause::Failover, i64::MAX));

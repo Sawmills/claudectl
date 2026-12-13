@@ -1480,6 +1480,10 @@ impl Monitor {
         if self.failover.as_ref()?.last_hour() >= super::renew::RESTARTS_PER_HOUR {
             return None;
         }
+        // A local veto makes the account and usage reads useless.
+        if !gate.can_confirm_login_loss(&activity.idle, self.held_expires_at) {
+            return None;
+        }
         let ServerView::Rows(rows) = server_view(&self.paths, false, &[], None) else {
             return None;
         };
@@ -3464,6 +3468,41 @@ if os.read(int(sys.argv[3]), 1) == b"G":
         assert!(child.0.try_wait().unwrap().is_none());
     }
 
+    /// `work` needs a login when `login_required`; `spare` has room and a grant with `scope`.
+    #[cfg(all(unix, feature = "server"))]
+    fn login_loss_server(
+        monitor: &Monitor,
+        login_required: bool,
+        scope: &str,
+    ) -> impl Fn(&str) -> Option<Value> + Send + Sync + use<> {
+        let spare = Account {
+            alias: "spare".into(),
+            account_id: "b".repeat(64),
+            ..monitor.account.clone()
+        };
+        let work = Account {
+            available: !login_required,
+            ..monitor.account.clone()
+        };
+        let accounts = json!([work, spare]);
+        let grant = json!({
+            "provider": "anthropic", "account_id": spare.account_id, "identity": spare.identity,
+            "user_id": "synthetic", "access_token": "synthetic", "expires_at": i64::MAX,
+            "scopes": [scope], "revision": "r", "generation": 1,
+        });
+        move |request| match request {
+            "GET /v2/anthropic/accounts" => Some(accounts.clone()),
+            "POST /v2/anthropic/token" => Some(grant.clone()),
+            _ => Some(json!({
+                "data": {
+                    "five_hour": {"utilization": 10}, "seven_day": {"utilization": 20},
+                    "extra_usage": {"is_enabled": false},
+                },
+                "observed_at": now(), "next_retry_at": i64::MAX, "stale": false, "error": null
+            })),
+        }
+    }
+
     #[cfg(all(unix, feature = "server"))]
     #[test]
     fn a_quiet_session_moves_only_for_a_lost_login_within_the_failover_budget() {
@@ -3499,32 +3538,7 @@ if os.read(int(sys.argv[3]), 1) == b"G":
                 quiet_at - Duration::from_secs(600),
             );
             assert!(gate.check_at(&activity.idle, Cause::Failover, expired, quiet_at));
-            let spare = Account {
-                alias: "spare".into(),
-                account_id: "b".repeat(64),
-                ..monitor.account.clone()
-            };
-            let work = Account {
-                available: !login_required,
-                ..monitor.account.clone()
-            };
-            let accounts = json!([work, spare]);
-            let grant = json!({
-                "provider": "anthropic", "account_id": spare.account_id, "identity": spare.identity,
-                "user_id": "synthetic", "access_token": "synthetic", "expires_at": i64::MAX,
-                "scopes": [scope], "revision": "r", "generation": 1,
-            });
-            let reply = move |request: &str| match request {
-                "GET /v2/anthropic/accounts" => Some(accounts.clone()),
-                "POST /v2/anthropic/token" => Some(grant.clone()),
-                _ => Some(json!({
-                    "data": {
-                        "five_hour": {"utilization": 10}, "seven_day": {"utilization": 20},
-                        "extra_usage": {"is_enabled": false},
-                    },
-                    "observed_at": now(), "next_retry_at": i64::MAX, "stale": false, "error": null
-                })),
-            };
+            let reply = login_loss_server(&monitor, login_required, scope);
             with_monitor_server(&mut monitor, reply, |monitor, _| {
                 // An earlier attempt found no room.
                 let mut pending = Pending {
@@ -3543,6 +3557,89 @@ if os.read(int(sys.argv[3]), 1) == b"G":
             });
             let moved = root(&monitor.paths).join("failovers.jsonl").exists();
             assert_eq!(moved, moves);
+        }
+    }
+
+    #[cfg(all(unix, feature = "server"))]
+    #[test]
+    fn a_blocked_login_move_reads_no_accounts_until_the_blocker_clears() {
+        use std::os::unix::process::CommandExt;
+        if rerun_in_loopback_child(
+            "a_blocked_login_move_reads_no_accounts_until_the_blocker_clears",
+        ) {
+            return;
+        }
+        for blocker in ["turn", "task", "hold", "exit"] {
+            let (_home, _child, mut monitor, mut activity) = admission_fixture();
+            monitor.held_expires_at = now() - 1;
+            monitor.failover.as_mut().unwrap().moved_at.clear();
+            // A cron fired and the turn ended just now. Neither wait may delay this move.
+            activity.idle.since = Some(now());
+            let transcript = monitor.directory.join("transcript.jsonl");
+            let fire = json!({"type":"user","sessionId":"s","wakeupSource":"schedule_wakeup",
+                "timestamp":chrono::Utc::now().to_rfc3339()});
+            std::fs::write(&transcript, format!("{fire}\n")).unwrap();
+            atomic(
+                &monitor.directory.join("model-transcript.json"),
+                &json!({"path":transcript,"session_id":"s"}),
+            )
+            .unwrap();
+            let mut gate = super::super::restart_gate::Gate::new(
+                &monitor.paths.home,
+                &monitor.directory,
+                monitor.pid,
+                &monitor.account.alias,
+            );
+            let intent = monitor.directory.join("session-end-intent.1");
+            let mut hold = None;
+            let mut task = None;
+            match blocker {
+                "turn" => activity.idle.since = None,
+                "task" => {
+                    let uid = unsafe { libc::geteuid() };
+                    let root = std::env::temp_dir().join(format!("claude-{uid}"));
+                    std::fs::create_dir_all(&root).unwrap();
+                    let scratch = tempfile::tempdir_in(root).unwrap();
+                    let tasks = scratch.path().join("tasks");
+                    std::fs::create_dir(&tasks).unwrap();
+                    let output = std::fs::File::create(tasks.join("task.output")).unwrap();
+                    let mut command = Command::new("/bin/sleep");
+                    command.arg("30").stdout(output);
+                    command.process_group(monitor.pid as i32);
+                    task = Some((command.spawn().unwrap(), scratch));
+                }
+                "hold" => hold = Some(admission_hold(&monitor.paths.home, monitor.pid)),
+                _ => atomic(&intent, &json!({"at":now(),"session_id":"s"})).unwrap(),
+            }
+            let reply = login_loss_server(&monitor, true, "user:inference");
+            with_monitor_server(&mut monitor, reply, |monitor, take_requests| {
+                let timing = super::super::renew::timing();
+                let mut pending = Pending::default();
+                let mut attempt = |activity: &mut Activity| {
+                    let target = monitor.login_target(activity, &mut gate, &timing, &mut pending);
+                    assert!(pending.login_retry_at > now(), "{blocker}");
+                    target.map(|(account, _)| account.alias)
+                };
+                assert_eq!(attempt(&mut activity), None, "{blocker}");
+                assert_eq!(take_requests(), [""; 0], "{blocker}");
+
+                activity.idle.since = Some(now());
+                if let Some((mut task, _scratch)) = task {
+                    task.kill().unwrap();
+                    task.wait().unwrap();
+                }
+                if let Some(hold) = hold {
+                    std::fs::remove_file(hold).unwrap();
+                }
+                let _ = std::fs::remove_file(intent);
+                assert_eq!(
+                    attempt(&mut activity).as_deref(),
+                    Some("spare"),
+                    "{blocker}"
+                );
+                let requests = take_requests();
+                assert_eq!(requests[0], "GET /v2/anthropic/accounts", "{blocker}");
+            });
         }
     }
 

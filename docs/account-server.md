@@ -460,7 +460,8 @@ answers `account_unavailable_or_login_required`, and the account list or usage c
 that the account is not ready. The token endpoint must give that answer twice in a row;
 any other answer starts the count over. The move skips the quiet window and post-cron
 cooldown. Running turns, background tasks, production markers, pending hooks, exit intent
-and explicit holds still block it, and it has no forced deadline. It shares the failover
+and explicit holds still block it, and it has no forced deadline. While blocked, a
+move attempt reads neither the account list nor usage. It shares the failover
 budget of three moves in one hour. Timeouts, lost
 connections and other server errors keep the same-account retry. When no account has
 room, `session.json` and the exit message name `login_required` and each rejected
