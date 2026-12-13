@@ -30,7 +30,8 @@ ancestor. The time of the snapshot is the time of its PID list.
 The census never runs the image of a process. On Linux it asks the
 `claudectl` on `PATH` for its version, and only when the process runs that
 same file. For each other process, such as one whose image an upgrade
-replaced, the version is `unknown` and the tab stays open.
+replaced, the version is `unknown`. Such a tab is open until a receipt, an
+exemption or a retirement for its PID closes it.
 
 A field that cannot be read is `unknown`. A wrapper below two tabs, or below
 none, has the tab `unknown`. If `hc` cannot read one terminal, each tab is

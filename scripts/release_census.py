@@ -37,7 +37,8 @@ CELLAR = re.compile(r"/Cellar/claudectl/(\d+\.\d+\.\d+)(?:_\d+)?/bin/claudectl$"
 LOG_NAME = re.compile(r"^roll[^-]+-(?P<tab>[^-]+)-\d{8}\.log$")
 STAMP = r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z)"
 ARMED = re.compile(r"(?:" + STAMP + r"\s+)?ARMED((?:\s+\S+)*)")
-STOP = re.compile(r"(?:" + STAMP + r"\s+)?STOP(?:\s.*)?")
+# A STOP row, or an ARMED row that cannot be read: each ends the ARMED row before it.
+CONTROL = re.compile(r"(?:\S+\s+)?(?:ARMED|STOP)(?:\s.*)?")
 NEW_WRAPPER = re.compile(r"(?:" + STAMP + r"\s+)?NEW wrapper((?:\s+\S+)*)")
 TAB_VALUE = re.compile(r"[0-9A-Za-z]+")
 PID_VALUE = re.compile(r"[1-9]\d*")
@@ -217,7 +218,7 @@ def read_receipts(directory):
                 )
             elif ARMED.fullmatch(line):
                 armed = read_armed(ARMED.fullmatch(line), path.name)
-            elif STOP.fullmatch(line):
+            elif CONTROL.fullmatch(line):
                 armed = None
     return receipts
 
@@ -303,7 +304,7 @@ def census_fault(wrapper, moment, new_pid, current, target):
     if current is None or current["captured_at"] < moment:
         return None
     for row in current["wrappers"]:
-        if row["tab"] == wrapper["tab"] and row["pid"] == wrapper["pid"]:
+        if row["tab"] in (wrapper["tab"], UNKNOWN) and row["pid"] == wrapper["pid"]:
             return "starting PID still runs"
         if new_pid is None or row["pid"] != new_pid:
             continue
@@ -341,11 +342,15 @@ def check(args):
     owners = {}
     for receipt in receipts:
         in_window = receipt["at"] is not None and opened <= receipt["at"] <= cutoff
-        armed = receipt["armed"]
-        bound = armed is not None and len(receipt["tabs"]) == 1
-        if bound and in_window and armed["at"] is not None:
-            bound = armed["at"] <= receipt["at"]
-        if bound and receipt["pid"] is not None and receipt["version"] == target and in_window:
+        bound = receipt["armed"] is not None and len(receipt["tabs"]) == 1
+        if not (bound and in_window and receipt["pid"] is not None):
+            continue
+        # A receipt for a starting tab owns its PID only when it fits that tab.
+        named = [row for row in start["wrappers"] if row["tab"] in receipt["tabs"]]
+        fits = [receipt_fault(receipt, row, opened, target, set()) is None for row in named]
+        armed_at = receipt["armed"]["at"]
+        in_order = armed_at is None or armed_at <= receipt["at"]
+        if any(fits) if named else (in_order and receipt["version"] == target):
             owners.setdefault(receipt["pid"], set()).update(receipt["tabs"])
     shared_pids = {pid for pid, tabs in owners.items() if len(tabs) > 1}
 
@@ -465,6 +470,9 @@ def wrapper_form(pid):
         return "run"
     if words[1:3] == ["server", "run"]:
         return "server run"
+    if any("/" in word and os.path.basename(word) == "claudectl" for word in words[1:]):
+        # The program path can have a space before this word.
+        return UNKNOWN
     return UNCLASSIFIED
 
 

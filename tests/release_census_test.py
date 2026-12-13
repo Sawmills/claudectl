@@ -513,6 +513,10 @@ class CheckTests(unittest.TestCase):
             "ARMED tab=t1014 old=73012 ver=0.1.58 ver=0.1.57",
             "ARMED tab=t1014 old=73012",
             "ARMED tab=t1014 old=73012 ver=0.1.59\n2026-12-12T10:14:00Z STOP deadline, no roll",
+            # A retry row with a time that cannot be read still ends the row before it.
+            "ARMED tab=t1014 old=73012 ver=0.1.59\n2026-12-12T10:14:00.1234567Z STOP deadline",
+            "ARMED tab=t1014 old=73012 ver=0.1.59\n"
+            "2026-12-12T10:13:36.1234567Z ARMED tab=t1014 old=99999 ver=0.1.59",
         ):
             with self.subTest(armed=armed):
                 self.t1014_log(
@@ -562,6 +566,30 @@ class CheckTests(unittest.TestCase):
 
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(self.row(result, "t1014")[5], "rolled")
+
+    def test_a_receipt_for_another_starting_identity_does_not_take_a_pid(self):
+        log = self.inputs / "receipts/roll160-t704-20261212.log"
+        log.write_text(
+            log.read_text()
+            + "ARMED tab=t704 old=54792 ver=0.1.58\n"
+            + "2026-12-12T10:05:00Z NEW wrapper pid=23550 ver=0.1.60\n"
+        )
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.row(result, "t1014")[5], "rolled")
+
+    def test_a_starting_pid_seen_later_in_an_unknown_tab_is_a_conflict(self):
+        def change(later):
+            later["wrappers"].append(
+                {"tab": "unknown", "pid": 73012, "form": "server run", "version": "0.1.59"}
+            )
+
+        result = self.check("2026-12-13T01:14:00Z", *self.later_census(change))
+
+        self.assertEqual(self.row(result, "t1014")[5], "conflict")
+        self.assertEqual(result.returncode, 1)
 
     def test_a_replacement_on_another_version_in_an_unknown_tab_is_a_conflict(self):
         def change(later):
@@ -636,6 +664,7 @@ MAC = {
         "5555": "",
         "6666": "claudectl run amir4",
         "7777": "/Users/Shared Tools/claudectl run amir4",
+        "8888": "/opt/claudectl builds/bin/claudectl run amir4",
     },
     "parents": {
         "88716": "500", "500": "1",
@@ -645,6 +674,7 @@ MAC = {
         "5555": "1",
         "6666": "601", "601": "600", "600": "1",
         "7777": "500",
+        "8888": "500",
     },
     "images": {
         "88716": CELLAR % "0.1.59",
@@ -652,6 +682,7 @@ MAC = {
         "4242": CELLAR % "0.1.60",
         "6666": CELLAR % "0.1.60_1",
         "7777": CELLAR % "0.1.59",
+        "8888": CELLAR % "0.1.59",
     },
     "tabs": {"t73q": 500, "t1014": 73012, "t600": 600, "t601": 601},
 }
@@ -715,6 +746,7 @@ class SnapshotTests(unittest.TestCase):
                 5555: {"tab": "unknown", "pid": 5555, "form": "unknown", "version": "unknown"},
                 # A program path with a space: the form is not certain.
                 7777: {"tab": "t73q", "pid": 7777, "form": "unknown", "version": "0.1.59"},
+                8888: {"tab": "t73q", "pid": 8888, "form": "unknown", "version": "0.1.59"},
                 # Two tabs above one wrapper.
                 6666: {"tab": "unknown", "pid": 6666, "form": "run", "version": "0.1.60"},
             },
