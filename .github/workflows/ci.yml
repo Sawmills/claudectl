@@ -27,7 +27,13 @@ env:
 jobs:
   changes:
     name: Detect changes
-    runs-on: ubuntu-slim
+    runs-on: >-
+      ${{ vars.RUNNER_PROVIDER_CI_LINUX == 'runson' &&
+          github.repository == 'Sawmills/claudectl' &&
+          (github.event_name == 'push' && github.ref == 'refs/heads/main' ||
+           github.event_name == 'pull_request' && github.base_ref == 'main' &&
+           github.event.pull_request.head.repo.full_name == github.repository) &&
+          format('runs-on={0}/cpu=4/ram=8/family=c8a.xlarge/image=ubuntu24-full-x64/spot=false/retry=false/ssh=false', github.run_id) || 'ubuntu-slim' }}
     outputs:
       full: ${{ steps.scope.outputs.full }}
     steps:
@@ -142,7 +148,13 @@ jobs:
     name: Check
     needs: [changes, lint, tests, postgres]
     if: always()
-    runs-on: ubuntu-slim
+    runs-on: >-
+      ${{ vars.RUNNER_PROVIDER_CI_LINUX == 'runson' &&
+          github.repository == 'Sawmills/claudectl' &&
+          (github.event_name == 'push' && github.ref == 'refs/heads/main' ||
+           github.event_name == 'pull_request' && github.base_ref == 'main' &&
+           github.event.pull_request.head.repo.full_name == github.repository) &&
+          format('runs-on={0}/cpu=4/ram=8/family=c8a.xlarge/image=ubuntu24-full-x64/spot=false/retry=false/ssh=false', github.run_id) || 'ubuntu-slim' }}
     steps:
       - name: Verify all required jobs
         env:
@@ -276,7 +288,14 @@ jobs:
   build-macos:
     name: Build (macOS)
     needs: changes
-    runs-on: ${{ needs.changes.outputs.full == 'true' && 'macos-15' || 'ubuntu-slim' }}
+    runs-on: >-
+      ${{ needs.changes.outputs.full == 'true' && 'macos-15' ||
+          vars.RUNNER_PROVIDER_CI_LINUX == 'runson' &&
+          github.repository == 'Sawmills/claudectl' &&
+          (github.event_name == 'push' && github.ref == 'refs/heads/main' ||
+           github.event_name == 'pull_request' && github.base_ref == 'main' &&
+           github.event.pull_request.head.repo.full_name == github.repository) &&
+          format('runs-on={0}/cpu=4/ram=8/family=c8a.xlarge/image=ubuntu24-full-x64/spot=false/retry=false/ssh=false', github.run_id) || 'ubuntu-slim' }}
     steps:
       - name: Documentation or deployment manifests only
         if: needs.changes.outputs.full == 'false'
