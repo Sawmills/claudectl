@@ -1,5 +1,7 @@
 #![cfg(feature = "server")]
 //! The account server's HTTP contract, with a synthetic Anthropic API. No real credential.
+mod common;
+
 use axum::{
     Json, Router,
     routing::{get, post},
@@ -331,6 +333,10 @@ async fn only_an_enrolled_machine_of_an_allowed_user_gets_access() {
 
 #[tokio::test]
 async fn machine_reset_listing_is_hidden_when_the_reset_gate_is_off() {
+    let name = "machine_reset_listing_is_hidden_when_the_reset_gate_is_off";
+    if common::rerun(name, &[]) {
+        return;
+    }
     let f = Fixture::new(None).await;
     let (_id, mac) = f.register(AMIR, "mac").await;
     let (status, body) = f

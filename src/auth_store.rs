@@ -11,6 +11,28 @@ use crate::shell;
 
 pub const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 
+type LockResult = std::result::Result<(), std::fs::TryLockError>;
+
+#[cfg(not(test))]
+fn try_auth_lock(attempt: impl Fn() -> LockResult) -> LockResult {
+    attempt()
+}
+
+/// Unit tests share one process. A child that a parallel test forks holds a copy of a
+/// released lock until it execs, so wait for that; a lock still in use is refused as usual.
+#[cfg(test)]
+fn try_auth_lock(attempt: impl Fn() -> LockResult) -> LockResult {
+    for _ in 0..100 {
+        match attempt() {
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+    attempt()
+}
+
 /// Read/write seam for the live Claude Code auth.
 ///
 /// On macOS, Claude Code keeps credentials in a Keychain AND in
@@ -61,7 +83,7 @@ impl AuthStore {
             options.mode(0o600);
         }
         let lock = options.open(root.join("auth-state.lock"))?;
-        lock.try_lock()
+        try_auth_lock(|| lock.try_lock())
             .context("account update in progress; retry after it finishes")?;
         Ok(lock)
     }
@@ -71,7 +93,7 @@ impl AuthStore {
         let path = self.paths.claudectl_dir().join("auth-state.lock");
         match std::fs::File::open(&path) {
             Ok(lock) => {
-                lock.try_lock_shared()
+                try_auth_lock(|| lock.try_lock_shared())
                     .context("account update in progress; retry after it finishes")?;
                 read()
             }
@@ -609,6 +631,31 @@ mod tests {
         assert!(store.write_credentials(&test_creds("test-access")).is_err());
         drop(lock);
         store.write_credentials(&test_creds("test-access")).unwrap();
+    }
+
+    /// A parallel test that forks holds a copy of the released lock until its child execs.
+    #[cfg(unix)]
+    #[test]
+    fn a_released_account_lock_can_be_taken_while_a_parallel_fork_still_holds_a_copy() {
+        use std::io::{Read, Write};
+        use std::os::unix::{net::UnixStream, process::CommandExt};
+        let (_tmp, store) = store();
+        let lock = store.lock_auth_state().unwrap();
+        let (mut forked, mut child) = UnixStream::pair().unwrap();
+        let mut command = Command::new("true");
+        // SAFETY: the forked child only writes one byte and sleeps before exec.
+        unsafe {
+            command.pre_exec(move || {
+                child.write_all(b"F")?;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                Ok(())
+            });
+        }
+        let parallel = std::thread::spawn(move || command.status().unwrap());
+        forked.read_exact(&mut [0]).unwrap();
+        drop(lock);
+        store.lock_auth_state().unwrap();
+        assert!(parallel.join().unwrap().success());
     }
 
     #[test]

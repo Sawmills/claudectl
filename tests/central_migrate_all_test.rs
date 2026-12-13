@@ -1,7 +1,8 @@
 #![cfg(all(feature = "server", target_os = "linux"))]
 //! `claudectl server migrate --all` against a scripted account server. Linux only: the live
 //! login is a file there, so no Keychain is touched. Synthetic tokens only.
-use assert_cmd::Command;
+mod common;
+
 use axum::{
     Json, Router,
     extract::{Query, State},
@@ -14,6 +15,7 @@ use claudectl::{
     config::Paths,
     profile,
 };
+use common::Command;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -352,7 +354,7 @@ impl Env {
         self.run_with(args, pids, &[])
     }
     fn run_with(&self, args: &[&str], pids: &str, env: &[(&str, &Path)]) -> (bool, String) {
-        let path = format!("{}:{}", self.bin.display(), std::env::var("PATH").unwrap());
+        let path = format!("{}:{}", self.bin.display(), common::path());
         let output = Command::cargo_bin("claudectl")
             .unwrap()
             .envs(env.iter().map(|(k, v)| (*k, *v)))

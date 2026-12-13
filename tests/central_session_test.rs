@@ -1,3 +1,6 @@
+#[cfg(unix)]
+mod common;
+
 use claudectl::{
     central::{Access, Account, Identity, session::Session},
     config::Paths,
@@ -114,7 +117,7 @@ fn hold_command(session: &Session, args: &[&str]) -> std::process::Output {
         .and_then(std::path::Path::parent)
         .and_then(std::path::Path::parent)
         .expect("session home");
-    session
+    let mut command = session
         .command(
             &assert_cmd::cargo::cargo_bin("claudectl"),
             &args
@@ -122,10 +125,9 @@ fn hold_command(session: &Session, args: &[&str]) -> std::process::Output {
                 .map(std::ffi::OsString::from)
                 .collect::<Vec<_>>(),
         )
-        .unwrap()
-        .env("HOME", home)
-        .output()
-        .unwrap()
+        .unwrap();
+    common::scrub(&mut command, std::env::vars_os());
+    command.env("HOME", home).output().unwrap()
 }
 
 #[cfg(unix)]

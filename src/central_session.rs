@@ -345,7 +345,19 @@ fn preflight(paths: &Paths, cwd: &Path, args: &[OsString]) -> Result<()> {
         std::env::var_os(SERVER_RUN_ENV).as_deref(),
         std::env::var_os("CLAUDE_CODE_OAUTH_TOKEN").as_deref(),
     );
-    for (name, _) in std::env::vars_os() {
+    let inherited = std::env::vars_os().map(|(name, _)| name);
+    preflight_with(paths, cwd, args, own, inherited)
+}
+
+/// `preflight` for the given inherited variable names; `own` is `own_session_token`.
+fn preflight_with(
+    paths: &Paths,
+    cwd: &Path,
+    args: &[OsString],
+    own: bool,
+    inherited: impl IntoIterator<Item = OsString>,
+) -> Result<()> {
+    for name in inherited {
         if own && name == "CLAUDE_CODE_OAUTH_TOKEN" {
             continue;
         }
@@ -4238,14 +4250,21 @@ if os.read(int(sys.argv[3]), 1) == b"G":
         let cwd = tempfile::tempdir().unwrap();
         let paths = Paths::from_home(home.path().into());
         std::fs::create_dir_all(home.path().join(".claude")).unwrap();
-        assert!(preflight(&paths, cwd.path(), &[]).is_ok());
+        let check = |own, inherited: &[&str]| {
+            let inherited = inherited.iter().map(OsString::from);
+            preflight_with(&paths, cwd.path(), &[], own, inherited)
+        };
+        assert!(check(false, &[]).is_ok());
+        assert!(check(false, &["CLAUDE_CODE_OAUTH_TOKEN"]).is_err());
+        assert!(check(true, &["CLAUDE_CODE_OAUTH_TOKEN"]).is_ok());
+        assert!(check(true, &["CLAUDE_CONFIG_DIR"]).is_err());
         for settings in [
             r#"{"env":{"ANTHROPIC_BASE_URL":"https://example.invalid"}}"#,
             r#"{"env":{"CLAUDE_CODE_OAUTH_TOKEN":"synthetic-other"}}"#,
             r#"{"apiKeyHelper":"/bin/echo synthetic"}"#,
         ] {
             std::fs::write(home.path().join(".claude/settings.json"), settings).unwrap();
-            assert!(preflight(&paths, cwd.path(), &[]).is_err(), "{settings}");
+            assert!(check(false, &[]).is_err(), "{settings}");
         }
     }
 }

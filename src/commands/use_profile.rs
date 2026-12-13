@@ -124,6 +124,10 @@ fn point_local_account(paths: &config::Paths, alias: &str) -> Result<()> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/common/mod.rs"]
+mod common;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -154,12 +158,18 @@ mod tests {
 
     #[test]
     fn switch_succeeds_when_another_process_holds_usage_lock() {
+        // Own process: the switch repoints an active shim on the inherited `PATH`.
+        let name =
+            "commands::use_profile::tests::switch_succeeds_when_another_process_holds_usage_lock";
+        if common::rerun(name, &[]) {
+            return;
+        }
         let (_root, paths, store) = switch_fixture();
         let _lock = claudectl::usage_cache::UsageCache::open(&paths.claudectl_dir()).unwrap();
 
         let result = switch_explicit(&store, &paths, "chosen");
 
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{result:?}");
         assert_eq!(
             profile::get_active_from(&paths).unwrap().as_deref(),
             Some("chosen")

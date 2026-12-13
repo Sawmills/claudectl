@@ -739,8 +739,20 @@ mod tests {
 
     #[tokio::test]
     async fn browser_reset_is_not_found_when_the_flag_is_off() {
-        let previous = std::env::var_os("CLAUDECTL_CENTRAL_BROWSER_RESETS");
-        unsafe { std::env::set_var("CLAUDECTL_CENTRAL_BROWSER_RESETS", "0") };
+        const GATE: &str = "CLAUDECTL_CENTRAL_BROWSER_RESETS";
+        if std::env::var(GATE).as_deref() != Ok("0") {
+            // Own process: the gate is read from the environment that all tests share.
+            let name = "server::dashboard::tests::browser_reset_is_not_found_when_the_flag_is_off";
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(GATE, "0")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{stdout}");
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
         let root = tempfile::tempdir().unwrap();
         let (state, key) = (root.path().join("state"), root.path().join("key"));
         crate::server::app::setup(&state, &key).unwrap();
@@ -767,12 +779,6 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        unsafe {
-            match previous {
-                Some(value) => std::env::set_var("CLAUDECTL_CENTRAL_BROWSER_RESETS", value),
-                None => std::env::remove_var("CLAUDECTL_CENTRAL_BROWSER_RESETS"),
-            }
-        }
     }
 
     #[tokio::test]
