@@ -58,6 +58,24 @@ pub(super) fn confirm_with_clock(
     }
 }
 
+/// Why a session leaves its account, as the notices say it.
+pub(super) const USAGE_LIMIT: &str = "reached its usage limit";
+pub(super) const NEEDS_LOGIN: &str = "needs login (login_required)";
+
+/// Whether the server's own account or usage state says `alias` needs an interactive login.
+/// A failed read says nothing.
+pub(super) fn needs_login(rows: &[ServerRow], alias: &str) -> bool {
+    rows.iter()
+        .find(|row| row.alias.eq_ignore_ascii_case(alias))
+        .is_some_and(|row| {
+            !row.available
+                || row
+                    .usage
+                    .as_ref()
+                    .is_ok_and(|usage| usage.error.as_deref() == Some("login_required"))
+        })
+}
+
 /// One account switch, kept on disk: the stagger rule reads the recent ones of every run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Record {

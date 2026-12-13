@@ -274,7 +274,7 @@ obtained, the server is observed at most thirty seconds apart, including during 
 Entering authentication recovery or detecting expiry revalidates a cached successor. A fresh
 authentication failure cannot use a candidate checked before that failure. Before
 signaling, reobserve any candidate retained through a long workload or hold wait.
-Account failover retains its ten-minute quiet requirement and has no forced deadline.
+Usage-limit failover retains its ten-minute quiet requirement and has no forced deadline.
 Before their deadline, authentication recovery and renewal respect workload blockers.
 Renewal also waits for quiet. Authentication recovery skips the quiet window and the
 post-cron cooldown. The cooldown still applies to renewal after its deadline. Explicit production holds prevent every restart
@@ -453,6 +453,17 @@ and terminal-input quiet checks still block failover. Model-specific weekly limi
 five-hour limits and ordinary renewal keep their existing quiet delays. Cache expiry
 or the known weekly reset invalidates the exception, including during target-account
 reads and the final signal checks.
+
+A lost login also moves a session when failover is on. All of these must hold: the held
+token expired or the session reported an authentication failure, the token endpoint
+answers `account_unavailable_or_login_required`, and the account list or usage confirms
+that the account is not ready. The move then skips the quiet window and post-cron
+cooldown. Running turns, background tasks, production markers, pending hooks, exit intent
+and explicit holds still block it, and it has no forced deadline. Timeouts, lost
+connections and other server errors keep the same-account retry. When no account has
+room, `session.json` and the exit message name `login_required` and each rejected
+account. The session keeps observing its account, so `claudectl renew <account>` still
+recovers it. With `--no-failover`, that renewal is the only recovery.
 
 After admission opens, `restart_pending` retains expiry attention while a token read,
 restart budget or account choice still prevents a restart. Gate eligibility does not clear

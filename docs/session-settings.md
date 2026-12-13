@@ -39,7 +39,8 @@ alone starts neither a restart nor its deadline. Running turns and background ta
 (`CLAUDECTL_RESTART_MAX_WAIT_SECS`, 600 seconds by default).
 Explicit production holds block every restart until hold end. Unknown SessionEnd intent
 also prevents restart, with one failure record while that uncertainty persists. Ordinary
-account failover still requires ten continuous minutes of observed quiet. A forced restart
+account failover still requires ten continuous minutes of observed quiet. Failover from an
+account with a [lost login](account-server.md#production-holds-and-deferred-restarts) does not. A forced restart
 can discard a draft or background task. Recovery omits the original task and restores
 saved-card cron definitions.
 After the final CronList readback confirms those jobs, it may run an identified saved check
@@ -59,7 +60,7 @@ child or explicit run hold prevents ordinary restart admission. `claudectl statu
 the session's status line show the reason. Five minutes before token expiry the wrapper
 warns. Expiry follows renewal; that session's own authentication failure starts auth
 recovery. Authentication recovery skips the quiet window and post-cron cooldown.
-Renewal and failover retain those timing checks. Explicit holds and unknown SessionEnd
+Renewal and usage-limit failover retain those timing checks. Explicit holds and unknown SessionEnd
 intent block every restart.
 See [production holds and deferred restarts](account-server.md#production-holds-and-deferred-restarts).
 
