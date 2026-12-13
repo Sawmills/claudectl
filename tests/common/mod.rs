@@ -16,8 +16,11 @@ pub fn command(program: impl AsRef<OsStr>) -> StdCommand {
 pub struct Command;
 impl Command {
     pub fn cargo_bin(name: &str) -> Result<assert_cmd::Command, assert_cmd::cargo::CargoError> {
-        let program = assert_cmd::Command::cargo_bin(name)?;
-        Ok(command(program.get_program()).into())
+        // With a Cargo target runner, the program is the runner and the binary an argument.
+        let bin = assert_cmd::Command::cargo_bin(name)?;
+        let mut isolated = command(bin.get_program());
+        isolated.args(bin.get_args());
+        Ok(isolated.into())
     }
 }
 

@@ -35,7 +35,7 @@ fn a_test_command_drops_the_live_session_and_keeps_explicit_values() {
     let env_of = |command: &mut std::process::Command| {
         let output = command.output().unwrap();
         assert!(output.status.success());
-        String::from_utf8(output.stdout).unwrap()
+        String::from_utf8_lossy(&output.stdout).into_owned()
     };
     let raw = env_of(&mut std::process::Command::new("env"));
     let clean = env_of(&mut common::command("env"));
