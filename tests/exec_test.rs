@@ -1050,10 +1050,10 @@ fn concurrent_runs_in_two_processes_stay_isolated() {
 #[cfg(unix)]
 #[test]
 fn an_overlapping_run_in_the_same_process_is_refused() {
+    let _guard = run_guard();
     if common::rerun("an_overlapping_run_in_the_same_process_is_refused", &[]) {
         return;
     }
-    let _guard = run_guard();
     let (home, paths, store) = setup();
     for alias in ["one", "two"] {
         save(

@@ -633,29 +633,20 @@ mod tests {
         store.write_credentials(&test_creds("test-access")).unwrap();
     }
 
-    /// A parallel test that forks holds a copy of the released lock until its child execs.
-    #[cfg(unix)]
+    /// A forked child shares the open lock file until it execs. A duplicate handle does the
+    /// same, without holding the files of other tests open.
     #[test]
-    fn a_released_account_lock_can_be_taken_while_a_parallel_fork_still_holds_a_copy() {
-        use std::io::{Read, Write};
-        use std::os::unix::{net::UnixStream, process::CommandExt};
+    fn a_released_account_lock_can_be_taken_while_a_copy_is_briefly_open() {
         let (_tmp, store) = store();
         let lock = store.lock_auth_state().unwrap();
-        let (mut forked, mut child) = UnixStream::pair().unwrap();
-        let mut command = Command::new("true");
-        // SAFETY: the forked child only writes one byte and sleeps before exec.
-        unsafe {
-            command.pre_exec(move || {
-                child.write_all(b"F")?;
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                Ok(())
-            });
-        }
-        let parallel = std::thread::spawn(move || command.status().unwrap());
-        forked.read_exact(&mut [0]).unwrap();
+        let copy = lock.try_clone().unwrap();
         drop(lock);
+        let child = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(copy);
+        });
         store.lock_auth_state().unwrap();
-        assert!(parallel.join().unwrap().success());
+        child.join().unwrap();
     }
 
     #[test]
