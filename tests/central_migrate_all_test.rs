@@ -354,7 +354,9 @@ impl Env {
         self.run_with(args, pids, &[])
     }
     fn run_with(&self, args: &[&str], pids: &str, env: &[(&str, &Path)]) -> (bool, String) {
-        let path = format!("{}:{}", self.bin.display(), common::path());
+        let mut path = self.bin.as_os_str().to_owned();
+        path.push(":");
+        path.push(common::path());
         let output = Command::cargo_bin("claudectl")
             .unwrap()
             .envs(env.iter().map(|(k, v)| (*k, *v)))

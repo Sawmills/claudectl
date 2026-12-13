@@ -43,9 +43,8 @@ pub fn scrub(command: &mut StdCommand, inherited: impl IntoIterator<Item = (OsSt
 }
 
 /// The inherited `PATH` without the directories that hold a claudectl shim.
-pub fn path() -> String {
-    let path = without_shims(&std::env::var_os("PATH").unwrap());
-    path.into_string().unwrap()
+pub fn path() -> OsString {
+    without_shims(&std::env::var_os("PATH").unwrap())
 }
 
 fn without_shims(path: &OsStr) -> OsString {

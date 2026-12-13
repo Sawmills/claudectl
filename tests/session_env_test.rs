@@ -42,7 +42,9 @@ fn a_test_command_drops_the_live_session_and_keeps_explicit_values() {
     for name in session {
         let live = format!("{name}=live");
         assert!(raw.lines().any(|line| line == live), "fixture lacks {name}");
-        assert!(!clean.contains(&format!("{name}=")), "{name} was inherited");
+        let prefix = format!("{name}=");
+        let inherited = clean.lines().any(|line| line.starts_with(&prefix));
+        assert!(!inherited, "{name} was inherited");
         let mut explicit = common::command("env");
         let kept = env_of(explicit.env(name, "explicit"));
         assert!(kept.lines().any(|line| line == format!("{name}=explicit")));
