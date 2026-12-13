@@ -796,8 +796,14 @@ time.sleep(0.2)
 sys.stdout.write("".join(pid + "\n" for pid in host["commands"]))
 sys.stdout.flush()
 with open(os.environ["CENSUS_HOST"] + ".pgrep-exit", "w") as out:
-    out.write(datetime.now(timezone.utc).isoformat())
+    out.write(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
 '''
+
+
+def utc(text):
+    """A census time; it has no fraction or one of up to six digits."""
+    shape = "%Y-%m-%dT%H:%M:%S.%fZ" if "." in text else "%Y-%m-%dT%H:%M:%SZ"
+    return datetime.strptime(text, shape)
 
 
 class SnapshotTests(unittest.TestCase):
@@ -872,10 +878,8 @@ class SnapshotTests(unittest.TestCase):
         result = self.snapshot(MAC)
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        captured = datetime.fromisoformat(
-            json.loads(result.stdout)["captured_at"].replace("Z", "+00:00")
-        )
-        listed = datetime.fromisoformat((self.root / "host.json.pgrep-exit").read_text())
+        captured = utc(json.loads(result.stdout)["captured_at"])
+        listed = utc((self.root / "host.json.pgrep-exit").read_text())
         self.assertGreaterEqual(captured, listed)
 
     def test_a_snapshot_is_valid_input_for_the_check(self):
