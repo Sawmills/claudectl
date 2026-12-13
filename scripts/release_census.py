@@ -38,7 +38,8 @@ LOG_NAME = re.compile(r"^roll[^-]+-(?P<tab>[^-]+)-\d{8}\.log$")
 STAMP = r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z)"
 ARMED = re.compile(r"(?:" + STAMP + r"\s+)?ARMED((?:\s+\S+)*)")
 # A STOP row, or an ARMED row that cannot be read: each ends the ARMED row before it.
-CONTROL = re.compile(r"(?:^|\s)(?:ARMED|STOP)(?:\s|$)")
+# Up to two words, such as a date and a time, can stand before the record type.
+CONTROL = re.compile(r"(?:\S+\s+){0,2}(?:ARMED|STOP)(?:\s|$)")
 NEW_WRAPPER = re.compile(r"(?:" + STAMP + r"\s+)?NEW wrapper((?:\s+\S+)*)")
 TAB_VALUE = re.compile(r"[0-9A-Za-z]+")
 PID_VALUE = re.compile(r"[1-9]\d*")
@@ -164,6 +165,14 @@ def row_field(words, key, shape):
     return shape.fullmatch(values[0]) if len(values) == 1 else None
 
 
+def row_time(text):
+    """The time of a log row, or None when it has none or it is not a real time."""
+    try:
+        return parse_time(text, "row") if text else None
+    except InputError:
+        return None
+
+
 def read_armed(row, log):
     """The binding of an ARMED row: tab, starting PID (old=), its version, time."""
     words = row.group(2).split()
@@ -211,14 +220,19 @@ def read_receipts(directory):
                         "source": f"{path.name}:{number}",
                         "tabs": tabs | ({armed["tab"]} if armed else set()),
                         "armed": armed if armed and armed["old"] and armed["version"] else None,
-                        "at": parse_time(row.group(1), path.name) if row.group(1) else None,
+                        "at": row_time(row.group(1)),
                         "pid": int(pid.group(0)) if pid else None,
                         "version": version.group(1) if version else None,
                     }
                 )
+                # One ARMED row is for one attempt. A retry needs its own row.
+                armed = None
             elif ARMED.fullmatch(line):
-                armed = read_armed(ARMED.fullmatch(line), path.name)
-            elif CONTROL.search(line):
+                try:
+                    armed = read_armed(ARMED.fullmatch(line), path.name)
+                except InputError:
+                    armed = None
+            elif CONTROL.match(line):
                 armed = None
     return receipts
 
@@ -266,7 +280,7 @@ def dispose(wrapper, snapshot, receipts, dispositions, target, window, shared_pi
         return "conflict", None, detail
     closing, faults = [], []
     if wrapper["version"] == target:
-        at_start = (snapshot["captured_at"], 0, "on-target-at-start", "starting snapshot", None)
+        at_start = (snapshot["captured_at"], 1, "on-target-at-start", "starting snapshot", None)
         closing.append(at_start)
     for receipt in receipts:
         if wrapper["tab"] not in receipt["tabs"]:
@@ -279,7 +293,7 @@ def dispose(wrapper, snapshot, receipts, dispositions, target, window, shared_pi
                 faults.append((fault[0], f"{fault[1]} ({receipt['source']})"))
             else:
                 detail = f"new PID {receipt['pid']} loaded {target} ({receipt['source']})"
-                closing.append((receipt["at"], 1, "rolled", detail, receipt["pid"]))
+                closing.append((receipt["at"], 2, "rolled", detail, receipt["pid"]))
     for record in dispositions:
         if record["tab"] != wrapper["tab"] or record["at"] > cutoff:
             continue
@@ -288,7 +302,9 @@ def dispose(wrapper, snapshot, receipts, dispositions, target, window, shared_pi
         elif record["state"] == "retired" and record["at"] < snapshot["captured_at"]:
             faults.append(("conflict", "retirement is older than the starting snapshot"))
         else:
-            closing.append((record["at"], 2, record["state"], record["detail"], None))
+            # At the same time, an owner exemption comes before each other record.
+            order = 0 if record["state"] == "exempt" else 3
+            closing.append((record["at"], order, record["state"], record["detail"], None))
     # The earliest record that a later census does not contradict closes the tab.
     for moment, _, state, detail, new_pid in sorted(closing, key=lambda record: record[:2]):
         fault = None
@@ -318,6 +334,8 @@ def census_fault(wrapper, moment, new_pid, current, target):
             return f"new PID {new_pid} runs in tab {row['tab']}"
         if row["version"] not in (target, UNKNOWN):
             return f"new PID {new_pid} runs {row['version']}"
+        if row["form"] == UNCLASSIFIED:
+            return f"new PID {new_pid} is not a wrapper"
     return None
 
 
@@ -360,6 +378,7 @@ def check(args):
         fits = [receipt_fault(receipt, row, opened, target, set()) is None for row in named]
         armed_at = receipt["armed"]["at"]
         in_order = armed_at is None or armed_at <= receipt["at"]
+        in_order = in_order and receipt["pid"] != receipt["armed"]["old"]
         if any(fits) if named else (in_order and receipt["version"] == target):
             owners.setdefault(receipt["pid"], set()).update(receipt["tabs"])
     shared_pids = {pid for pid, tabs in owners.items() if len(tabs) > 1}

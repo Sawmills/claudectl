@@ -519,6 +519,12 @@ class CheckTests(unittest.TestCase):
             "2026-12-12T10:13:36.1234567Z ARMED tab=t1014 old=99999 ver=0.1.59",
             "ARMED tab=t1014 old=73012 ver=0.1.59\n"
             "2026-12-12 10:13:36Z ARMED tab=t1014 old=99999 ver=0.1.59",
+            # A time that is not on the calendar.
+            "ARMED tab=t1014 old=73012 ver=0.1.59\n"
+            "2026-12-12T10:61:00Z ARMED tab=t1014 old=73012 ver=0.1.59",
+            # An earlier attempt used up the ARMED row.
+            "ARMED tab=t1014 old=73012 ver=0.1.59\n"
+            "2026-12-12T10:14:00Z NEW wrapper pid=111 ver=0.1.59",
         ):
             with self.subTest(armed=armed):
                 self.t1014_log(
@@ -615,6 +621,62 @@ class CheckTests(unittest.TestCase):
         result = self.check("2026-12-12T10:14:20Z", *self.later_census(change))
 
         self.assertEqual(self.row(result, "t1014")[5:7], ["rolled", "2026-12-12T10:14:20Z"])
+
+    def test_a_replacement_seen_later_as_another_command_is_a_conflict(self):
+        def change(later):
+            row = [row for row in later["wrappers"] if row["pid"] == 23550]
+            row[0]["form"] = "unclassified"
+
+        result = self.check("2026-12-13T01:14:00Z", *self.later_census(change))
+
+        self.assertEqual(self.row(result, "t1014")[5], "conflict")
+        self.assertEqual(result.returncode, 1)
+
+    def test_a_row_that_only_mentions_a_stop_keeps_the_binding(self):
+        self.t1014_log(
+            "ARMED tab=t1014 old=73012 ver=0.1.59",
+            "2026-12-12T10:14:00Z waiting for STOP signal",
+            "2026-12-12T10:14:20Z NEW wrapper pid=23550 ver=0.1.60",
+        )
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.row(result, "t1014")[5], "rolled")
+
+    def test_a_receipt_that_replaces_a_pid_with_itself_does_not_take_it(self):
+        (self.inputs / "receipts/roll160-t10zz-20261212.log").write_text(
+            "ARMED tab=t10zz old=23550 ver=0.1.59\n"
+            "2026-12-12T09:00:00Z NEW wrapper pid=23550 ver=0.1.60\n"
+        )
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.row(result, "t1014")[5], "rolled")
+
+    def test_a_receipt_time_that_is_not_on_the_calendar_is_no_receipt(self):
+        self.t1014_log(
+            "ARMED tab=t1014 old=73012 ver=0.1.59",
+            "2026-12-12T10:61:20Z NEW wrapper pid=23550 ver=0.1.60",
+        )
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.row(result, "t1014")[5], "missing")
+
+    def test_an_exemption_at_the_start_holds_for_a_wrapper_on_the_target(self):
+        start = json.loads((self.inputs / "start.json").read_text())
+        for row in start["wrappers"]:
+            if row["tab"] == "t39s":
+                row["version"] = "0.1.60"
+        (self.inputs / "start.json").write_text(json.dumps(start))
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(self.row(result, "t39s")[4], "exempt")
+        self.assertIn("eligible starting tabs on 0.1.60: 8 of 8", result.stdout)
 
     def test_a_starting_pid_seen_later_in_an_unknown_tab_is_a_conflict(self):
         def change(later):

@@ -86,7 +86,8 @@ A `conflict` has one of these causes:
 - The receipt is older than the release start or the starting snapshot.
 - The `NEW wrapper` row gives no new PID, a starting PID, or a PID that
   another tab has in a receipt or in a census after the receipt.
-- A census after the receipt shows the new PID on another version.
+- A census after the receipt shows the new PID on another version, or as a
+  command that is not a wrapper.
 - An exemption or retirement names a different PID.
 - A retirement is older than the starting snapshot. An exemption can be older,
   because an owner can exempt a tab before the release.
@@ -111,7 +112,8 @@ name. It reads three kinds of row and ignores the others:
 - `STOP` ends the `ARMED` row before it. A retry needs a new `ARMED` row.
 - `NEW wrapper` is the receipt. It must start with a UTC time that ends in `Z`
   and give the new PID (`pid=`) and the exact loaded version (`ver=`). It
-  uses the last `ARMED` row before it.
+  uses the last `ARMED` row before it, and uses it up: a second attempt needs
+  its own `ARMED` row.
 
 Each field that the check reads must occur one time only in its row, with a
 whole value: a tab name, a positive PID, an exact version. A time can have up
