@@ -89,7 +89,7 @@ impl UsageCache {
         let lock = options
             .open(dir.join("request.lock"))
             .context("cannot open usage request lock")?;
-        lock.try_lock().context(
+        crate::auth_store::attempt_lock(|| lock.try_lock()).context(
             "usage check already in progress or lock unavailable; retry after it finishes",
         )?;
         let state = match std::fs::read(dir.join("cache-v1.json")) {

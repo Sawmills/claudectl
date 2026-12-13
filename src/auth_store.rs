@@ -14,14 +14,14 @@ pub const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 type LockResult = std::result::Result<(), std::fs::TryLockError>;
 
 #[cfg(not(test))]
-fn try_auth_lock(attempt: impl Fn() -> LockResult) -> LockResult {
+pub(crate) fn attempt_lock(attempt: impl Fn() -> LockResult) -> LockResult {
     attempt()
 }
 
 /// Unit tests share one process. A child that a parallel test forks holds a copy of a
 /// released lock until it execs, so wait for that; a lock still in use is refused as usual.
 #[cfg(test)]
-fn try_auth_lock(attempt: impl Fn() -> LockResult) -> LockResult {
+pub(crate) fn attempt_lock(attempt: impl Fn() -> LockResult) -> LockResult {
     for _ in 0..100 {
         match attempt() {
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -83,7 +83,7 @@ impl AuthStore {
             options.mode(0o600);
         }
         let lock = options.open(root.join("auth-state.lock"))?;
-        try_auth_lock(|| lock.try_lock())
+        attempt_lock(|| lock.try_lock())
             .context("account update in progress; retry after it finishes")?;
         Ok(lock)
     }
@@ -93,7 +93,7 @@ impl AuthStore {
         let path = self.paths.claudectl_dir().join("auth-state.lock");
         match std::fs::File::open(&path) {
             Ok(lock) => {
-                try_auth_lock(|| lock.try_lock_shared())
+                attempt_lock(|| lock.try_lock_shared())
                     .context("account update in progress; retry after it finishes")?;
                 read()
             }
