@@ -228,6 +228,10 @@ impl Loaded {
             organization_uuid: self.row.organization_uuid.clone(),
         }
     }
+    /// A refresh stored a valid token whose identity check has not passed yet.
+    fn awaits_identity(&self) -> bool {
+        self.record.phase == Phase::Unverified && self.record.grant.expires_at > now()
+    }
     fn needs_refresh(&self, previous: Option<&str>) -> bool {
         let r = &self.record;
         r.phase != Phase::Ready
