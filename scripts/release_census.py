@@ -31,7 +31,7 @@ KINDS = {"exemption": "exempt", "retirement": "retired"}
 OPEN = ("missing", "conflict", UNKNOWN)
 ON_TARGET = ("rolled", "on-target-at-start")
 
-TIME = re.compile(r"\b(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?Z")
+TIME = re.compile(r"\b(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,6}))?Z")
 VERSION = re.compile(r"\b(\d+\.\d+\.\d+)\b")
 CELLAR = re.compile(r"/Cellar/claudectl/(\d+\.\d+\.\d+)(?:_\d+)?/bin/claudectl$")
 LOG_NAME = re.compile(r"^roll[^-]*-(?P<tab>[^-]+)-\d{8}\.log$")
@@ -39,7 +39,7 @@ ARMED = re.compile(r"\bARMED\b")
 NEW_WRAPPER = re.compile(r"\bNEW wrapper\b")
 TAB_FIELD = re.compile(r"\btab[=:]\s*([0-9A-Za-z]+)")
 PID_FIELD = re.compile(r"\bpid[=:]\s*(\d+)\b", re.IGNORECASE)
-VERSION_FIELD = re.compile(r"\bversion[=:]\s*v?(\d+\.\d+\.\d+)\b", re.IGNORECASE)
+VERSION_FIELD = re.compile(r"\bversion[=:]\s*(\S+)", re.IGNORECASE)
 
 
 class InputError(Exception):
@@ -54,11 +54,13 @@ def parse_time(text, what):
         moment = datetime.strptime(match.group(1), "%Y-%m-%dT%H:%M:%S")
     except ValueError as error:
         raise InputError(f"{what}: {error}") from error
-    return moment.replace(tzinfo=timezone.utc)
+    micros = int((match.group(2) or "").ljust(6, "0"))
+    return moment.replace(microsecond=micros, tzinfo=timezone.utc)
 
 
 def show_time(moment):
-    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+    fraction = f".{moment.microsecond:06d}".rstrip("0") if moment.microsecond else ""
+    return moment.strftime("%Y-%m-%dT%H:%M:%S") + fraction + "Z"
 
 
 def show_elapsed(delta):
@@ -122,7 +124,9 @@ def read_dispositions(path):
     records = []
     for index, row in enumerate(rows):
         what = f"dispositions {path} entry {index + 1}"
-        if not isinstance(row, dict) or row.get("kind") not in KINDS:
+        if not isinstance(row, dict) or not isinstance(row.get("kind"), str):
+            raise InputError(f"{what}: kind must be exemption or retirement")
+        if row["kind"] not in KINDS:
             raise InputError(f"{what}: kind must be exemption or retirement")
         for key in ("tab", "owner", "reason"):
             if not isinstance(row.get(key), str) or not row[key].strip():
@@ -142,9 +146,21 @@ def read_dispositions(path):
     return records
 
 
-def field(pattern, line, convert=str):
+def field(pattern, line):
     match = pattern.search(line)
-    return convert(match.group(1)) if match else None
+    return match.group(1) if match else None
+
+
+def pid_field(line):
+    """The PID that the row names. Zero is not a PID."""
+    return int(field(PID_FIELD, line) or 0) or None
+
+
+def version_field(line):
+    """The exact version in version=<v>. Any other value is not a version."""
+    value = (field(VERSION_FIELD, line) or "").rstrip(",;")
+    value = value[1:] if value.startswith("v") else value
+    return value if VERSION.fullmatch(value) else None
 
 
 def read_receipts(directory):
@@ -163,10 +179,6 @@ def read_receipts(directory):
         for number, line in enumerate(lines, 1):
             if NEW_WRAPPER.search(line):
                 moment = TIME.search(line)
-                version = field(VERSION_FIELD, line)
-                if version is None:
-                    versions = set(VERSION.findall(TIME.sub("", line)))
-                    version = versions.pop() if len(versions) == 1 else None
                 receipts.append(
                     {
                         "source": f"{path.name}:{number}",
@@ -177,20 +189,20 @@ def read_receipts(directory):
                         },
                         "armed": armed,
                         "at": parse_time(moment.group(0), path.name) if moment else None,
-                        "pid": field(PID_FIELD, line, int),
-                        "version": version,
+                        "pid": pid_field(line),
+                        "version": version_field(line),
                     }
                 )
             elif ARMED.search(line):
-                armed = {"tab": field(TAB_FIELD, line), "pid": field(PID_FIELD, line, int)}
+                armed = {"tab": field(TAB_FIELD, line), "pid": pid_field(line)}
     return receipts
 
 
-def receipt_fault(receipt, wrapper, snapshot, target, shared_pids):
+def receipt_fault(receipt, wrapper, opened, target, taken_pids):
     """Why this receipt does not prove the wrapper's roll, or None when it does."""
     armed = receipt["armed"]
-    if receipt["at"] < snapshot["captured_at"]:
-        return "conflict", "receipt is older than the starting snapshot"
+    if receipt["at"] < opened:
+        return "conflict", "receipt is older than the release start or the starting snapshot"
     if len(receipt["tabs"]) > 1:
         return "conflict", "log name and ARMED row name different tabs"
     if armed is None or armed["pid"] is None:
@@ -199,57 +211,67 @@ def receipt_fault(receipt, wrapper, snapshot, target, shared_pids):
         return "conflict", f"ARMED row binds PID {armed['pid']}"
     if receipt["pid"] is None or receipt["pid"] == wrapper["pid"]:
         return "conflict", "NEW wrapper row gives no replacement PID"
-    if receipt["pid"] in shared_pids:
+    if receipt["pid"] in taken_pids:
         return "conflict", f"new PID {receipt['pid']} also appears for another tab"
     if receipt["version"] != target:
         return "missing", f"NEW wrapper row loaded {receipt['version'] or UNKNOWN}"
     return None
 
 
-def dispose(wrapper, snapshot, receipts, dispositions, target, cutoff, shared_pids):
-    """The state of one starting wrapper at the cutoff: (state, time, detail)."""
+def dispose(wrapper, snapshot, receipts, dispositions, target, window, shared_pids):
+    """One starting wrapper at the cutoff: (state, time, detail, replacement PID)."""
+    opened, cutoff = window
+    taken_pids = shared_pids | {
+        row["pid"] for row in snapshot["wrappers"] if row["tab"] != wrapper["tab"]
+    }
     if wrapper["form"] == UNCLASSIFIED:
-        return UNCLASSIFIED, None, "not a wrapper; not counted"
+        return UNCLASSIFIED, None, "not a wrapper; not counted", None
     if wrapper["tab"] == UNKNOWN or wrapper["pid"] is None:
-        return UNKNOWN, None, "tab or PID unknown; no record can match"
+        return UNKNOWN, None, "tab or PID unknown; no record can match", None
     closing, faults = [], []
     if wrapper["version"] == target:
-        closing.append((snapshot["captured_at"], 0, "on-target-at-start", "starting snapshot"))
+        closing.append((snapshot["captured_at"], 0, "on-target-at-start", "starting snapshot", None))
     for receipt in receipts:
         if wrapper["tab"] not in receipt["tabs"]:
             continue
         if receipt["at"] is None:
             faults.append(("missing", f"NEW wrapper row has no UTC time ({receipt['source']})"))
         elif receipt["at"] <= cutoff:
-            fault = receipt_fault(receipt, wrapper, snapshot, target, shared_pids)
+            fault = receipt_fault(receipt, wrapper, opened, target, taken_pids)
             if fault:
                 faults.append((fault[0], f"{fault[1]} ({receipt['source']})"))
             else:
                 detail = f"new PID {receipt['pid']} loaded {target} ({receipt['source']})"
-                closing.append((receipt["at"], 1, "rolled", detail))
+                closing.append((receipt["at"], 1, "rolled", detail, receipt["pid"]))
     for record in dispositions:
         if record["tab"] != wrapper["tab"] or record["at"] > cutoff:
             continue
-        if record["pid"] == wrapper["pid"]:
-            closing.append((record["at"], 2, record["state"], record["detail"]))
-        else:
+        if record["pid"] != wrapper["pid"]:
             faults.append(("conflict", f"{record['state']} record names PID {record['pid']}"))
+        elif record["state"] == "retired" and record["at"] < snapshot["captured_at"]:
+            faults.append(("conflict", "retirement is older than the starting snapshot"))
+        else:
+            closing.append((record["at"], 2, record["state"], record["detail"], None))
     if closing:
-        moment, _, state, detail = min(closing)
-        return state, moment, detail
+        moment, _, state, detail, new_pid = min(closing, key=lambda record: record[:2])
+        return state, moment, detail, new_pid
     for state in ("conflict", "missing"):
         details = [detail for kind, detail in faults if kind == state]
         if details:
-            return state, None, "; ".join(details)
-    return "missing", None, f"no {target} receipt, exemption or retirement"
+            return state, None, "; ".join(details), None
+    return "missing", None, f"no {target} receipt, exemption or retirement", None
 
 
-def still_running(wrapper, moment, current):
-    """True when a census taken after the receipt still shows the starting PID."""
-    return current is not None and moment <= current["captured_at"] and any(
-        row["tab"] == wrapper["tab"] and row["pid"] == wrapper["pid"]
-        for row in current["wrappers"]
-    )
+def census_fault(wrapper, moment, new_pid, current):
+    """How a census taken after the receipt contradicts it, or None."""
+    if current is None or current["captured_at"] < moment:
+        return None
+    for row in current["wrappers"]:
+        if row["tab"] == wrapper["tab"] and row["pid"] == wrapper["pid"]:
+            return "starting PID still runs"
+        if row["pid"] == new_pid and row["tab"] not in (wrapper["tab"], UNKNOWN):
+            return f"new PID {new_pid} runs in tab {row['tab']}"
+    return None
 
 
 def check(args):
@@ -266,22 +288,28 @@ def check(args):
         raise InputError("--cutoff is before --since or before the starting snapshot")
     if current is not None and cutoff < current["captured_at"]:
         raise InputError("--current was captured after --cutoff")
+    if current is not None and current["captured_at"] < start["captured_at"]:
+        raise InputError("--current was captured before the starting snapshot")
 
+    opened = max(since, start["captured_at"])
     owners = {}
     for receipt in receipts:
-        if receipt["pid"] is not None and receipt["at"] is not None and receipt["at"] <= cutoff:
+        if receipt["pid"] is not None and receipt["at"] and opened <= receipt["at"] <= cutoff:
             owners.setdefault(receipt["pid"], set()).update(receipt["tabs"])
     shared_pids = {pid for pid, tabs in owners.items() if len(tabs) > 1}
 
     rows = []
     for wrapper in start["wrappers"]:
-        state, moment, detail = dispose(
-            wrapper, start, receipts, dispositions, target, cutoff, shared_pids
+        state, moment, detail, new_pid = dispose(
+            wrapper, start, receipts, dispositions, target, (opened, cutoff), shared_pids
         )
-        if state == "rolled" and still_running(wrapper, moment, current):
+        fault = None
+        if state == "rolled":
+            fault = census_fault(wrapper, moment, new_pid, current)
+        if fault:
             taken = show_time(current["captured_at"])
             state, moment = "conflict", None
-            detail = f"starting PID still runs in the census of {taken}; {detail}"
+            detail = f"{fault} in the census of {taken}; {detail}"
         rows.append((wrapper, state, moment, detail))
 
     def order(row):
@@ -336,18 +364,22 @@ def report(rows, start, current, target, since, cutoff):
         out.append(f"unclassified processes: {len(rows) - len(counted)}")
     if current is not None:
         starting = {wrapper["tab"] for wrapper, _, _, _ in counted}
-        later = [
-            row
-            for row in current["wrappers"]
-            if row["form"] != UNCLASSIFIED and row["tab"] not in starting
-        ]
-        named = sorted({row["tab"] for row in later if row["tab"] != UNKNOWN})
-        hits = sum(row["version"] == target for row in later)
+        later, unmapped = {}, 0
+        for row in current["wrappers"]:
+            if row["form"] == UNCLASSIFIED:
+                continue
+            if row["tab"] == UNKNOWN:
+                unmapped += 1
+            elif row["tab"] not in starting:
+                later.setdefault(row["tab"], []).append(row["version"] == target)
+        hits = sum(all(on_target) for on_target in later.values())
         out.append(
             f"later arrivals: {len(later)} ({hits} on {target})"
             f" at {show_time(current['captured_at'])}"
-            + (": " + " ".join(named) if named else "")
+            + (": " + " ".join(sorted(later)) if later else "")
         )
+        if unmapped:
+            out.append(f"wrappers with an unknown tab in that census: {unmapped}")
     receipts_at = [moment for _, state, moment, _ in on_target if state == "rolled"]
     if open_count == 0 and receipts_at:
         out.append(f"elapsed: {show_elapsed(max(receipts_at) - since)}")
@@ -381,16 +413,25 @@ def wrapper_form(pid):
 
 
 def loaded_version(pid, proc_root):
-    """The version of the image that the process runs, not the one on disk."""
+    """The version of the image that the process runs, not the one on disk.
+
+    The census asks an image for its version only when the process belongs to
+    the user who runs the census. It never runs the image of another user.
+    """
     image = Path(proc_root) / str(pid) / "exe"
     if os.path.lexists(str(image)):
         try:
             cellar = CELLAR.search(os.readlink(str(image)))
         except OSError:
             cellar = None
+        try:
+            own = os.stat(str(image.parent)).st_uid == os.geteuid()
+        except OSError:
+            own = False
         if cellar:
             return cellar.group(1)
-        versions = set(VERSION.findall(read_command([str(image), "--version"]) or ""))
+        answer = read_command([str(image), "--version"]) if own else None
+        versions = set(VERSION.findall(answer or ""))
     else:
         lsof = shutil.which("lsof") or "/usr/sbin/lsof"
         listing = read_command([lsof, "-a", "-p", str(pid), "-d", "txt", "-Fn"]) or ""
@@ -403,7 +444,11 @@ def loaded_version(pid, proc_root):
 
 
 def tab_roots():
-    """Root PID of each live terminal, or None when hc cannot list them."""
+    """Root PID of each live terminal, or None when hc cannot read them all.
+
+    One unread terminal can be a second tab above any wrapper, so a partial
+    list cannot show that a wrapper has exactly one tab.
+    """
     try:
         listing = json.loads(read_command(["hc", "ls", "--json"]) or "")
         addresses = [terminal["address"] for terminal in listing["terminals"]]
@@ -414,9 +459,10 @@ def tab_roots():
         try:
             pid = json.loads(read_command(["hc", "get", address, "--json"]) or "")["pid"]
         except (ValueError, KeyError, TypeError):
-            continue
-        if isinstance(pid, int):
-            roots.setdefault(pid, set()).add(address)
+            return None
+        if isinstance(pid, bool) or not isinstance(pid, int):
+            return None
+        roots.setdefault(pid, set()).add(address)
     return roots
 
 
@@ -449,7 +495,7 @@ def snapshot(args):
             parents[int(pair[0])] = int(pair[1])
     roots = tab_roots()
     if roots is None:
-        print("release-census: hc cannot list terminals; each tab is unknown", file=sys.stderr)
+        print("release-census: hc cannot read each terminal; each tab is unknown", file=sys.stderr)
     if not parents:
         print("release-census: ps gave no process table; each tab is unknown", file=sys.stderr)
     wrappers = [
@@ -467,7 +513,7 @@ def snapshot(args):
         "{\n"
         '  "schema": 1,\n'
         f'  "host": {json.dumps(args.host)},\n'
-        f'  "captured_at": "{show_time(datetime.now(timezone.utc))}",\n'
+        f'  "captured_at": "{show_time(datetime.now(timezone.utc).replace(microsecond=0))}",\n'
         '  "wrappers": [' + ("\n" + lines + "\n  " if lines else "") + "]\n"
         "}"
     )

@@ -262,6 +262,151 @@ class CheckTests(unittest.TestCase):
         )
         self.assertIn("elapsed: 3h13m39s\n", result.stdout)
 
+    def rewrite(self, name, old, new):
+        path = self.inputs / name
+        text = path.read_text()
+        self.assertIn(old, text)
+        path.write_text(text.replace(old, new))
+
+    def test_a_receipt_must_name_the_exact_loaded_version(self):
+        for loaded in ("version=unknown target=0.1.60", "version=0.1.60-rc.1", "0.1.60"):
+            with self.subTest(loaded=loaded):
+                log = self.inputs / "receipts/roll160-t1014-20261212.log"
+                log.write_text(
+                    "ARMED tab=t1014 pid=73012\n"
+                    f"2026-12-12T10:14:20Z NEW wrapper pid=23550 {loaded}\n"
+                )
+
+                result = self.check("2026-12-12T10:14:20Z")
+
+                self.assertEqual(self.row(result, "t1014")[5], "missing")
+                self.assertEqual(result.returncode, 1)
+
+    def test_a_receipt_from_before_the_release_start_is_a_conflict(self):
+        self.rewrite("start.json", "2026-12-12T07:00:41Z", "2026-12-12T06:00:00Z")
+        self.rewrite(
+            "receipts/roll160-t1014-20261212.log", "T10:14:20Z", "T06:30:00Z"
+        )
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(self.row(result, "t1014")[5], "conflict")
+        self.assertEqual(result.returncode, 1)
+
+    def test_a_retirement_dated_before_the_starting_snapshot_is_a_conflict(self):
+        (self.inputs / "receipts/roll160-t1014-20261212.log").unlink()
+        records = json.loads((self.inputs / "dispositions.json").read_text())
+        records["dispositions"].append(
+            {"tab": "t1014", "pid": 73012, "kind": "retirement",
+             "at": "2026-12-12T07:00:40Z", "owner": "Guide hc:t1mm", "reason": "closed"}
+        )
+        (self.inputs / "dispositions.json").write_text(json.dumps(records))
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(self.row(result, "t1014")[5], "conflict")
+        self.assertEqual(result.returncode, 1)
+
+    def test_a_standing_exemption_from_before_the_release_still_counts(self):
+        self.rewrite("dispositions.json", "2026-12-12T07:00:41Z", "2026-12-01T00:00:00Z")
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(self.row(result, "t39s")[4], "exempt")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_fractions_of_a_second_count_at_the_cutoff(self):
+        self.rewrite(
+            "receipts/roll160-t1014-20261212.log", "T10:14:20Z", "T10:14:20.900Z"
+        )
+
+        early = self.check("2026-12-12T10:14:20.100Z")
+        late = self.check("2026-12-12T10:14:20.900Z")
+
+        self.assertEqual(early.returncode, 1, early.stdout + early.stderr)
+        self.assertEqual(self.row(early, "t1014")[5], "missing")
+        self.assertEqual(late.returncode, 0, late.stdout + late.stderr)
+        self.assertIn("elapsed: 3h13m39s\n", late.stdout)
+
+    def test_a_replacement_pid_must_be_a_new_process(self):
+        # 0 is no PID. 11934 is the wrapper of the exempt tab t39s.
+        for pid in ("0", "11934"):
+            with self.subTest(pid=pid):
+                log = self.inputs / "receipts/roll160-t1014-20261212.log"
+                log.write_text(
+                    "ARMED tab=t1014 pid=73012\n"
+                    f"2026-12-12T10:14:20Z NEW wrapper pid={pid} version=0.1.60\n"
+                )
+
+                result = self.check("2026-12-12T10:14:20Z")
+
+                self.assertEqual(self.row(result, "t1014")[5], "conflict")
+                self.assertEqual(result.returncode, 1)
+
+    def test_a_replacement_pid_seen_later_in_another_tab_is_a_conflict(self):
+        later = json.loads((self.inputs / "later.json").read_text())
+        moved = [row for row in later["wrappers"] if row["tab"] == "t10kk"]
+        self.assertEqual(len(moved), 1)
+        moved[0]["pid"] = 23550
+        later["wrappers"] = [
+            row for row in later["wrappers"] if row["tab"] != "t1014"
+        ]
+        path = self.inputs / "moved.json"
+        path.write_text(json.dumps(later))
+
+        result = self.check("2026-12-13T01:14:00Z", "--current", str(path))
+
+        self.assertEqual(self.row(result, "t1014")[5], "conflict")
+        self.assertEqual(result.returncode, 1)
+
+    def test_an_archived_log_does_not_take_a_reused_pid(self):
+        (self.inputs / "receipts/roll159-t73q-20261101.log").write_text(
+            "ARMED tab=t73q pid=500\n"
+            "2026-11-01T09:00:00Z NEW wrapper pid=23550 version=0.1.59\n"
+        )
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.row(result, "t1014")[5], "rolled")
+        self.assertEqual(self.row(result, "t73q")[4], "rolled")
+
+    def test_later_arrivals_are_tabs_and_unknown_tabs_are_apart(self):
+        later = json.loads((self.inputs / "later.json").read_text())
+        later["wrappers"] += [
+            {"tab": "t10kk", "pid": 99001, "form": "run", "version": "0.1.60"},
+            {"tab": "unknown", "pid": 99002, "form": "run", "version": "0.1.60"},
+        ]
+        path = self.inputs / "more.json"
+        path.write_text(json.dumps(later))
+
+        result = self.check("2026-12-13T01:14:00Z", "--current", str(path))
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(
+            "later arrivals: 3 (3 on 0.1.60) at 2026-12-13T01:14:00Z: t10kk t10mj t10mm\n",
+            result.stdout,
+        )
+        self.assertIn("wrappers with an unknown tab in that census: 1\n", result.stdout)
+
+    def test_a_census_from_before_the_starting_snapshot_is_refused(self):
+        self.rewrite("later.json", "2026-12-13T01:14:00Z", "2026-12-12T07:00:40Z")
+
+        result = self.check(
+            "2026-12-12T10:14:20Z", "--current", str(self.inputs / "later.json")
+        )
+
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+
+    def test_a_malformed_disposition_kind_is_unusable_input(self):
+        self.rewrite("dispositions.json", '"exemption"', '["exemption"]')
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_unusable_input_is_an_error_not_a_result(self):
         (self.inputs / "start.json").write_text("{}")
 
@@ -411,6 +556,26 @@ class SnapshotTests(unittest.TestCase):
 
     def test_without_the_terminal_list_each_tab_is_unknown(self):
         self.install("hc", "#!/bin/sh\nexit 1\n")
+
+        result = self.snapshot(MAC)
+
+        self.assertEqual(
+            {row["tab"] for row in self.wrappers(result).values()}, {"unknown"}
+        )
+        self.assertIn("hc", result.stderr)
+
+    def test_one_unreadable_terminal_leaves_each_tab_unknown(self):
+        # Without the root PID of t601, no wrapper has a certain single tab.
+        self.install(
+            "hc",
+            "#!/bin/sh\n"
+            'if [ "$1" = ls ]; then\n'
+            """  echo '{"terminals":[{"address":"t600"},{"address":"t601"}]}'\n"""
+            "  exit 0\n"
+            "fi\n"
+            """if [ "$2" = t600 ]; then echo '{"pid":6000}'; exit 0; fi\n"""
+            "exit 1\n",
+        )
 
         result = self.snapshot(MAC)
 

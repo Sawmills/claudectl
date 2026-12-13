@@ -9,8 +9,9 @@ Terms:
   started. A wrapper is a `claudectl run` or `claudectl server run` process.
 - **Receipt**: a dated roll-log record that binds a tab and its starting PID to
   a new PID that loaded the target version.
-- **Later arrival**: a tab that is in a later census but not in the starting
-  snapshot. It has its own count and never closes a roll.
+- **Later arrival**: a tab with a known name that is in a later census but not
+  in the starting snapshot. Later arrivals have their own count and never close
+  a roll. Wrappers with an unknown tab in that census have a separate count.
 
 ## 1. Capture the starting snapshot
 
@@ -25,8 +26,13 @@ version comes from the process image (the Homebrew Cellar path on macOS,
 `/proc/<pid>/exe --version` on Linux), not from the binary on disk. The tab is
 the one `hc` terminal whose root process is the wrapper or its ancestor.
 
+On Linux the census asks an image for its version only when the process
+belongs to the user who runs the census. For the process of another user the
+version is `unknown`.
+
 A field that cannot be read is `unknown`. A wrapper below two tabs, or below
-none, has the tab `unknown`. Other claudectl commands have the form
+none, has the tab `unknown`. If `hc` cannot read one terminal, each tab is
+`unknown`. Other claudectl commands have the form
 `unclassified`; they stay visible but are not counted.
 
 ## 2. Check the roll
@@ -45,7 +51,8 @@ scripts/release_census.py check \
 - `--since` is the release start, such as the tag push. `--cutoff` is the time
   of the report. Records after the cutoff are ignored. All times are UTC.
 - `--dispositions` and `--current` are optional. `--current` is a later
-  snapshot, captured at or before the cutoff. It gives the later arrivals.
+  snapshot, captured after the starting snapshot and at or before the cutoff.
+  It gives the later arrivals.
 - The same input files and cutoff always give the same output.
 
 The check prints one row for each starting tab:
@@ -69,9 +76,12 @@ A `conflict` has one of these causes:
 
 - The log name and the `ARMED` row name different tabs.
 - The `ARMED` row binds a PID that is not the starting PID.
-- The receipt is older than the starting snapshot.
-- The `NEW wrapper` row gives no new PID, or a PID that another tab also has.
+- The receipt is older than the release start or the starting snapshot.
+- The `NEW wrapper` row gives no new PID, or a PID that another tab also has
+  in a receipt, in the starting snapshot or in a census after the receipt.
 - An exemption or retirement names a different PID.
+- A retirement is older than the starting snapshot. An exemption can be older,
+  because an owner can exempt a tab before the release.
 - A census taken after the receipt still shows the starting PID in the tab.
 
 ## Record formats
@@ -84,8 +94,10 @@ ARMED tab=t1014 pid=73012
 2026-12-12T10:14:20Z NEW wrapper pid=23550 version=0.1.60
 ```
 
-The `NEW wrapper` row must have a UTC time that ends in `Z`. A row without one
-is not a receipt.
+The `NEW wrapper` row must have a UTC time that ends in `Z` and a
+`version=<version>` field with the exact loaded version. A row without the time,
+or with a different or unreadable version, is not a receipt. A time can have
+up to six fraction digits.
 
 Exemptions and retirements:
 
