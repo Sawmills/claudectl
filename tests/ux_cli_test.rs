@@ -1,6 +1,8 @@
 //! The phase 1 command surface (SAW-12677): no-args status, top-level run/add/renew/rm,
 //! hidden internal commands that still work. No server and no real Claude.
-use assert_cmd::Command;
+mod common;
+
+use common::Command;
 
 struct Home(tempfile::TempDir);
 impl Home {

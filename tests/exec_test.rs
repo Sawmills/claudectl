@@ -1,6 +1,9 @@
 //! `exec` tests start child processes. They live in their own test binary, so a
 //! fork here never copies another unit test's open auth-lock descriptor.
 
+#[cfg(unix)]
+mod common;
+
 use std::path::Path;
 
 use std::time::Duration;
@@ -1048,6 +1051,9 @@ fn concurrent_runs_in_two_processes_stay_isolated() {
 #[test]
 fn an_overlapping_run_in_the_same_process_is_refused() {
     let _guard = run_guard();
+    if common::rerun("an_overlapping_run_in_the_same_process_is_refused", &[]) {
+        return;
+    }
     let (home, paths, store) = setup();
     for alias in ["one", "two"] {
         save(

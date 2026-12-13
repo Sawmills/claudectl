@@ -1,4 +1,6 @@
-use assert_cmd::Command;
+mod common;
+
+use common::Command;
 
 #[test]
 fn cached_server_status_works_offline_without_machine_credentials() {

@@ -1,4 +1,6 @@
-use assert_cmd::Command;
+mod common;
+
+use common::Command;
 
 #[test]
 fn status_reports_missing_token_separately_from_expiry() {
@@ -182,7 +184,7 @@ fn local_store() -> (
 }
 
 #[cfg(target_os = "linux")]
-fn local_cli(home: &std::path::Path) -> Command {
+fn local_cli(home: &std::path::Path) -> assert_cmd::Command {
     let mut command = Command::cargo_bin("claudectl").unwrap();
     command.env_clear().env("HOME", home).current_dir(home);
     command
@@ -522,7 +524,7 @@ fn status_treats_a_closed_reader_as_early_completion() {
         let (reader, writer) = std::io::pipe().unwrap();
         // The reader is gone before claudectl writes its first line.
         drop(reader);
-        let output = std::process::Command::new(assert_cmd::cargo::cargo_bin("claudectl"))
+        let output = common::command(assert_cmd::cargo::cargo_bin("claudectl"))
             .env("HOME", home.path())
             .args(args)
             .stdout(writer)
@@ -543,7 +545,7 @@ fn status_reports_other_stdout_write_failures() {
         .write(true)
         .open("/dev/full")
         .unwrap();
-    let output = std::process::Command::new(assert_cmd::cargo::cargo_bin("claudectl"))
+    let output = common::command(assert_cmd::cargo::cargo_bin("claudectl"))
         .env("HOME", home.path())
         .args(["status", "--cached"])
         .stdout(full)
@@ -669,7 +671,7 @@ fn bash_completions_offer_aliases_only_for_the_alias_argument() {
     let script = home.path().join("claudectl.bash");
     std::fs::write(&script, output.stdout).unwrap();
     let complete = |words: &str, cword: usize| {
-        let output = std::process::Command::new("bash")
+        let output = common::command("bash")
             .arg("-c")
             .arg(format!(
                 "source '{}'; COMP_WORDS=({words}); COMP_CWORD={cword}; \

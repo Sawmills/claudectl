@@ -259,6 +259,20 @@ fn when_another_check_holds_lock_then_no_second_owner() {
     assert!(UsageCache::open(root.path()).is_err());
 }
 
+#[test]
+fn when_a_released_lock_has_a_brief_copy_then_reopen_waits() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = UsageCache::open(root.path()).unwrap();
+    let copy = cache._lock.try_clone().unwrap();
+    drop(cache);
+    let child = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        drop(copy);
+    });
+    UsageCache::open(root.path()).unwrap();
+    child.join().unwrap();
+}
+
 #[tokio::test]
 async fn when_recent_fetch_fails_then_refresh_cannot_bypass_error_backoff() {
     let h = Harness::new(vec![response(503, "", "{}")]);

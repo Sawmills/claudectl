@@ -1,5 +1,7 @@
 #![cfg(feature = "server")]
 //! Public service-job CLI and ordinary machine HTTP routes; synthetic only.
+mod common;
+
 use axum::{Json, Router, http::HeaderMap, routing::get};
 use serde_json::json;
 use std::sync::{
@@ -256,7 +258,7 @@ async fn service_jobs_keep_billing_guard_without_automatic_pick_headroom_cutoff(
             .arg(&binary)
             .args(["--", "-p", "synthetic prompt"])
             .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("PATH", common::path())
             .env("HOME", home.path())
             .env("CLAUDECTL_SERVICE_TOKEN", "synthetic-claude-service")
             .env("CLAUDECTL_SERVER_URL", origin)
@@ -293,7 +295,7 @@ async fn service_status_uses_its_live_catalog_without_saved_human_metadata() {
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let home = tempfile::tempdir().unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_claudectl"))
+    let output = common::command(env!("CARGO_BIN_EXE_claudectl"))
         .args(["status", "--json"])
         .env("HOME", home.path())
         .env_remove("CLAUDE_CONFIG_DIR")
@@ -359,7 +361,7 @@ async fn service_token_lists_machines_without_a_saved_human_login() {
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let home = tempfile::tempdir().unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_claudectl"))
+    let output = common::command(env!("CARGO_BIN_EXE_claudectl"))
         .args(["server", "devices", "--json"])
         .env("HOME", home.path())
         .env_remove("CLAUDE_CONFIG_DIR")

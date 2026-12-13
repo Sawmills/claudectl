@@ -1,5 +1,7 @@
 #![cfg(feature = "server")]
 //! Machine reset HTTP contract against a synthetic provider and either store.
+mod common;
+
 use axum::{
     Json, Router,
     http::HeaderMap,
@@ -21,10 +23,13 @@ async fn serve(router: Router) -> (String, tokio::task::JoinHandle<()>) {
     (url, task)
 }
 
-// This binary has one test, so the reset gate cannot race other tests' environment.
+// The reset gate is process-wide, so the test runs in its own process with the gate on.
 #[tokio::test]
 async fn reset_machine_contract_preserves_initiator_and_refuses_service_authority() {
-    unsafe { std::env::set_var("CLAUDECTL_CENTRAL_BROWSER_RESETS", "1") };
+    let name = "reset_machine_contract_preserves_initiator_and_refuses_service_authority";
+    if common::rerun(name, &[("CLAUDECTL_CENTRAL_BROWSER_RESETS", "1")]) {
+        return;
+    }
     let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
     let captured = requests.clone();
     let provider = Router::new()

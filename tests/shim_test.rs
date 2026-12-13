@@ -2,6 +2,8 @@
 //! `claudectl shim`: a `claude` launcher first on PATH that runs Claude through
 //! `claudectl server run` (SAW-12668). The generated script runs here against a fake
 //! claudectl and a fake claude that print their argv, so no server and no real Claude.
+mod common;
+
 use claudectl::central::shim::{self, Spec};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -53,7 +55,7 @@ impl Fixture {
         // writing in its child, so exec briefly fails with ETXTBSY. Retry only that.
         let output = (0..50)
             .find_map(|_| {
-                match Command::new(self.dir.join("claude"))
+                match common::command(self.dir.join("claude"))
                     .args(args)
                     .envs(env.iter().copied())
                     .output()
@@ -231,7 +233,7 @@ fn server_run_refuses_the_shim_as_its_claude_before_any_server_call() {
     let home = f.dir.parent().unwrap().join("home");
     std::fs::create_dir_all(&home).unwrap();
     // No connection exists under this HOME: the refusal must come first.
-    let output = Command::new(env!("CARGO_BIN_EXE_claudectl"))
+    let output = common::command(env!("CARGO_BIN_EXE_claudectl"))
         .args(["server", "run", "amir3", "--claude"])
         .arg(f.dir.join("claude"))
         .env("HOME", &home)
@@ -312,7 +314,7 @@ fn server_qualify_refuses_the_shim_as_its_claude() {
     // The default `claude` resolves through PATH, where the shim comes first.
     let path =
         std::env::join_paths([f.dir.clone(), f.real.parent().unwrap().to_path_buf()]).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudectl"))
+    let output = common::command(env!("CARGO_BIN_EXE_claudectl"))
         .args(["server", "qualify"])
         .env("HOME", &home)
         .env("PATH", path)

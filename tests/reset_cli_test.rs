@@ -1,5 +1,7 @@
 #![cfg(feature = "server")]
 //! Public CLI against a synthetic provider; no live credentials or redemption.
+mod common;
+
 use axum::{
     Json, Router,
     extract::Query,
@@ -9,7 +11,7 @@ use axum::{
 use serde_json::{Value, json};
 use std::{
     path::Path,
-    process::{Command, Output, Stdio},
+    process::{Output, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU16, Ordering},
@@ -17,7 +19,7 @@ use std::{
 };
 
 async fn cli(home: &Path, origin: &str, args: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudectl"));
+    let mut command = common::command(env!("CARGO_BIN_EXE_claudectl"));
     command
         .env("HOME", home)
         .env_remove("CLAUDECTL_SERVICE_TOKEN")
@@ -227,7 +229,7 @@ async fn reset_cli_replays_pending_requests_and_enforces_local_authority() {
         assert!(String::from_utf8_lossy(&refusal.stderr).contains("does not match"));
         assert_eq!(requests.lock().unwrap().len(), 3);
     }
-    let mut service = Command::new(env!("CARGO_BIN_EXE_claudectl"));
+    let mut service = common::command(env!("CARGO_BIN_EXE_claudectl"));
     service
         .env("HOME", home.path())
         .env("CLAUDECTL_SERVICE_TOKEN", "synthetic-service-token")
@@ -436,7 +438,7 @@ async fn reset_cli_dry_run_shows_live_shape_offers_and_sends_nothing() {
         Some(json!({"accountUuid": "b", "organizationUuid": "org-secret-sentinel"})),
     )
     .unwrap();
-    let mut expired_cmd = Command::new(env!("CARGO_BIN_EXE_claudectl"));
+    let mut expired_cmd = common::command(env!("CARGO_BIN_EXE_claudectl"));
     expired_cmd
         .env("HOME", expired_home.path())
         .env_remove("CLAUDECTL_SERVICE_TOKEN")
@@ -482,7 +484,7 @@ async fn reset_cli_dry_run_shows_live_shape_offers_and_sends_nothing() {
     assert!(!listed.to_string().contains("not-for-display"));
 
     // Provider connection error on local reset must not leak organization UUID in stderr.
-    let mut dead_cmd = Command::new(env!("CARGO_BIN_EXE_claudectl"));
+    let mut dead_cmd = common::command(env!("CARGO_BIN_EXE_claudectl"));
     dead_cmd
         .env("HOME", home.path())
         .env_remove("CLAUDECTL_SERVICE_TOKEN")
@@ -538,7 +540,7 @@ async fn reset_cli_dry_run_shows_live_shape_offers_and_sends_nothing() {
             std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
     }
-    let mut srv_cmd = Command::new(env!("CARGO_BIN_EXE_claudectl"));
+    let mut srv_cmd = common::command(env!("CARGO_BIN_EXE_claudectl"));
     srv_cmd
         .env("HOME", srv_home.path())
         .env("CLAUDECTL_ALLOW_INSECURE_LOOPBACK", "1")

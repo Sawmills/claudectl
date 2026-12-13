@@ -11,6 +11,28 @@ use crate::shell;
 
 pub const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 
+type LockResult = std::result::Result<(), std::fs::TryLockError>;
+
+#[cfg(not(test))]
+pub(crate) fn attempt_lock(attempt: impl Fn() -> LockResult) -> LockResult {
+    attempt()
+}
+
+/// Unit tests share one process. A child that a parallel test forks holds a copy of a
+/// released lock until it execs, so wait for that; a lock still in use is refused as usual.
+#[cfg(test)]
+pub(crate) fn attempt_lock(attempt: impl Fn() -> LockResult) -> LockResult {
+    for _ in 0..100 {
+        match attempt() {
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+    attempt()
+}
+
 /// Read/write seam for the live Claude Code auth.
 ///
 /// On macOS, Claude Code keeps credentials in a Keychain AND in
@@ -61,7 +83,7 @@ impl AuthStore {
             options.mode(0o600);
         }
         let lock = options.open(root.join("auth-state.lock"))?;
-        lock.try_lock()
+        attempt_lock(|| lock.try_lock())
             .context("account update in progress; retry after it finishes")?;
         Ok(lock)
     }
@@ -71,7 +93,7 @@ impl AuthStore {
         let path = self.paths.claudectl_dir().join("auth-state.lock");
         match std::fs::File::open(&path) {
             Ok(lock) => {
-                lock.try_lock_shared()
+                attempt_lock(|| lock.try_lock_shared())
                     .context("account update in progress; retry after it finishes")?;
                 read()
             }
@@ -609,6 +631,22 @@ mod tests {
         assert!(store.write_credentials(&test_creds("test-access")).is_err());
         drop(lock);
         store.write_credentials(&test_creds("test-access")).unwrap();
+    }
+
+    /// A forked child shares the open lock file until it execs. A duplicate handle does the
+    /// same, without holding the files of other tests open.
+    #[test]
+    fn a_released_account_lock_can_be_taken_while_a_copy_is_briefly_open() {
+        let (_tmp, store) = store();
+        let lock = store.lock_auth_state().unwrap();
+        let copy = lock.try_clone().unwrap();
+        drop(lock);
+        let child = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(copy);
+        });
+        store.lock_auth_state().unwrap();
+        child.join().unwrap();
     }
 
     #[test]

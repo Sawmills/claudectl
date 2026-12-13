@@ -244,6 +244,8 @@ pub fn render_within_budget(paths: Paths, now: i64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The sample line alone: `render` also adds the status of an inherited server run.
+    use super::render_sample as render;
 
     const NOW: i64 = 1_000_000;
 
