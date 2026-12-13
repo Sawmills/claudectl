@@ -155,6 +155,9 @@ Reasons and what they mean:
 
 - `account_unavailable_or_login_required`: a refresh failed or its outcome is uncertain. The
   server never replays an uncertain exchange. Run `claudectl server renew <alias>`.
+- `account_unverified`, `usage_account_unverified`: a refresh succeeded but its identity check
+  did not. Machines retry, and the next token request checks again without another refresh. If
+  it lasts, check the Anthropic profile API. An expired token reports the login codes instead.
 - `refresh_in_progress`: another replica holds the account's lease. Machines retry; it clears
   within 2 minutes even if that replica died.
 - `usage_login_required`, `usage_failed`: usage reads failed; tokens still work. The log line

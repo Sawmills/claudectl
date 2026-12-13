@@ -1381,6 +1381,26 @@ fn a_transient_error_does_not_move_a_session_even_when_the_account_is_not_ready(
 }
 
 #[test]
+fn an_unverified_account_keeps_its_session() {
+    // The second code is also the server's fallback; the usage read then decides.
+    for error in [
+        "account_unverified",
+        "account_unavailable_or_login_required",
+    ] {
+        let env = Env::login_lost();
+        {
+            let mut fake = env.fake.lock().unwrap();
+            fake.work_error = Some((503, error));
+            fake.post_start_usage = Some(json!({"data": null, "observed_at": null,
+                "next_retry_at": 0, "stale": true, "error": "account_unverified"}));
+            fake.recover_after = Some(8);
+        }
+        let output = env.run(&["run", "work", "--failover"], "10");
+        assert_recovered_on_work(&env, &output);
+    }
+}
+
+#[test]
 fn a_rejected_token_with_a_replacement_rotates_on_the_same_account() {
     let env = Env::login_lost();
     {

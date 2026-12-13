@@ -68,11 +68,13 @@ pub(super) fn needs_login(rows: &[ServerRow], alias: &str) -> bool {
     rows.iter()
         .find(|row| row.alias.eq_ignore_ascii_case(alias))
         .is_some_and(|row| {
-            !row.available
-                || row
-                    .usage
-                    .as_ref()
-                    .is_ok_and(|usage| usage.error.as_deref() == Some("login_required"))
+            let usage = row.usage.as_ref().ok();
+            match usage.and_then(|usage| usage.error.as_deref()) {
+                Some("login_required") => true,
+                // Not ready, but the server can still verify the token that it holds.
+                Some("account_unverified") => false,
+                _ => !row.available,
+            }
         })
 }
 
@@ -600,6 +602,32 @@ mod tests {
             available: true,
             usage: Ok(usage(data, now(), false)),
         }
+    }
+
+    #[test]
+    fn an_unverified_account_does_not_need_a_login() {
+        for (available, error, expected) in [
+            (true, None, false),
+            (true, Some("login_required"), true),
+            (false, Some("login_required"), true),
+            (false, Some("account_unverified"), false),
+            // An older server reports only that the account is not ready.
+            (false, None, true),
+            (false, Some("usage_unavailable"), true),
+        ] {
+            let mut work = row("work", room(10.0, 10.0));
+            work.available = available;
+            work.usage.as_mut().unwrap().error = error.map(str::to_owned);
+            assert_eq!(
+                needs_login(&[work], "WORK"),
+                expected,
+                "{available} {error:?}"
+            );
+        }
+        let mut unread = row("work", full());
+        unread.available = false;
+        unread.usage = Err("private transport detail".into());
+        assert!(needs_login(&[unread], "work"));
     }
 
     #[test]

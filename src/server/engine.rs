@@ -293,6 +293,10 @@ marker_error!(
     "refreshing the expired token failed; login renewal may be required"
 );
 marker_error!(
+    AccountUnverified,
+    "the refreshed token's identity is not verified yet; retry"
+);
+marker_error!(
     AdmissionCancelled,
     "this admission was cancelled (by a delete or an abort); start again"
 );
@@ -872,6 +876,14 @@ impl Engine {
         if loaded.record.grant.expires_at <= now() {
             bail!("unverified successor expired; login renewal required");
         }
+        let verified = self.promote_successor(lease, loaded).await;
+        // The kept successor can still be verified only while it is valid.
+        if verified.is_err() && loaded.record.grant.expires_at > now() {
+            return verified.context(AccountUnverified);
+        }
+        verified
+    }
+    async fn promote_successor(&self, lease: &mut Lease, loaded: &mut Loaded) -> Result<()> {
         self.budget(lease, &loaded.row.id).await?;
         if self.identify(&loaded.record.grant.access_token).await? != loaded.identity() {
             bail!("refreshed identity mismatch; successor retained");

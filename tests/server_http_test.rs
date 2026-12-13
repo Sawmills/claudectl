@@ -6,7 +6,14 @@ use axum::{
 };
 use claudectl::server::{app, engine::Endpoints};
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicI64, Ordering},
+    },
+    time::Duration,
+};
 use tokio::sync::Notify;
 
 const AMIR: &str = "amir@sawmills.ai";
@@ -20,22 +27,46 @@ async fn serve(app: Router) -> (String, tokio::task::JoinHandle<()>) {
     (origin, task)
 }
 
+/// Changes the synthetic Anthropic API while a test runs.
+struct Synthetic {
+    identity_down: AtomicBool,
+    token_seconds: AtomicI64,
+}
+impl Default for Synthetic {
+    fn default() -> Self {
+        Self {
+            identity_down: AtomicBool::new(false),
+            token_seconds: AtomicI64::new(3600),
+        }
+    }
+}
+
 /// A synthetic Anthropic API. Each refresh waits for `release` when one is given.
-async fn provider(release: Option<Arc<Notify>>) -> (Endpoints, tokio::task::JoinHandle<()>) {
+async fn provider(
+    release: Option<Arc<Notify>>,
+    synthetic: Arc<Synthetic>,
+) -> (Endpoints, tokio::task::JoinHandle<()>) {
+    let profile = synthetic.clone();
     let app = Router::new()
         .route(
             "/api/oauth/profile",
-            get(|| async { Json(json!({"account":{"uuid":"a"},"organization":{"uuid":"o"}})) }),
+            get(move || async move {
+                if profile.identity_down.load(Ordering::SeqCst) {
+                    return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                }
+                Ok(Json(json!({"account":{"uuid":"a"},"organization":{"uuid":"o"}})))
+            }),
         )
         .route(
             "/token",
             post(move || {
                 let release = release.clone();
+                let expires_in = synthetic.token_seconds.load(Ordering::SeqCst);
                 async move {
                     if let Some(release) = release {
                         release.notified().await;
                     }
-                    Json(json!({"access_token":"successor","refresh_token":"successor-refresh","expires_in":3600,"scope":"user:inference user:profile"}))
+                    Json(json!({"access_token":"successor","refresh_token":"successor-refresh","expires_in":expires_in,"scope":"user:inference user:profile"}))
                 }
             }),
         );
@@ -54,6 +85,7 @@ struct Fixture {
     state: PathBuf,
     database_url: Option<String>,
     server: Arc<app::Server>,
+    synthetic: Arc<Synthetic>,
     origin: String,
     http: reqwest::Client,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -86,7 +118,8 @@ impl Fixture {
             Some(url) => app::StoreConfig::Postgres(url),
             None => app::StoreConfig::File(state.clone()),
         };
-        let (endpoints, provider) = provider(release).await;
+        let synthetic = Arc::new(Synthetic::default());
+        let (endpoints, provider) = provider(release, synthetic.clone()).await;
         let server = app::Server::open(app::Config {
             store,
             key,
@@ -103,6 +136,7 @@ impl Fixture {
             state,
             database_url,
             server,
+            synthetic,
             origin,
             http: reqwest::Client::new(),
             tasks: vec![provider, task],
@@ -570,6 +604,60 @@ async fn metrics_scrapes_need_no_bearer_and_grant_no_machine_access() {
 }
 
 #[tokio::test]
+async fn an_unverified_account_has_its_own_error_until_its_grant_expires() {
+    let f = Fixture::new(None).await;
+    let (_mac_id, mac) = f.register(AMIR, "mac").await;
+    f.synthetic.token_seconds.store(4, Ordering::SeqCst);
+    let id = f.migrate(&mac).await;
+    tokio::time::sleep(Duration::from_millis(4_100)).await;
+    let usage = async || {
+        let path = format!("/v2/anthropic/usage?account_id={id}");
+        f.call(reqwest::Method::GET, &path, Some(&mac), None).await
+    };
+    let token = async || {
+        let body = Some(json!({"account_id":id}));
+        let path = "/v2/anthropic/token";
+        f.call(reqwest::Method::POST, path, Some(&mac), body).await
+    };
+    // The refresh of the expired token succeeds; only the identity lookup fails.
+    f.synthetic.identity_down.store(true, Ordering::SeqCst);
+    let unverified = (503, json!({"error":"account_unverified"}));
+    assert_eq!(usage().await, unverified);
+    assert_eq!(token().await, unverified);
+    let (status, read) = usage().await;
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(read["error"], "account_unverified");
+    assert_eq!(read["stale"], true);
+
+    // An expired successor can never be verified: only a login renewal helps.
+    tokio::time::sleep(Duration::from_millis(4_100)).await;
+    let lost = (
+        503,
+        json!({"error":"account_unavailable_or_login_required"}),
+    );
+    assert_eq!(token().await, lost);
+    let (status, read) = usage().await;
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(read["error"], "login_required");
+
+    let metrics = f
+        .http
+        .get(format!("{}/metrics", f.origin))
+        .bearer_auth(&mac);
+    let metrics = metrics.send().await.unwrap().text().await.unwrap();
+    for (reason, count) in [
+        ("account_unverified", 2),
+        ("usage_account_unverified", 1),
+        ("account_unavailable_or_login_required", 1),
+        ("usage_login_required", 1),
+    ] {
+        let line =
+            format!("claudectl_server_failed_requests_total{{reason=\"{reason}\"}} {count}\n");
+        assert!(metrics.contains(&line), "{line} in {metrics}");
+    }
+}
+
+#[tokio::test]
 async fn metrics_count_failures_by_reason_with_the_last_failure_time() {
     let f = Fixture::new(None).await;
     let (_mac_id, mac) = f.register(AMIR, "mac").await;
@@ -676,7 +764,7 @@ async fn shutdown_lets_a_refresh_in_progress_finish_and_persist() {
         Some(url) => app::StoreConfig::Postgres(url),
         None => app::StoreConfig::File(state.clone()),
     };
-    let (endpoints, _provider) = provider(Some(release.clone())).await;
+    let (endpoints, _provider) = provider(Some(release.clone()), Arc::default()).await;
     let server = app::Server::open(app::Config {
         store,
         key,

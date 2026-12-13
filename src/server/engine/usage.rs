@@ -95,7 +95,8 @@ impl Engine {
     /// holder, so no session loses it (SAW-12610), and an idle account would otherwise report
     /// `login_required` with a good refresh grant (SAW-12870). It never refreshes a token that
     /// running sessions still use. A failed refresh is an error; without a usable token a
-    /// later read reports `login_required`.
+    /// later read reports `login_required`, or `account_unverified` while a refreshed token
+    /// waits for its identity check.
     pub async fn usage_for(
         &self,
         user: &str,
@@ -210,6 +211,12 @@ impl Engine {
         let mut throttle: Throttle = self.stored(THROTTLE).await?;
         if now() < throttle.cooldown_until {
             result.next_retry_at = result.next_retry_at.max(throttle.cooldown_until);
+            return Ok(result);
+        }
+        if loaded.record.phase == Phase::Unverified && loaded.record.grant.expires_at > now() {
+            result.error = Some("account_unverified".into());
+            result.stale = true;
+            result.failure = Some("usage_account_unverified");
             return Ok(result);
         }
         if loaded.record.phase != Phase::Ready || loaded.record.grant.expires_at <= now() {
