@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "dispositions": [
+    {
+      "tab": "t39s",
+      "pid": 11934,
+      "kind": "exemption",
+      "at": "2026-12-12T07:00:41Z",
+      "owner": "Guide hc:t1mm",
+      "reason": "NO-ROLL exemption on 0.1.58"
+    }
+  ]
+}
