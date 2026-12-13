@@ -35,11 +35,12 @@ TIME = re.compile(r"\b(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,6}))?Z")
 VERSION = re.compile(r"\b(\d+\.\d+\.\d+)\b")
 CELLAR = re.compile(r"/Cellar/claudectl/(\d+\.\d+\.\d+)(?:_\d+)?/bin/claudectl$")
 LOG_NAME = re.compile(r"^roll[^-]*-(?P<tab>[^-]+)-\d{8}\.log$")
-ARMED = re.compile(r"\bARMED\b")
-NEW_WRAPPER = re.compile(r"\bNEW wrapper\b")
-TAB_FIELD = re.compile(r"(?<![\w-])tab[=:]\s*([0-9A-Za-z]+)")
-PID_FIELD = re.compile(r"(?<![\w-])pid[=:]\s*(\d+)\b", re.IGNORECASE)
-VERSION_FIELD = re.compile(r"(?<![\w-])version[=:]\s*(\S+)", re.IGNORECASE)
+STAMP = r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z)"
+ARMED = re.compile(r"(?:" + STAMP + r"\s+)?ARMED((?:\s+\S+)*)")
+NEW_WRAPPER = re.compile(r"(?:" + STAMP + r"\s+)?NEW wrapper((?:\s+\S+)*)")
+TAB_VALUE = re.compile(r"[0-9A-Za-z]+")
+PID_VALUE = re.compile(r"[1-9]\d*")
+VERSION_VALUE = re.compile(r"v?(\d+\.\d+\.\d+)")
 VERSION_ANSWER = re.compile(r"claudectl (\d+\.\d+\.\d+)")
 
 
@@ -151,70 +152,65 @@ def read_dispositions(path):
     return records
 
 
-def field(pattern, line):
-    """The value of a field that the row has exactly once."""
-    found = pattern.findall(line)
-    return found[0] if len(found) == 1 else None
-
-
-def pid_field(line):
-    """The PID that the row names. Zero is not a PID."""
-    return int(field(PID_FIELD, line) or 0) or None
-
-
-def version_field(line):
-    """The exact version in version=<v>. Any other value is not a version."""
-    value = (field(VERSION_FIELD, line) or "").rstrip(",;")
-    value = value[1:] if value.startswith("v") else value
-    return value if VERSION.fullmatch(value) else None
+def row_field(words, key, shape):
+    """The match of key=<value> when the row has the key once and the value is whole."""
+    values = [word[len(key) + 1 :] for word in words if word.lower().startswith(key + "=")]
+    return shape.fullmatch(values[0]) if len(values) == 1 else None
 
 
 def read_receipts(directory):
-    """Each NEW wrapper row, bound to the ARMED row before it in the same log."""
+    """Each NEW wrapper row of each roll log, with the ARMED row before it."""
     root = Path(directory)
     if not root.is_dir():
         raise InputError(f"receipts {directory}: not a directory")
     receipts = []
     for path in sorted(root.glob("*.log")):
         name = LOG_NAME.match(path.name)
+        if not name:
+            continue
         armed = None
         try:
             lines = path.read_text(errors="replace").splitlines()
         except OSError as error:
             raise InputError(f"receipts {path}: {error}") from error
         for number, line in enumerate(lines, 1):
-            if NEW_WRAPPER.search(line):
-                moment = TIME.search(line)
+            row = NEW_WRAPPER.fullmatch(line.strip())
+            if row:
+                words = row.group(2).split()
+                pid = row_field(words, "pid", PID_VALUE)
+                version = row_field(words, "version", VERSION_VALUE)
                 receipts.append(
                     {
                         "source": f"{path.name}:{number}",
-                        "tabs": {
-                            tab
-                            for tab in (name and name.group("tab"), armed and armed["tab"])
-                            if tab
-                        },
-                        "armed": armed,
-                        "at": parse_time(moment.group(0), path.name) if moment else None,
-                        "pid": pid_field(line),
-                        "version": version_field(line),
+                        "tabs": {name.group("tab")} | ({armed["tab"]} if armed else set()),
+                        "bound": armed["pid"] if armed and len(armed) == 2 else None,
+                        "at": parse_time(row.group(1), path.name) if row.group(1) else None,
+                        "pid": int(pid.group(0)) if pid else None,
+                        "version": version.group(1) if version else None,
                     }
                 )
-            elif ARMED.search(line):
-                armed = {"tab": field(TAB_FIELD, line), "pid": pid_field(line)}
+                continue
+            row = ARMED.fullmatch(line.strip())
+            if row:
+                words = row.group(2).split()
+                tab = row_field(words, "tab", TAB_VALUE)
+                pid = row_field(words, "pid", PID_VALUE)
+                armed = {"tab": tab.group(0) if tab else None}
+                if tab and pid:
+                    armed["pid"] = int(pid.group(0))
     return receipts
 
 
 def receipt_fault(receipt, wrapper, opened, target, taken_pids):
     """Why this receipt does not prove the wrapper's roll, or None when it does."""
-    armed = receipt["armed"]
     if receipt["at"] < opened:
         return "conflict", "receipt is older than the release start or the starting snapshot"
+    if receipt["bound"] is None:
+        return "conflict", "no ARMED row binds one tab and one starting PID"
     if len(receipt["tabs"]) > 1:
         return "conflict", "log name and ARMED row name different tabs"
-    if armed is None or armed["pid"] is None:
-        return "conflict", "no ARMED row binds a starting PID"
-    if armed["pid"] != wrapper["pid"]:
-        return "conflict", f"ARMED row binds PID {armed['pid']}"
+    if receipt["bound"] != wrapper["pid"]:
+        return "conflict", f"ARMED row binds PID {receipt['bound']}"
     if receipt["pid"] is None:
         return "conflict", "NEW wrapper row gives no replacement PID"
     if receipt["pid"] in taken_pids:
@@ -233,6 +229,14 @@ def dispose(wrapper, snapshot, receipts, dispositions, target, window, shared_pi
         return UNCLASSIFIED, None, "not a wrapper; not counted", None
     if wrapper["tab"] == UNKNOWN or wrapper["pid"] is None:
         return UNKNOWN, None, "tab or PID unknown; no record can match", None
+    peers = [
+        row
+        for row in snapshot["wrappers"]
+        if row["tab"] == wrapper["tab"] and row["form"] != UNCLASSIFIED
+    ]
+    if len(peers) > 1:
+        detail = f"tab has {len(peers)} starting wrappers; no record can name one"
+        return "conflict", None, detail, None
     closing, faults = [], []
     if wrapper["version"] == target:
         at_start = (snapshot["captured_at"], 0, "on-target-at-start", "starting snapshot", None)
@@ -311,7 +315,8 @@ def check(args):
     owners = {}
     for receipt in receipts:
         in_window = receipt["at"] is not None and opened <= receipt["at"] <= cutoff
-        if receipt["pid"] is not None and receipt["version"] == target and in_window:
+        bound = receipt["bound"] is not None and len(receipt["tabs"]) == 1
+        if bound and receipt["pid"] is not None and receipt["version"] == target and in_window:
             owners.setdefault(receipt["pid"], set()).update(receipt["tabs"])
     shared_pids = {pid for pid, tabs in owners.items() if len(tabs) > 1}
 
@@ -433,22 +438,20 @@ def wrapper_form(pid):
 def loaded_version(pid, proc_root):
     """The version of the image that the process runs, not the one on disk.
 
-    The census asks an image for its version only when the process belongs to
-    the user who runs the census and the image is at the path of the claudectl
-    on PATH. An earlier build that an upgrade replaced at that path qualifies.
+    The census never runs the image of a process. On macOS the Homebrew Cellar
+    path of the image gives the version. On Linux the census asks the claudectl
+    on PATH, and only when the process runs that same file. An image that an
+    upgrade replaced is "unknown".
     """
     image = Path(proc_root) / str(pid) / "exe"
     if os.path.lexists(str(image)):
+        installed = shutil.which("claudectl")
         try:
-            linked = os.readlink(str(image))
+            same = installed is not None and os.path.samefile(str(image), installed)
         except OSError:
-            return UNKNOWN
-        cellar = CELLAR.search(linked)
-        if cellar:
-            return cellar.group(1)
-        if not installed_image(image, linked):
-            return UNKNOWN
-        answer = VERSION_ANSWER.fullmatch((read_command([str(image), "--version"]) or "").strip())
+            same = False
+        said = (read_command([installed, "--version"]) or "").strip() if same else ""
+        answer = VERSION_ANSWER.fullmatch(said)
         return answer.group(1) if answer else UNKNOWN
     lsof = shutil.which("lsof") or "/usr/sbin/lsof"
     listing = read_command([lsof, "-a", "-p", str(pid), "-d", "txt", "-Fn"]) or ""
@@ -458,20 +461,6 @@ def loaded_version(pid, proc_root):
         if match
     }
     return versions.pop() if len(versions) == 1 else UNKNOWN
-
-
-def installed_image(image, linked):
-    """True when the image is, or was, the claudectl that this user has on PATH."""
-    installed = shutil.which("claudectl")
-    if installed is None:
-        return False
-    if linked.endswith(" (deleted)"):
-        linked = linked[: -len(" (deleted)")]
-    try:
-        own = os.stat(str(image.parent)).st_uid == os.geteuid()
-    except OSError:
-        return False
-    return own and os.path.realpath(installed) == os.path.realpath(linked)
 
 
 def tab_roots():

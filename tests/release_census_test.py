@@ -495,6 +495,74 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertIn("host", result.stderr)
 
+    def t1014_log(self, armed, row):
+        (self.inputs / "receipts/roll160-t1014-20261212.log").write_text(
+            armed + "\n" + row + "\n"
+        )
+
+    def test_a_malformed_armed_row_binds_nothing(self):
+        for armed in (
+            "ARMED tab=t704 tab=t73q pid=73012",
+            "ARMED tab=t1014 pid=unknown pid=73012",
+            "ARMED tab=t1014 pid=73012-old",
+            "ARMED pid=73012",
+        ):
+            with self.subTest(armed=armed):
+                self.t1014_log(
+                    armed, "2026-12-12T10:14:20Z NEW wrapper pid=23550 version=0.1.60"
+                )
+
+                result = self.check("2026-12-12T10:14:20Z")
+
+                self.assertEqual(self.row(result, "t1014")[5], "conflict")
+                self.assertEqual(result.returncode, 1)
+
+    def test_a_row_that_only_mentions_a_new_wrapper_is_not_a_receipt(self):
+        for row in (
+            "2026-12-12T10:14:20Z waiting for NEW wrapper pid=23550 version=0.1.60",
+            "NEW wrapper pid=23550 version=0.1.60 seen 2026-12-12T10:14:20Z",
+            "2026-12-12T10:14:20Z NEW wrapper pid=23550-old version=0.1.60",
+        ):
+            with self.subTest(row=row):
+                self.t1014_log("ARMED tab=t1014 pid=73012", row)
+
+                result = self.check("2026-12-12T10:14:20Z")
+
+                self.assertIn(self.row(result, "t1014")[5], ("missing", "conflict"))
+                self.assertEqual(result.returncode, 1)
+
+    def test_a_log_with_another_name_is_not_a_roll_log(self):
+        log = self.inputs / "receipts/roll160-t1014-20261212.log"
+        log.rename(self.inputs / "receipts/notes.log")
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(self.row(result, "t1014")[5], "missing")
+        self.assertEqual(result.returncode, 1)
+
+    def test_a_row_without_an_armed_row_does_not_take_a_pid(self):
+        (self.inputs / "receipts/roll160-t10zz-20261212.log").write_text(
+            "2026-12-12T09:00:00Z NEW wrapper pid=23550 version=0.1.60\n"
+        )
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.row(result, "t1014")[5], "rolled")
+
+    def test_two_starting_wrappers_in_one_tab_leave_the_tab_open(self):
+        start = json.loads((self.inputs / "start.json").read_text())
+        start["wrappers"].append(
+            {"tab": "t73q", "pid": 20, "form": "run", "version": "0.1.60"}
+        )
+        (self.inputs / "start.json").write_text(json.dumps(start))
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("eligible starting tabs on 0.1.60: 7 of 9\n", result.stdout)
+        self.assertIn("open: 2\n", result.stdout)
+
     def test_unusable_input_is_an_error_not_a_result(self):
         (self.inputs / "start.json").write_text("{}")
 
@@ -681,7 +749,7 @@ class SnapshotTests(unittest.TestCase):
 
     def linux_host(self, program, answer):
         """One wrapper whose /proc image links to the program."""
-        program.parent.mkdir(exist_ok=True)
+        program.parent.mkdir(parents=True, exist_ok=True)
         program.write_text(f"#!/bin/sh\necho ran >> {self.root}/ran\necho '{answer}'\n")
         program.chmod(0o755)
         (self.root / "proc/935885").mkdir()
@@ -696,6 +764,15 @@ class SnapshotTests(unittest.TestCase):
     def test_linux_does_not_run_an_image_outside_the_installed_path(self):
         self.install("claudectl", "#!/bin/sh\necho 'claudectl 0.1.60'\n")
         host = self.linux_host(self.root / "elsewhere/claudectl", "claudectl 0.1.60")
+
+        self.assertEqual(self.wrappers(self.snapshot(host))[935885]["version"], "unknown")
+        self.assertFalse((self.root / "ran").exists())
+
+    def test_linux_does_not_read_a_version_from_a_path(self):
+        self.install("claudectl", "#!/bin/sh\necho 'claudectl 0.1.59'\n")
+        host = self.linux_host(
+            self.root / "Cellar/claudectl/0.1.60/bin/claudectl", "claudectl 0.1.60"
+        )
 
         self.assertEqual(self.wrappers(self.snapshot(host))[935885]["version"], "unknown")
         self.assertFalse((self.root / "ran").exists())

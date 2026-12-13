@@ -26,10 +26,10 @@ version comes from the process image (the Homebrew Cellar path on macOS,
 `/proc/<pid>/exe --version` on Linux), not from the binary on disk. The tab is
 the one `hc` terminal whose root process is the wrapper or its ancestor.
 
-On Linux the census asks an image for its version only when the process
-belongs to the user who runs the census and the image is at the path of the
-`claudectl` on `PATH`. An earlier build that an upgrade replaced at that path
-qualifies. For each other process the version is `unknown`.
+The census never runs the image of a process. On Linux it asks the
+`claudectl` on `PATH` for its version, and only when the process runs that
+same file. For each other process, such as one whose image an upgrade
+replaced, the version is `unknown` and the tab stays open.
 
 A field that cannot be read is `unknown`. A wrapper below two tabs, or below
 none, has the tab `unknown`. If `hc` cannot read one terminal, each tab is
@@ -76,6 +76,8 @@ eligible tabs. The elapsed time runs from `--since` to the last receipt.
 
 A `conflict` has one of these causes:
 
+- The starting snapshot has two wrappers in the tab.
+- No `ARMED` row binds one tab and one starting PID.
 - The log name and the `ARMED` row name different tabs.
 - The `ARMED` row binds a PID that is not the starting PID.
 - The receipt is older than the release start or the starting snapshot.
@@ -91,16 +93,20 @@ A `conflict` has one of these causes:
 ## Record formats
 
 Roll logs are `*.log` files named `roll<release>-<tab>-<YYYYMMDD>.log`. The check
-reads two kinds of row and ignores the others:
+ignores a file with another name. It reads two kinds of row and ignores the
+others:
 
 ```text
 ARMED tab=t1014 pid=73012
 2026-12-12T10:14:20Z NEW wrapper pid=23550 version=0.1.60
 ```
 
-The `NEW wrapper` row must have a UTC time that ends in `Z` and one
-`version=<version>` field with the exact loaded version. Each row must have
-its `pid=` field one time only. A row without the time,
+A row is `ARMED` or `<UTC time> NEW wrapper`, then `key=value` words. An `ARMED`
+row can start with a UTC time. The check reads `tab=`, `pid=` and `version=`.
+Each must occur one time only, with a whole value: a tab name, a positive PID,
+the exact loaded version. Other words are ignored.
+
+The `NEW wrapper` row must start with a UTC time that ends in `Z`. A row without the time,
 or with a different or unreadable version, is not a receipt. A time can have
 up to six fraction digits.
 
