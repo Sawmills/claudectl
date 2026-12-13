@@ -571,8 +571,16 @@ impl Restart {
 struct Failover {
     /// Accounts this run already left.
     tried: Vec<String>,
-    /// Failovers in the last hour (its own budget, apart from renewals).
-    last_hour: usize,
+    /// When this run failed over (its own budget, apart from renewals).
+    moved_at: Vec<i64>,
+}
+#[cfg(unix)]
+impl Failover {
+    /// Counted at each use: a long session gets its budget back.
+    fn last_hour(&self) -> usize {
+        let recent = |at: &&i64| now() - **at < 3_600_000;
+        self.moved_at.iter().filter(recent).count()
+    }
 }
 #[cfg(unix)]
 #[derive(Default)]
@@ -1042,8 +1050,7 @@ impl Monitor {
                                 } else {
                                     super::failover::USAGE_LIMIT
                                 },
-                                interrupted: activity.idle.auth_failed.is_some()
-                                    || activity.idle.limited.is_some(),
+                                interrupted: activity.idle.turn_failed(),
                             },
                             session_id,
                             cause,
@@ -1293,7 +1300,7 @@ impl Monitor {
         }
         let mut inputs = self.inputs(activity, timing, None);
         if cause == super::restart_gate::Cause::Failover {
-            inputs.restarts_last_hour = self.failover.as_ref().map_or(0, |f| f.last_hour);
+            inputs.restarts_last_hour = self.failover.as_ref().map_or(0, Failover::last_hour);
         }
         if cause != super::restart_gate::Cause::Failover
             && (!super::renew::restart_needed(&inputs)
@@ -1391,7 +1398,7 @@ impl Monitor {
         }
         let state = self.failover.as_ref()?;
         let mut inputs = self.inputs(activity, timing, None);
-        inputs.restarts_last_hour = state.last_hour;
+        inputs.restarts_last_hour = state.last_hour();
         inputs.idle_after_ms = 0;
         super::renew::idle_gate(&inputs).ok()?;
         inputs.idle_after_ms = timing.idle_after_ms;
@@ -1474,7 +1481,13 @@ impl Monitor {
         };
         let confirmed = failover::needs_login(&rows, &self.account.alias);
         gate.confirm_login_loss(confirmed);
+        // The idle gate lets a dead token past the restart budget. A move does not get that.
+        let spent = self
+            .failover
+            .as_ref()
+            .is_none_or(|f| f.last_hour() >= super::renew::RESTARTS_PER_HOUR);
         if !confirmed
+            || spent
             || !gate.check(
                 &activity.idle,
                 super::restart_gate::Cause::Failover,
@@ -1568,7 +1581,7 @@ impl Monitor {
                     return None;
                 }
                 let mut inputs = self.inputs(activity, timing, None);
-                inputs.restarts_last_hour = state.last_hour;
+                inputs.restarts_last_hour = state.last_hour();
                 if gate
                     .idle_gate(&inputs, super::restart_gate::Cause::Failover)
                     .is_err()
@@ -1713,10 +1726,7 @@ pub fn run(
             status: session.status(),
             failover: (failover && hooks.is_some()).then(|| Failover {
                 tried: tried.clone(),
-                last_hour: failovers
-                    .iter()
-                    .filter(|&&at| now() - at < 3_600_000)
-                    .count(),
+                moved_at: failovers.clone(),
             }),
             crons: cron_recovery.take(),
         };
@@ -2164,7 +2174,7 @@ mod tests {
             status,
             failover: Some(Failover {
                 tried: vec![],
-                last_hour: 1,
+                moved_at: vec![now()],
             }),
             crons: None,
         };
@@ -3456,14 +3466,21 @@ if os.read(int(sys.argv[3]), 1) == b"G":
 
     #[cfg(all(unix, feature = "server"))]
     #[test]
-    fn a_quiet_session_moves_only_when_the_account_reads_as_lost() {
+    fn a_quiet_session_moves_only_for_a_lost_login_within_the_failover_budget() {
         use super::super::restart_gate::{Cause, Gate};
-        if rerun_in_loopback_child("a_quiet_session_moves_only_when_the_account_reads_as_lost") {
+        if rerun_in_loopback_child(
+            "a_quiet_session_moves_only_for_a_lost_login_within_the_failover_budget",
+        ) {
             return;
         }
-        for login_required in [false, true] {
+        let hour = 3_600_000;
+        for (login_required, moved_ago, moves) in
+            [(false, hour, false), (true, 0, false), (true, hour, true)]
+        {
             let (_home, _child, mut monitor, mut activity) = admission_fixture();
             monitor.held_expires_at = now() - 1;
+            // Three failovers use up the budget of one hour.
+            monitor.failover.as_mut().unwrap().moved_at = vec![now() - moved_ago; 3];
             let mut gate = Gate::new(
                 &monitor.paths.home,
                 &monitor.directory,
@@ -3515,12 +3532,12 @@ if os.read(int(sys.argv[3]), 1) == b"G":
                 let target = monitor.login_target(&mut activity, &mut gate, &timing, &mut pending);
                 assert_eq!(
                     target.map(|(account, _)| account.alias).as_deref(),
-                    login_required.then_some("spare")
+                    moves.then_some("spare")
                 );
-                assert_eq!(pending.login_notice.is_none(), login_required);
+                assert_eq!(pending.login_notice.is_none(), moves);
             });
             let moved = root(&monitor.paths).join("failovers.jsonl").exists();
-            assert_eq!(moved, login_required);
+            assert_eq!(moved, moves);
         }
     }
 
@@ -3771,7 +3788,7 @@ if os.read(int(sys.argv[3]), 1) == b"G":
         assert_eq!(pending.last_read, 0);
         assert!(pending.handled.is_none());
         assert_eq!(monitor.restarts, 1);
-        assert_eq!(monitor.failover.as_ref().unwrap().last_hour, 1);
+        assert_eq!(monitor.failover.as_ref().unwrap().last_hour(), 1);
         assert!(!root(&monitor.paths).join("failovers.lock").exists());
         assert!(!root(&monitor.paths).join("failovers.jsonl").exists());
         assert!(child.0.try_wait().unwrap().is_none());
