@@ -407,6 +407,94 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "")
 
+    def test_only_one_plain_version_field_names_the_loaded_version(self):
+        for loaded in (
+            "target-version=0.1.60 version=unknown",
+            "version=0.1.60 version=0.1.59",
+        ):
+            with self.subTest(loaded=loaded):
+                log = self.inputs / "receipts/roll160-t1014-20261212.log"
+                log.write_text(
+                    "ARMED tab=t1014 pid=73012\n"
+                    f"2026-12-12T10:14:20Z NEW wrapper pid=23550 {loaded}\n"
+                )
+
+                result = self.check("2026-12-12T10:14:20Z")
+
+                self.assertEqual(self.row(result, "t1014")[5], "missing")
+                self.assertEqual(result.returncode, 1)
+
+    def test_a_replacement_cannot_be_a_starting_pid_of_the_same_tab(self):
+        start = json.loads((self.inputs / "start.json").read_text())
+        start["wrappers"].append(
+            {"tab": "t1014", "pid": 20, "form": "run", "version": "0.1.60"}
+        )
+        (self.inputs / "start.json").write_text(json.dumps(start))
+        self.rewrite("receipts/roll160-t1014-20261212.log", "pid=23550", "pid=20")
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("conflict", result.stdout)
+
+    def later_census(self, change):
+        later = json.loads((self.inputs / "later.json").read_text())
+        change(later)
+        path = self.inputs / "changed.json"
+        path.write_text(json.dumps(later))
+        return ("--current", str(path))
+
+    def test_a_replacement_seen_later_on_another_version_is_a_conflict(self):
+        def change(later):
+            row = [row for row in later["wrappers"] if row["tab"] == "t1014"]
+            self.assertEqual([one["pid"] for one in row], [23550])
+            row[0]["version"] = "0.1.59"
+
+        result = self.check("2026-12-13T01:14:00Z", *self.later_census(change))
+
+        self.assertEqual(self.row(result, "t1014")[5], "conflict")
+        self.assertEqual(result.returncode, 1)
+
+    def test_a_retired_pid_seen_later_in_its_tab_is_a_conflict(self):
+        (self.inputs / "receipts/roll160-t1014-20261212.log").unlink()
+        records = json.loads((self.inputs / "dispositions.json").read_text())
+        records["dispositions"].append(
+            {"tab": "t1014", "pid": 73012, "kind": "retirement",
+             "at": "2026-12-12T10:01:58Z", "owner": "Guide hc:t1mm", "reason": "closed"}
+        )
+        (self.inputs / "dispositions.json").write_text(json.dumps(records))
+
+        def change(later):
+            row = [row for row in later["wrappers"] if row["tab"] == "t1014"]
+            row[0]["pid"] = 73012
+
+        result = self.check("2026-12-13T01:14:00Z", *self.later_census(change))
+
+        self.assertEqual(self.row(result, "t1014")[5], "conflict")
+        self.assertEqual(result.returncode, 1)
+
+    def test_a_row_that_is_not_a_receipt_does_not_take_a_pid(self):
+        (self.inputs / "receipts/roll160-t10zz-20261212.log").write_text(
+            "ARMED tab=t10zz pid=600\n"
+            "2026-12-12T09:00:00Z NEW wrapper pid=23550 version=unknown\n"
+        )
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.row(result, "t1014")[5], "rolled")
+
+    def test_a_census_from_another_host_is_refused(self):
+        self.rewrite("later.json", '"mac-mini"', '"devbox"')
+
+        result = self.check(
+            "2026-12-13T01:14:00Z", "--current", str(self.inputs / "later.json")
+        )
+
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("host", result.stderr)
+
     def test_unusable_input_is_an_error_not_a_result(self):
         (self.inputs / "start.json").write_text("{}")
 
@@ -455,6 +543,7 @@ MAC = {
         "4242": "claudectl status --json",
         "5555": "",
         "6666": "claudectl run amir4",
+        "7777": "/Users/Shared Tools/claudectl run amir4",
     },
     "parents": {
         "88716": "500", "500": "1",
@@ -463,12 +552,14 @@ MAC = {
         "4242": "88716",
         "5555": "1",
         "6666": "601", "601": "600", "600": "1",
+        "7777": "500",
     },
     "images": {
         "88716": CELLAR % "0.1.59",
         "73012": CELLAR % "0.1.59",
         "4242": CELLAR % "0.1.60",
         "6666": CELLAR % "0.1.60_1",
+        "7777": CELLAR % "0.1.59",
     },
     "tabs": {"t73q": 500, "t1014": 73012, "t600": 600, "t601": 601},
 }
@@ -514,7 +605,9 @@ class SnapshotTests(unittest.TestCase):
 
         value = json.loads(result.stdout)
         self.assertEqual((value["schema"], value["host"]), (1, "mac-mini"))
-        self.assertRegex(value["captured_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertRegex(
+            value["captured_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?Z$"
+        )
         self.assertEqual(
             self.wrappers(result),
             {
@@ -528,6 +621,8 @@ class SnapshotTests(unittest.TestCase):
                 4242: {"tab": "t73q", "pid": 4242, "form": "unclassified", "version": "0.1.60"},
                 # A process that ended before its command was read.
                 5555: {"tab": "unknown", "pid": 5555, "form": "unknown", "version": "unknown"},
+                # A program path with a space: the form is not certain.
+                7777: {"tab": "t73q", "pid": 7777, "form": "unknown", "version": "0.1.59"},
                 # Two tabs above one wrapper.
                 6666: {"tab": "unknown", "pid": 6666, "form": "run", "version": "0.1.60"},
             },
@@ -550,8 +645,8 @@ class SnapshotTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         # The wrapper on 0.1.60 has no certain tab, so it stays open.
-        self.assertIn("eligible starting tabs on 0.1.60: 0 of 5\n", result.stdout)
-        self.assertIn("open: 5\n", result.stdout)
+        self.assertIn("eligible starting tabs on 0.1.60: 0 of 6\n", result.stdout)
+        self.assertIn("open: 6\n", result.stdout)
         self.assertIn("unclassified processes: 1\n", result.stdout)
 
     def test_without_the_terminal_list_each_tab_is_unknown(self):
@@ -584,17 +679,34 @@ class SnapshotTests(unittest.TestCase):
         )
         self.assertIn("hc", result.stderr)
 
-    def test_linux_reads_the_version_from_the_process_image(self):
-        image = self.root / "proc/935885/exe"
-        image.parent.mkdir()
-        image.write_text("#!/bin/sh\necho 'claudectl 0.1.60'\n")
-        image.chmod(0o755)
-        host = {
+    def linux_host(self, program, answer):
+        """One wrapper whose /proc image links to the program."""
+        program.parent.mkdir(exist_ok=True)
+        program.write_text(f"#!/bin/sh\necho ran >> {self.root}/ran\necho '{answer}'\n")
+        program.chmod(0o755)
+        (self.root / "proc/935885").mkdir()
+        (self.root / "proc/935885/exe").symlink_to(program)
+        return {
             "commands": {"935885": "claudectl run amir4"},
             "parents": {"935885": "3682"},
             "images": {},
             "tabs": {"t19w3": 935885},
         }
+
+    def test_linux_does_not_run_an_image_outside_the_installed_path(self):
+        self.install("claudectl", "#!/bin/sh\necho 'claudectl 0.1.60'\n")
+        host = self.linux_host(self.root / "elsewhere/claudectl", "claudectl 0.1.60")
+
+        self.assertEqual(self.wrappers(self.snapshot(host))[935885]["version"], "unknown")
+        self.assertFalse((self.root / "ran").exists())
+
+    def test_linux_reads_only_an_exact_version_from_the_image(self):
+        host = self.linux_host(self.tools / "claudectl", "claudectl 0.1.60-rc.1")
+
+        self.assertEqual(self.wrappers(self.snapshot(host))[935885]["version"], "unknown")
+
+    def test_linux_reads_the_version_from_the_process_image(self):
+        host = self.linux_host(self.tools / "claudectl", "claudectl 0.1.60")
 
         self.assertEqual(
             self.wrappers(self.snapshot(host)),

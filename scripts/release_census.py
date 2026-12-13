@@ -37,9 +37,10 @@ CELLAR = re.compile(r"/Cellar/claudectl/(\d+\.\d+\.\d+)(?:_\d+)?/bin/claudectl$"
 LOG_NAME = re.compile(r"^roll[^-]*-(?P<tab>[^-]+)-\d{8}\.log$")
 ARMED = re.compile(r"\bARMED\b")
 NEW_WRAPPER = re.compile(r"\bNEW wrapper\b")
-TAB_FIELD = re.compile(r"\btab[=:]\s*([0-9A-Za-z]+)")
-PID_FIELD = re.compile(r"\bpid[=:]\s*(\d+)\b", re.IGNORECASE)
-VERSION_FIELD = re.compile(r"\bversion[=:]\s*(\S+)", re.IGNORECASE)
+TAB_FIELD = re.compile(r"(?<![\w-])tab[=:]\s*([0-9A-Za-z]+)")
+PID_FIELD = re.compile(r"(?<![\w-])pid[=:]\s*(\d+)\b", re.IGNORECASE)
+VERSION_FIELD = re.compile(r"(?<![\w-])version[=:]\s*(\S+)", re.IGNORECASE)
+VERSION_ANSWER = re.compile(r"claudectl (\d+\.\d+\.\d+)")
 
 
 class InputError(Exception):
@@ -109,7 +110,11 @@ def read_snapshot(path):
             raise InputError(f"{what}: PID {pid} appears twice")
         seen.add(pid)
         wrappers.append({"tab": tab, "pid": pid, "form": form, "version": version})
+    host = value.get("host", UNKNOWN)
+    if not isinstance(host, str) or not host:
+        raise InputError(f"snapshot {path}: host must be a name or \"{UNKNOWN}\"")
     return {
+        "host": host,
         "captured_at": parse_time(value.get("captured_at"), f"snapshot {path} captured_at"),
         "wrappers": wrappers,
     }
@@ -147,8 +152,9 @@ def read_dispositions(path):
 
 
 def field(pattern, line):
-    match = pattern.search(line)
-    return match.group(1) if match else None
+    """The value of a field that the row has exactly once."""
+    found = pattern.findall(line)
+    return found[0] if len(found) == 1 else None
 
 
 def pid_field(line):
@@ -209,10 +215,11 @@ def receipt_fault(receipt, wrapper, opened, target, taken_pids):
         return "conflict", "no ARMED row binds a starting PID"
     if armed["pid"] != wrapper["pid"]:
         return "conflict", f"ARMED row binds PID {armed['pid']}"
-    if receipt["pid"] is None or receipt["pid"] == wrapper["pid"]:
+    if receipt["pid"] is None:
         return "conflict", "NEW wrapper row gives no replacement PID"
     if receipt["pid"] in taken_pids:
-        return "conflict", f"new PID {receipt['pid']} also appears for another tab"
+        detail = f"new PID {receipt['pid']} is a starting PID or is in another tab's receipt"
+        return "conflict", detail
     if receipt["version"] != target:
         return "missing", f"NEW wrapper row loaded {receipt['version'] or UNKNOWN}"
     return None
@@ -221,16 +228,15 @@ def receipt_fault(receipt, wrapper, opened, target, taken_pids):
 def dispose(wrapper, snapshot, receipts, dispositions, target, window, shared_pids):
     """One starting wrapper at the cutoff: (state, time, detail, replacement PID)."""
     opened, cutoff = window
-    taken_pids = shared_pids | {
-        row["pid"] for row in snapshot["wrappers"] if row["tab"] != wrapper["tab"]
-    }
+    taken_pids = shared_pids | {row["pid"] for row in snapshot["wrappers"]}
     if wrapper["form"] == UNCLASSIFIED:
         return UNCLASSIFIED, None, "not a wrapper; not counted", None
     if wrapper["tab"] == UNKNOWN or wrapper["pid"] is None:
         return UNKNOWN, None, "tab or PID unknown; no record can match", None
     closing, faults = [], []
     if wrapper["version"] == target:
-        closing.append((snapshot["captured_at"], 0, "on-target-at-start", "starting snapshot", None))
+        at_start = (snapshot["captured_at"], 0, "on-target-at-start", "starting snapshot", None)
+        closing.append(at_start)
     for receipt in receipts:
         if wrapper["tab"] not in receipt["tabs"]:
             continue
@@ -262,15 +268,19 @@ def dispose(wrapper, snapshot, receipts, dispositions, target, window, shared_pi
     return "missing", None, f"no {target} receipt, exemption or retirement", None
 
 
-def census_fault(wrapper, moment, new_pid, current):
-    """How a census taken after the receipt contradicts it, or None."""
+def census_fault(wrapper, moment, new_pid, current, target):
+    """How a census taken after a receipt or retirement contradicts it, or None."""
     if current is None or current["captured_at"] < moment:
         return None
     for row in current["wrappers"]:
         if row["tab"] == wrapper["tab"] and row["pid"] == wrapper["pid"]:
             return "starting PID still runs"
-        if row["pid"] == new_pid and row["tab"] not in (wrapper["tab"], UNKNOWN):
+        if new_pid is None or row["pid"] != new_pid:
+            continue
+        if row["tab"] not in (wrapper["tab"], UNKNOWN):
             return f"new PID {new_pid} runs in tab {row['tab']}"
+        if row["tab"] == wrapper["tab"] and row["version"] not in (target, UNKNOWN):
+            return f"new PID {new_pid} runs {row['version']}"
     return None
 
 
@@ -290,11 +300,18 @@ def check(args):
         raise InputError("--current was captured after --cutoff")
     if current is not None and current["captured_at"] < start["captured_at"]:
         raise InputError("--current was captured before the starting snapshot")
+    if current is not None and UNKNOWN not in (start["host"], current["host"]):
+        if start["host"] != current["host"]:
+            raise InputError(
+                f"--current is from host {current['host']},"
+                f" the starting snapshot from host {start['host']}"
+            )
 
     opened = max(since, start["captured_at"])
     owners = {}
     for receipt in receipts:
-        if receipt["pid"] is not None and receipt["at"] and opened <= receipt["at"] <= cutoff:
+        in_window = receipt["at"] is not None and opened <= receipt["at"] <= cutoff
+        if receipt["pid"] is not None and receipt["version"] == target and in_window:
             owners.setdefault(receipt["pid"], set()).update(receipt["tabs"])
     shared_pids = {pid for pid, tabs in owners.items() if len(tabs) > 1}
 
@@ -304,8 +321,8 @@ def check(args):
             wrapper, start, receipts, dispositions, target, (opened, cutoff), shared_pids
         )
         fault = None
-        if state == "rolled":
-            fault = census_fault(wrapper, moment, new_pid, current)
+        if state in ("rolled", "retired"):
+            fault = census_fault(wrapper, moment, new_pid, current, target)
         if fault:
             taken = show_time(current["captured_at"])
             state, moment = "conflict", None
@@ -403,7 +420,8 @@ def read_command(argv):
 
 def wrapper_form(pid):
     words = (read_command(["ps", "-p", str(pid), "-o", "command="]) or "").split()
-    if not words:
+    if not words or os.path.basename(words[0]) != "claudectl":
+        # No command, or a program path with a space: the arguments are not certain.
         return UNKNOWN
     if words[1:2] == ["run"]:
         return "run"
@@ -416,31 +434,44 @@ def loaded_version(pid, proc_root):
     """The version of the image that the process runs, not the one on disk.
 
     The census asks an image for its version only when the process belongs to
-    the user who runs the census. It never runs the image of another user.
+    the user who runs the census and the image is at the path of the claudectl
+    on PATH. An earlier build that an upgrade replaced at that path qualifies.
     """
     image = Path(proc_root) / str(pid) / "exe"
     if os.path.lexists(str(image)):
         try:
-            cellar = CELLAR.search(os.readlink(str(image)))
+            linked = os.readlink(str(image))
         except OSError:
-            cellar = None
-        try:
-            own = os.stat(str(image.parent)).st_uid == os.geteuid()
-        except OSError:
-            own = False
+            return UNKNOWN
+        cellar = CELLAR.search(linked)
         if cellar:
             return cellar.group(1)
-        answer = read_command([str(image), "--version"]) if own else None
-        versions = set(VERSION.findall(answer or ""))
-    else:
-        lsof = shutil.which("lsof") or "/usr/sbin/lsof"
-        listing = read_command([lsof, "-a", "-p", str(pid), "-d", "txt", "-Fn"]) or ""
-        versions = {
-            match.group(1)
-            for match in (CELLAR.search(line) for line in listing.splitlines())
-            if match
-        }
+        if not installed_image(image, linked):
+            return UNKNOWN
+        answer = VERSION_ANSWER.fullmatch((read_command([str(image), "--version"]) or "").strip())
+        return answer.group(1) if answer else UNKNOWN
+    lsof = shutil.which("lsof") or "/usr/sbin/lsof"
+    listing = read_command([lsof, "-a", "-p", str(pid), "-d", "txt", "-Fn"]) or ""
+    versions = {
+        match.group(1)
+        for match in (CELLAR.search(line) for line in listing.splitlines())
+        if match
+    }
     return versions.pop() if len(versions) == 1 else UNKNOWN
+
+
+def installed_image(image, linked):
+    """True when the image is, or was, the claudectl that this user has on PATH."""
+    installed = shutil.which("claudectl")
+    if installed is None:
+        return False
+    if linked.endswith(" (deleted)"):
+        linked = linked[: -len(" (deleted)")]
+    try:
+        own = os.stat(str(image.parent)).st_uid == os.geteuid()
+    except OSError:
+        return False
+    return own and os.path.realpath(installed) == os.path.realpath(linked)
 
 
 def tab_roots():
@@ -513,7 +544,7 @@ def snapshot(args):
         "{\n"
         '  "schema": 1,\n'
         f'  "host": {json.dumps(args.host)},\n'
-        f'  "captured_at": "{show_time(datetime.now(timezone.utc).replace(microsecond=0))}",\n'
+        f'  "captured_at": "{show_time(datetime.now(timezone.utc))}",\n'
         '  "wrappers": [' + ("\n" + lines + "\n  " if lines else "") + "]\n"
         "}"
     )
