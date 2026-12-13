@@ -38,7 +38,7 @@ LOG_NAME = re.compile(r"^roll[^-]+-(?P<tab>[^-]+)-\d{8}\.log$")
 STAMP = r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z)"
 ARMED = re.compile(r"(?:" + STAMP + r"\s+)?ARMED((?:\s+\S+)*)")
 # A STOP row, or an ARMED row that cannot be read: each ends the ARMED row before it.
-CONTROL = re.compile(r"(?:\S+\s+)?(?:ARMED|STOP)(?:\s.*)?")
+CONTROL = re.compile(r"(?:^|\s)(?:ARMED|STOP)(?:\s|$)")
 NEW_WRAPPER = re.compile(r"(?:" + STAMP + r"\s+)?NEW wrapper((?:\s+\S+)*)")
 TAB_VALUE = re.compile(r"[0-9A-Za-z]+")
 PID_VALUE = re.compile(r"[1-9]\d*")
@@ -218,7 +218,7 @@ def read_receipts(directory):
                 )
             elif ARMED.fullmatch(line):
                 armed = read_armed(ARMED.fullmatch(line), path.name)
-            elif CONTROL.fullmatch(line):
+            elif CONTROL.search(line):
                 armed = None
     return receipts
 
@@ -248,14 +248,14 @@ def receipt_fault(receipt, wrapper, opened, target, taken_pids):
     return None
 
 
-def dispose(wrapper, snapshot, receipts, dispositions, target, window, shared_pids):
-    """One starting wrapper at the cutoff: (state, time, detail, replacement PID)."""
+def dispose(wrapper, snapshot, receipts, dispositions, target, window, shared_pids, current):
+    """One starting wrapper at the cutoff: (state, time, detail)."""
     opened, cutoff = window
     taken_pids = shared_pids | {row["pid"] for row in snapshot["wrappers"]}
     if wrapper["form"] == UNCLASSIFIED:
-        return UNCLASSIFIED, None, "not a wrapper; not counted", None
+        return UNCLASSIFIED, None, "not a wrapper; not counted"
     if wrapper["tab"] == UNKNOWN or wrapper["pid"] is None:
-        return UNKNOWN, None, "tab or PID unknown; no record can match", None
+        return UNKNOWN, None, "tab or PID unknown; no record can match"
     peers = [
         row
         for row in snapshot["wrappers"]
@@ -263,7 +263,7 @@ def dispose(wrapper, snapshot, receipts, dispositions, target, window, shared_pi
     ]
     if len(peers) > 1:
         detail = f"tab has {len(peers)} starting wrappers; no record can name one"
-        return "conflict", None, detail, None
+        return "conflict", None, detail
     closing, faults = [], []
     if wrapper["version"] == target:
         at_start = (snapshot["captured_at"], 0, "on-target-at-start", "starting snapshot", None)
@@ -289,14 +289,20 @@ def dispose(wrapper, snapshot, receipts, dispositions, target, window, shared_pi
             faults.append(("conflict", "retirement is older than the starting snapshot"))
         else:
             closing.append((record["at"], 2, record["state"], record["detail"], None))
-    if closing:
-        moment, _, state, detail, new_pid = min(closing, key=lambda record: record[:2])
-        return state, moment, detail, new_pid
+    # The earliest record that a later census does not contradict closes the tab.
+    for moment, _, state, detail, new_pid in sorted(closing, key=lambda record: record[:2]):
+        fault = None
+        if state in ("rolled", "retired"):
+            fault = census_fault(wrapper, moment, new_pid, current, target)
+        if not fault:
+            return state, moment, detail
+        taken = show_time(current["captured_at"])
+        faults.append(("conflict", f"{fault} in the census of {taken}; {detail}"))
     for state in ("conflict", "missing"):
         details = [detail for kind, detail in faults if kind == state]
         if details:
-            return state, None, "; ".join(details), None
-    return "missing", None, f"no {target} receipt, exemption or retirement", None
+            return state, None, "; ".join(details)
+    return "missing", None, f"no {target} receipt, exemption or retirement"
 
 
 def census_fault(wrapper, moment, new_pid, current, target):
@@ -346,7 +352,11 @@ def check(args):
         if not (bound and in_window and receipt["pid"] is not None):
             continue
         # A receipt for a starting tab owns its PID only when it fits that tab.
-        named = [row for row in start["wrappers"] if row["tab"] in receipt["tabs"]]
+        named = [
+            row
+            for row in start["wrappers"]
+            if row["tab"] in receipt["tabs"] and row["form"] != UNCLASSIFIED
+        ]
         fits = [receipt_fault(receipt, row, opened, target, set()) is None for row in named]
         armed_at = receipt["armed"]["at"]
         in_order = armed_at is None or armed_at <= receipt["at"]
@@ -356,16 +366,9 @@ def check(args):
 
     rows = []
     for wrapper in start["wrappers"]:
-        state, moment, detail, new_pid = dispose(
-            wrapper, start, receipts, dispositions, target, (opened, cutoff), shared_pids
+        state, moment, detail = dispose(
+            wrapper, start, receipts, dispositions, target, (opened, cutoff), shared_pids, current
         )
-        fault = None
-        if state in ("rolled", "retired"):
-            fault = census_fault(wrapper, moment, new_pid, current, target)
-        if fault:
-            taken = show_time(current["captured_at"])
-            state, moment = "conflict", None
-            detail = f"{fault} in the census of {taken}; {detail}"
         rows.append((wrapper, state, moment, detail))
 
     def order(row):
@@ -553,7 +556,9 @@ def snapshot(args):
     captured = show_time(datetime.now(timezone.utc))
     try:
         found = subprocess.run(
-            ["pgrep", "-x", "claudectl"], stdout=subprocess.PIPE,
+            # The macOS pgrep leaves out its own ancestors unless it gets -a.
+            ["pgrep"] + (["-a"] if sys.platform == "darwin" else []) + ["-x", "claudectl"],
+            stdout=subprocess.PIPE,
             universal_newlines=True, timeout=30, check=False,
         )
     except (OSError, subprocess.SubprocessError) as error:

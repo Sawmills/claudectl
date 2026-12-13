@@ -495,9 +495,9 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertIn("host", result.stderr)
 
-    def t1014_log(self, armed, row):
+    def t1014_log(self, *rows):
         (self.inputs / "receipts/roll160-t1014-20261212.log").write_text(
-            armed + "\n" + row + "\n"
+            "".join(row + "\n" for row in rows)
         )
 
     def test_a_malformed_armed_row_binds_nothing(self):
@@ -517,6 +517,8 @@ class CheckTests(unittest.TestCase):
             "ARMED tab=t1014 old=73012 ver=0.1.59\n2026-12-12T10:14:00.1234567Z STOP deadline",
             "ARMED tab=t1014 old=73012 ver=0.1.59\n"
             "2026-12-12T10:13:36.1234567Z ARMED tab=t1014 old=99999 ver=0.1.59",
+            "ARMED tab=t1014 old=73012 ver=0.1.59\n"
+            "2026-12-12 10:13:36Z ARMED tab=t1014 old=99999 ver=0.1.59",
         ):
             with self.subTest(armed=armed):
                 self.t1014_log(
@@ -580,6 +582,40 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.row(result, "t1014")[5], "rolled")
 
+    def test_a_receipt_beside_a_command_that_is_not_a_wrapper_takes_its_pid(self):
+        start = json.loads((self.inputs / "start.json").read_text())
+        start["wrappers"].append(
+            {"tab": "t10zz", "pid": 500, "form": "unclassified", "version": "0.1.59"}
+        )
+        (self.inputs / "start.json").write_text(json.dumps(start))
+        (self.inputs / "receipts/roll160-t10zz-20261212.log").write_text(
+            "ARMED tab=t10zz old=600 ver=0.1.59\n"
+            "2026-12-12T09:00:00Z NEW wrapper pid=23550 ver=0.1.60\n"
+        )
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(self.row(result, "t1014")[5], "conflict")
+        self.assertEqual(result.returncode, 1)
+
+    def test_a_retry_after_a_contradicted_receipt_closes_the_tab(self):
+        self.t1014_log(
+            "ARMED tab=t1014 old=73012 ver=0.1.59",
+            "2026-12-12T08:00:00Z NEW wrapper pid=111 ver=0.1.60",
+            "ARMED tab=t1014 old=73012 ver=0.1.59",
+            "2026-12-12T10:14:20Z NEW wrapper pid=23550 ver=0.1.60",
+        )
+
+        def change(later):
+            later["captured_at"] = "2026-12-12T09:00:00Z"
+            later["wrappers"] = [
+                {"tab": "t1014", "pid": 73012, "form": "server run", "version": "0.1.59"}
+            ]
+
+        result = self.check("2026-12-12T10:14:20Z", *self.later_census(change))
+
+        self.assertEqual(self.row(result, "t1014")[5:7], ["rolled", "2026-12-12T10:14:20Z"])
+
     def test_a_starting_pid_seen_later_in_an_unknown_tab_is_a_conflict(self):
         def change(later):
             later["wrappers"].append(
@@ -633,7 +669,8 @@ def finish(text, code=0):
     sys.stdout.write(text)
     sys.exit(code)
 if name == "pgrep":
-    assert args == ["-x", "claudectl"], args
+    # The macOS pgrep leaves out its own ancestors unless it gets -a.
+    assert args == (["-a"] if sys.platform == "darwin" else []) + ["-x", "claudectl"], args
     finish("".join(pid + "\n" for pid in host["commands"]))
 if name == "ps" and args == ["-axo", "pid=,ppid="]:
     finish("".join("%7s %5s\n" % pair for pair in sorted(host["parents"].items())))
