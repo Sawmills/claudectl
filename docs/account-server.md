@@ -305,7 +305,7 @@ Claude status to the foreground native terminal.
 The monitor checks each session every five seconds. Ordinary deferrals warn five minutes
 before expiry. Expiry follows renewal; only that session's own authentication failure
 starts auth recovery. Both wait for workload admission until their configured maximum
-wait. Renewal and failover honor the post-cron cooldown. A failed hook or unreadable event
+wait. Renewal and usage-limit failover honor the post-cron cooldown. A failed hook or unreadable event
 log keeps ordinary admission closed; monitoring continues so the known session can still
 recover after its deadline. A missing session
 ID emits one failed-recovery notice until evidence changes.
@@ -428,7 +428,7 @@ Set `CLAUDECTL_RESTART_MAX_WAIT_SECS` on the wrapper to change that maximum. Rep
 failures and new prompts do not reset it. After the deadline, ordinary workload checks
 can be overridden; explicit production holds remain a veto until hold end.
 
-Renewal and failover, including forced renewal and weekly-limit failover, also wait
+Renewal and usage-limit failover, including forced renewal and weekly-limit failover, also wait
 at least two minutes after the current session's latest observed cron fire. Set
 `CLAUDECTL_RESTART_CRON_COOLDOWN_SECS` to change this cooldown. A new fire extends it,
 even past the forced-restart deadline. The gate reads `schedule_wakeup`, `loop_wakeup`
@@ -457,7 +457,8 @@ reads and the final signal checks.
 A lost login also moves a session when failover is on. All of these must hold: the held
 token expired or the session reported an authentication failure, the token endpoint
 answers `account_unavailable_or_login_required`, and the account list or usage confirms
-that the account is not ready. The move then skips the quiet window and post-cron
+that the account is not ready. One retry interval (30 seconds) must pass, and the token
+endpoint must then give the same answer again. The move skips the quiet window and post-cron
 cooldown. Running turns, background tasks, production markers, pending hooks, exit intent
 and explicit holds still block it, and it has no forced deadline. Timeouts, lost
 connections and other server errors keep the same-account retry. When no account has
@@ -504,7 +505,7 @@ digits, `:`, `_`, `-`, and internal `/` or `.` qualifiers; other internal punctu
 Unicode makes an ID unusable. Supplied IDs that cannot identify a lane report unknown
 evidence. A standalone session with neither ID and no goal file skips lane outboxes. An open marker defers admission even when Claude has no local task-output child. Missing or unreadable marker evidence is reported as
 `evidence_unknown` and keeps admission closed. Restoring clear workload evidence starts a
-new admission check. Renewal and ordinary failover also start a new quiet window. It does
+new admission check. Renewal and five-hour-limit failover also start a new quiet window. It does
 not provide input-admission proof. Explicit holds remain the preferred production boundary.
 
 Marker history is tracked independently in each source. The ticket and full step label

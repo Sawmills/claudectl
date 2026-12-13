@@ -141,6 +141,8 @@ async fn token(State(shared): State<Shared>, Json(body): Json<Value>) -> (Status
             && (!fake.acquire_only || body["previous_revision"].is_string())
         {
             fake.work_failures += 1;
+            // A failed refresh leaves the account not ready: later observations fail too.
+            fake.acquire_only = false;
             if fake.recover_after == Some(fake.work_failures) {
                 fake.work_error = None;
                 fake.login_required = false;
@@ -662,7 +664,9 @@ impl Env {
             command.env("FAKE_FAIL_RESUME", "1");
         }
         if let Some(event) = &self.turn_end {
-            command.env("FAKE_TURN_END", event.to_string());
+            command
+                .env("FAKE_TURN_END", event.to_string())
+                .env("HERDR_TAB_ID", "login-test-tab");
         }
         if self.start_only {
             command.env("FAKE_START_ONLY", "1");
@@ -1286,9 +1290,27 @@ fn a_rejected_token_whose_account_needs_login_moves_the_session() {
     for acquire_only in [false, true] {
         let env = Env::login_lost();
         env.fake.lock().unwrap().acquire_only = acquire_only;
+        if acquire_only {
+            let card = env.home.path().join("Code/.fleet/login-test");
+            private_write(
+                &card.join("operator.md"),
+                "operator_tab: login-test-tab\ncron_prompts: check.txt */5 * * * *\n",
+            );
+            private_write(&card.join("check.txt"), "Check the owned lanes.");
+        }
         let output = env.run(&["run", "work", "--failover"], "5");
         assert_moved_for_login(&env, &output);
         assert_eq!(env.records().len(), 1);
+        // With saved crons the resumed session restores them; otherwise it only continues.
+        let runs = env.runs();
+        let prompt = runs[1]["args"].as_array().unwrap().last().unwrap();
+        let prompt = prompt.as_str().unwrap();
+        assert!(
+            prompt.contains("Continue the previous request."),
+            "{prompt}"
+        );
+        assert_eq!(prompt.contains("claudectl cron recovery"), acquire_only);
+        assert_eq!(prompt.contains("schedule: */5 * * * *"), acquire_only);
     }
 }
 

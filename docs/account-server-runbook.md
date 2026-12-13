@@ -122,12 +122,13 @@ machine holds a retired grant: run `claude auth logout` there; claudectl never d
 
 7. **Verify renewal and failover:** use isolated fixtures. A new revision must not start
    a restart deadline while the held token has more than five minutes left.
-   Eligible near-expiry renewal retains quiet admission. Account failover still requires
-   ten continuous minutes of observed quiet.
+   Eligible near-expiry renewal retains quiet admission. Usage-limit failover still requires
+   ten continuous minutes of observed quiet. Failover from an account that needs a login
+   skips quiet timing and the post-fire cron cooldown.
    Only a session's own authentication failure starts auth recovery. It skips quiet timing
    and the post-fire cron cooldown. Running turns can defer it up to
    `CLAUDECTL_RESTART_MAX_WAIT_SECS` (600 seconds by default). An earlier pending
-   renewal keeps its deadline. Renewal and failover honor the post-fire cron cooldown (120 seconds by default,
+   renewal keeps its deadline. Renewal and usage-limit failover honor the post-fire cron cooldown (120 seconds by default,
    `CLAUDECTL_RESTART_CRON_COOLDOWN_SECS`). Explicit holds and unknown SessionEnd intent
    veto every restart. Replacement-token observations and account selection stay unchanged.
    Exercise hooks that wait for input or a lock. Verify
