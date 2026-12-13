@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "host": "mac-mini",
+  "captured_at": "2026-12-12T07:00:41Z",
+  "source": "Reconstructed for FLT-2520 from the Guide ARMED rows and the claudectl-op card. The form of t39s is not recorded.",
+  "wrappers": [
+    { "tab": "t73q", "pid": 88716, "form": "run", "version": "0.1.59" },
+    { "tab": "t1g9", "pid": 96539, "form": "run", "version": "0.1.59" },
+    { "tab": "t1mf", "pid": 18424, "form": "server run", "version": "0.1.59" },
+    { "tab": "t1hd", "pid": 31277, "form": "run", "version": "0.1.59" },
+    { "tab": "t1cf", "pid": 40743, "form": "run", "version": "0.1.59" },
+    { "tab": "t1mm", "pid": 75741, "form": "run", "version": "0.1.59" },
+    { "tab": "t704", "pid": 54792, "form": "run", "version": "0.1.59" },
+    { "tab": "t1014", "pid": 73012, "form": "server run", "version": "0.1.59" },
+    { "tab": "t39s", "pid": 11934, "form": "unknown", "version": "0.1.58" }
+  ]
+}

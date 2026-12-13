@@ -1,0 +1,122 @@
+# Release census
+
+`scripts/release_census.py` shows which starting tabs reached a claudectl
+release and when. It only reads. It does not roll, stop or start a wrapper.
+
+Terms:
+
+- **Starting tab**: a terminal tab that had a claudectl wrapper when the release
+  started. A wrapper is a `claudectl run` or `claudectl server run` process.
+- **Receipt**: a dated roll-log record that binds a tab and its starting PID to
+  a new PID that loaded the target version.
+- **Later arrival**: a tab that is in a later census but not in the starting
+  snapshot. It has its own count and never closes a roll.
+
+## 1. Capture the starting snapshot
+
+Run this on the host when the release starts, before the first roll:
+
+```sh
+scripts/release_census.py snapshot --host mac-mini > start.json
+```
+
+Each row has the tab, the PID, the wrapper form and the loaded version. The
+version comes from the process image (the Homebrew Cellar path on macOS,
+`/proc/<pid>/exe --version` on Linux), not from the binary on disk. The tab is
+the one `hc` terminal whose root process is the wrapper or its ancestor.
+
+A field that cannot be read is `unknown`. A wrapper below two tabs, or below
+none, has the tab `unknown`. Other claudectl commands have the form
+`unclassified`; they stay visible but are not counted.
+
+## 2. Check the roll
+
+```sh
+scripts/release_census.py check \
+  --start start.json \
+  --receipts <directory of roll logs> \
+  --dispositions dispositions.json \
+  --target 0.1.60 \
+  --since 2026-12-12T07:00:41Z \
+  --cutoff 2026-12-12T10:14:20Z \
+  --current later.json
+```
+
+- `--since` is the release start, such as the tag push. `--cutoff` is the time
+  of the report. Records after the cutoff are ignored. All times are UTC.
+- `--dispositions` and `--current` are optional. `--current` is a later
+  snapshot. It gives the later arrivals.
+- The same input files and cutoff always give the same output.
+
+The check prints one row for each starting tab:
+
+| Disposition          | Meaning                                                         |
+| -------------------- | --------------------------------------------------------------- |
+| `rolled`             | The tab has its own receipt for the target version.             |
+| `on-target-at-start` | The starting wrapper had already loaded the target version.     |
+| `exempt`             | An owner exemption names this tab and PID.                      |
+| `retired`            | A recorded retirement names this tab and PID.                   |
+| `missing`            | No dated record closes the tab.                                 |
+| `conflict`           | A record names the tab with a different identity.               |
+| `unknown`            | The snapshot has no certain tab or PID, so no record can match. |
+
+`missing`, `conflict` and `unknown` leave the roll `OPEN` (exit status 1). The
+roll is `COMPLETE` (exit status 0) only when no starting tab is open. Exit
+status 2 means that an input is unusable. Exempt and retired tabs are not
+eligible tabs. The elapsed time runs from `--since` to the last receipt.
+
+A `conflict` has one of these causes:
+
+- The log name and the `ARMED` row name different tabs.
+- The `ARMED` row binds a PID that is not the starting PID.
+- The `NEW wrapper` row gives no new PID, or a PID that another tab also has.
+- An exemption or retirement names a different PID.
+- A census taken after the receipt still shows the starting PID in the tab.
+
+## Record formats
+
+Roll logs are `*.log` files named `roll<release>-<tab>-<YYYYMMDD>.log`. The check
+reads two kinds of row and ignores the others:
+
+```text
+ARMED tab=t1014 pid=73012
+2026-12-12T10:14:20Z NEW wrapper pid=23550 version=0.1.60
+```
+
+The `NEW wrapper` row must have a UTC time that ends in `Z`. A row without one
+is not a receipt.
+
+Exemptions and retirements:
+
+```json
+{
+  "schema": 1,
+  "dispositions": [
+    {
+      "tab": "t39s",
+      "pid": 11934,
+      "kind": "exemption",
+      "at": "2026-12-12T07:00:41Z",
+      "owner": "Guide hc:t1mm",
+      "reason": "NO-ROLL exemption on 0.1.58"
+    }
+  ]
+}
+```
+
+`kind` is `exemption` or `retirement`. Each field is required.
+
+## December 12 replay
+
+`tests/fixtures/release-census/20261212-v0.1.60` holds the v0.1.60 roll on the
+Mac mini. Nine tabs started and eight were eligible.
+
+| Cutoff (UTC) | Eligible tabs on 0.1.60 | Result                     |
+| ------------ | ----------------------- | -------------------------- |
+| 08:56:39     | 6 of 8                  | OPEN                       |
+| 10:02:05     | 7 of 8                  | OPEN                       |
+| 10:13:35     | 7 of 8                  | OPEN (t1014 on 0.1.59)     |
+| 10:14:20     | 8 of 8, one exemption   | COMPLETE, elapsed 3h13m39s |
+
+Without the t1014 log the roll stays OPEN, also when later arrivals run 0.1.60.
+`tests/release_census_test.py` runs this replay.

@@ -1,0 +1,417 @@
+"""Drive scripts/release_census.py through its command line."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts/release_census.py"
+FIXTURE = ROOT / "tests/fixtures/release-census/20261212-v0.1.60"
+START = "2026-12-12T07:00:41Z"
+
+
+class CheckTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.inputs = Path(directory.name) / "inputs"
+        shutil.copytree(FIXTURE, self.inputs)
+
+    def check(self, cutoff, *extra):
+        return subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "check",
+                "--start",
+                str(self.inputs / "start.json"),
+                "--receipts",
+                str(self.inputs / "receipts"),
+                "--dispositions",
+                str(self.inputs / "dispositions.json"),
+                "--target",
+                "0.1.60",
+                "--since",
+                START,
+                "--cutoff",
+                cutoff,
+                *extra,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def row(self, result, tab):
+        rows = [line.split() for line in result.stdout.splitlines()]
+        found = [row for row in rows if row and row[0] == tab]
+        self.assertEqual(len(found), 1, result.stdout + result.stderr)
+        return found[0]
+
+    def test_a_missing_receipt_keeps_the_roll_open_despite_newer_tabs(self):
+        (self.inputs / "receipts/roll160-t1014-20261212.log").unlink()
+
+        result = self.check(
+            "2026-12-13T01:14:00Z", "--current", str(self.inputs / "later.json")
+        )
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(
+            self.row(result, "t1014")[:5],
+            ["t1014", "73012", "server", "run", "0.1.59"],
+        )
+        self.assertEqual(self.row(result, "t1014")[5], "missing")
+        self.assertIn("eligible starting tabs on 0.1.60: 7 of 8\n", result.stdout)
+        self.assertIn("later arrivals: 3 (3 on 0.1.60)", result.stdout)
+        self.assertIn("result: OPEN\n", result.stdout)
+
+    def test_the_replay_follows_the_recorded_counts_to_completion(self):
+        counts = {}
+        for clock in ("08:56:39", "10:02:05", "10:13:35", "10:14:20"):
+            result = self.check("2026-12-12T" + clock + "Z")
+            summary = [
+                line for line in result.stdout.splitlines() if line.startswith("eligible")
+            ]
+            counts[clock] = (result.returncode, summary)
+
+        self.assertEqual(
+            counts,
+            {
+                "08:56:39": (1, ["eligible starting tabs on 0.1.60: 6 of 8"]),
+                "10:02:05": (1, ["eligible starting tabs on 0.1.60: 7 of 8"]),
+                "10:13:35": (1, ["eligible starting tabs on 0.1.60: 7 of 8"]),
+                "10:14:20": (0, ["eligible starting tabs on 0.1.60: 8 of 8"]),
+            },
+        )
+        self.assertEqual(
+            self.row(self.check("2026-12-12T10:13:35Z"), "t1014")[4:6],
+            ["0.1.59", "missing"],
+        )
+
+    def test_the_complete_roll_lists_each_tab_in_receipt_order(self):
+        result = self.check("2026-12-12T10:14:20Z")
+
+        lines = result.stdout.splitlines()
+        self.assertEqual(
+            [line.split()[0] for line in lines[3:12]],
+            ["t73q", "t1g9", "t1mf", "t1hd", "t1cf", "t1mm", "t704", "t1014", "t39s"],
+        )
+        self.assertEqual(
+            self.row(result, "t1014")[:9],
+            ["t1014", "73012", "server", "run", "0.1.59", "rolled",
+             "2026-12-12T10:14:20Z", "new", "PID"],
+        )
+        self.assertEqual(self.row(result, "t1014")[9], "23550")
+        self.assertEqual(self.row(result, "t39s")[4], "exempt")
+        self.assertEqual(
+            lines[12:],
+            [
+                "eligible starting tabs on 0.1.60: 8 of 8",
+                "exemptions: 1",
+                "retirements: 0",
+                "open: 0",
+                "elapsed: 3h13m39s",
+                "result: COMPLETE",
+            ],
+        )
+
+    def test_the_same_inputs_and_cutoff_give_the_same_output(self):
+        current = ("--current", str(self.inputs / "later.json"))
+        first = self.check("2026-12-12T10:02:05Z", *current)
+        second = self.check("2026-12-12T10:02:05Z", *current)
+
+        self.assertEqual(
+            (first.returncode, first.stdout), (second.returncode, second.stdout)
+        )
+        self.assertIn("result: OPEN\n", first.stdout)
+
+    def test_a_receipt_bound_to_another_pid_is_a_conflict(self):
+        log = self.inputs / "receipts/roll160-t1014-20261212.log"
+        log.write_text(log.read_text().replace("pid=73012", "pid=73013"))
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.row(result, "t1014")[5], "conflict")
+        self.assertIn("ARMED row binds PID 73013", result.stdout)
+        self.assertIn("result: OPEN\n", result.stdout)
+
+    def test_a_log_named_for_another_tab_is_a_conflict(self):
+        receipts = self.inputs / "receipts"
+        (receipts / "roll160-t1014-20261212.log").rename(
+            receipts / "roll160-t704b-20261212.log"
+        )
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(self.row(result, "t1014")[5], "conflict")
+        self.assertEqual(result.returncode, 1)
+
+    def test_a_receipt_for_another_version_does_not_close_the_tab(self):
+        log = self.inputs / "receipts/roll160-t1014-20261212.log"
+        log.write_text(log.read_text().replace("version=0.1.60", "version=0.1.59"))
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(self.row(result, "t1014")[5], "missing")
+        self.assertIn("NEW wrapper row loaded 0.1.59", result.stdout)
+        self.assertEqual(result.returncode, 1)
+
+    def test_a_tab_without_its_exemption_is_open(self):
+        (self.inputs / "dispositions.json").write_text(
+            json.dumps({"schema": 1, "dispositions": []})
+        )
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(self.row(result, "t39s")[4], "missing")
+        self.assertIn("eligible starting tabs on 0.1.60: 8 of 9\n", result.stdout)
+        self.assertEqual(result.returncode, 1)
+
+    def test_an_exemption_for_another_pid_is_a_conflict(self):
+        path = self.inputs / "dispositions.json"
+        path.write_text(path.read_text().replace("11934", "11935"))
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(self.row(result, "t39s")[4], "conflict")
+        self.assertEqual(result.returncode, 1)
+
+    def test_a_recorded_retirement_closes_a_tab_without_a_receipt(self):
+        (self.inputs / "receipts/roll160-t1014-20261212.log").unlink()
+        path = self.inputs / "dispositions.json"
+        records = json.loads(path.read_text())
+        records["dispositions"].append(
+            {
+                "tab": "t1014",
+                "pid": 73012,
+                "kind": "retirement",
+                "at": "2026-12-12T10:10:00Z",
+                "owner": "Guide hc:t1mm",
+                "reason": "terminal removed",
+            }
+        )
+        path.write_text(json.dumps(records))
+
+        early = self.check("2026-12-12T10:09:59Z")
+        late = self.check("2026-12-12T10:10:00Z")
+
+        self.assertEqual(self.row(early, "t1014")[5], "missing")
+        self.assertEqual(self.row(late, "t1014")[5], "retired")
+        self.assertIn("eligible starting tabs on 0.1.60: 7 of 7\n", late.stdout)
+        self.assertIn("retirements: 1\n", late.stdout)
+        self.assertIn("elapsed: 3h01m17s\n", late.stdout)
+        self.assertEqual(late.returncode, 0)
+
+    def test_an_unknown_tab_in_the_starting_snapshot_is_open(self):
+        path = self.inputs / "start.json"
+        path.write_text(path.read_text().replace('"t1014"', '"unknown"'))
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(self.row(result, "unknown")[5], "unknown")
+        self.assertIn("eligible starting tabs on 0.1.60: 7 of 8\n", result.stdout)
+        self.assertEqual(result.returncode, 1)
+
+    def test_a_starting_pid_seen_after_its_receipt_is_a_conflict(self):
+        path = self.inputs / "later.json"
+        path.write_text(
+            path.read_text().replace('"pid": 23550', '"pid": 73012')
+        )
+
+        result = self.check("2026-12-12T10:14:20Z", "--current", str(path))
+
+        self.assertEqual(self.row(result, "t1014")[5], "conflict")
+        self.assertEqual(result.returncode, 1)
+
+    def test_unusable_input_is_an_error_not_a_result(self):
+        (self.inputs / "start.json").write_text("{}")
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("schema 1", result.stderr)
+
+
+TOOL = r'''#!/usr/bin/env python3
+import json, os, sys
+host = json.load(open(os.environ["CENSUS_HOST"]))
+name, args = os.path.basename(sys.argv[0]), sys.argv[1:]
+def finish(text, code=0):
+    sys.stdout.write(text)
+    sys.exit(code)
+if name == "pgrep":
+    assert args == ["-x", "claudectl"], args
+    finish("".join(pid + "\n" for pid in host["commands"]))
+if name == "ps" and args == ["-axo", "pid=,ppid="]:
+    finish("".join("%7s %5s\n" % pair for pair in sorted(host["parents"].items())))
+if name == "ps":
+    assert args[0] == "-p" and args[2:] == ["-o", "command="], args
+    command = host["commands"].get(args[1])
+    finish(command + "\n" if command else "", 0 if command else 1)
+if name == "lsof":
+    assert args[:2] == ["-a", "-p"] and args[3:] == ["-d", "txt", "-Fn"], args
+    image = host["images"].get(args[2])
+    if image is None:
+        finish("", 1)
+    finish("p%s\nftxt\nn%s\nftxt\nn/usr/lib/dyld\n" % (args[2], image))
+if name == "hc" and args == ["ls", "--json"]:
+    finish(json.dumps({"terminals": [{"address": tab} for tab in sorted(host["tabs"])]}))
+if name == "hc":
+    assert args[0] == "get" and args[2:] == ["--json"], args
+    finish(json.dumps({"address": args[1], "pid": host["tabs"][args[1]]}))
+raise AssertionError((name, args))
+'''
+CELLAR = "/opt/homebrew/Cellar/claudectl/%s/bin/claudectl"
+MAC = {
+    "commands": {
+        "88716": "claudectl run amir4 -- --model claude-opus-5-5",
+        "73012": "claudectl server run amir5",
+        "11934": "/opt/homebrew/bin/claudectl run amir3",
+        "4242": "claudectl status --json",
+        "5555": "",
+        "6666": "claudectl run amir4",
+    },
+    "parents": {
+        "88716": "500", "500": "1",
+        "73012": "1",
+        "11934": "777", "777": "1",
+        "4242": "88716",
+        "5555": "1",
+        "6666": "601", "601": "600", "600": "1",
+    },
+    "images": {
+        "88716": CELLAR % "0.1.59",
+        "73012": CELLAR % "0.1.59",
+        "4242": CELLAR % "0.1.60",
+        "6666": CELLAR % "0.1.60_1",
+    },
+    "tabs": {"t73q": 500, "t1014": 73012, "t600": 600, "t601": 601},
+}
+
+
+class SnapshotTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.tools = self.root / "bin"
+        self.tools.mkdir()
+        (self.root / "proc").mkdir()
+        for name in ("pgrep", "ps", "lsof", "hc"):
+            self.install(name, TOOL)
+
+    def install(self, name, text):
+        tool = self.tools / name
+        tool.write_text(text)
+        tool.chmod(0o755)
+
+    def snapshot(self, host):
+        (self.root / "host.json").write_text(json.dumps(host))
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "snapshot", "--host", "mac-mini",
+             "--proc-root", str(self.root / "proc")],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=dict(
+                os.environ,
+                PATH=str(self.tools) + os.pathsep + os.environ["PATH"],
+                CENSUS_HOST=str(self.root / "host.json"),
+            ),
+        )
+
+    def wrappers(self, result):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return {row["pid"]: row for row in json.loads(result.stdout)["wrappers"]}
+
+    def test_a_snapshot_names_tab_form_and_loaded_version(self):
+        result = self.snapshot(MAC)
+
+        value = json.loads(result.stdout)
+        self.assertEqual((value["schema"], value["host"]), (1, "mac-mini"))
+        self.assertRegex(value["captured_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertEqual(
+            self.wrappers(result),
+            {
+                # A wrapper below its tab's root process.
+                88716: {"tab": "t73q", "pid": 88716, "form": "run", "version": "0.1.59"},
+                # A server-run wrapper that is its tab's root process.
+                73012: {"tab": "t1014", "pid": 73012, "form": "server run", "version": "0.1.59"},
+                # No readable image and no tab above it.
+                11934: {"tab": "unknown", "pid": 11934, "form": "run", "version": "unknown"},
+                # Another claudectl command in a tab.
+                4242: {"tab": "t73q", "pid": 4242, "form": "unclassified", "version": "0.1.60"},
+                # A process that ended before its command was read.
+                5555: {"tab": "unknown", "pid": 5555, "form": "unknown", "version": "unknown"},
+                # Two tabs above one wrapper.
+                6666: {"tab": "unknown", "pid": 6666, "form": "run", "version": "0.1.60"},
+            },
+        )
+
+    def test_a_snapshot_is_valid_input_for_the_check(self):
+        start = self.root / "start.json"
+        start.write_text(self.snapshot(MAC).stdout)
+        (self.root / "receipts").mkdir()
+        captured = json.loads(start.read_text())["captured_at"]
+
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "check", "--start", str(start),
+             "--receipts", str(self.root / "receipts"), "--target", "0.1.60",
+             "--since", captured, "--cutoff", captured],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        # The wrapper on 0.1.60 has no certain tab, so it stays open.
+        self.assertIn("eligible starting tabs on 0.1.60: 0 of 5\n", result.stdout)
+        self.assertIn("open: 5\n", result.stdout)
+        self.assertIn("unclassified processes: 1\n", result.stdout)
+
+    def test_without_the_terminal_list_each_tab_is_unknown(self):
+        self.install("hc", "#!/bin/sh\nexit 1\n")
+
+        result = self.snapshot(MAC)
+
+        self.assertEqual(
+            {row["tab"] for row in self.wrappers(result).values()}, {"unknown"}
+        )
+        self.assertIn("hc", result.stderr)
+
+    def test_linux_reads_the_version_from_the_process_image(self):
+        image = self.root / "proc/935885/exe"
+        image.parent.mkdir()
+        image.write_text("#!/bin/sh\necho 'claudectl 0.1.60'\n")
+        image.chmod(0o755)
+        host = {
+            "commands": {"935885": "claudectl run amir4"},
+            "parents": {"935885": "3682"},
+            "images": {},
+            "tabs": {"t19w3": 935885},
+        }
+
+        self.assertEqual(
+            self.wrappers(self.snapshot(host)),
+            {935885: {"tab": "t19w3", "pid": 935885, "form": "run", "version": "0.1.60"}},
+        )
+
+    def test_a_failed_process_listing_is_an_error(self):
+        self.install("pgrep", "#!/bin/sh\nexit 3\n")
+
+        result = self.snapshot(MAC)
+
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+
+
+if __name__ == "__main__":
+    unittest.main()

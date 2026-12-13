@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "host": "mac-mini",
+  "captured_at": "2026-12-13T01:14:00Z",
+  "source": "claudectl-op card, running_wrappers_mac_mini at 2026-12-13T01:14Z. The card names the form of t1014 only.",
+  "wrappers": [
+    { "tab": "t1hd", "pid": 10146, "form": "unknown", "version": "0.1.60" },
+    { "tab": "t704", "pid": 23101, "form": "unknown", "version": "0.1.60" },
+    { "tab": "t1014", "pid": 23550, "form": "server run", "version": "0.1.60" },
+    { "tab": "t1mm", "pid": 26348, "form": "unknown", "version": "0.1.60" },
+    { "tab": "t73q", "pid": 33125, "form": "unknown", "version": "0.1.60" },
+    { "tab": "t10mj", "pid": 65236, "form": "unknown", "version": "0.1.60" },
+    { "tab": "t1g9", "pid": 71322, "form": "unknown", "version": "0.1.60" },
+    { "tab": "t10kk", "pid": 75252, "form": "unknown", "version": "0.1.60" },
+    { "tab": "t1cf", "pid": 76757, "form": "unknown", "version": "0.1.60" },
+    { "tab": "t1mf", "pid": 83995, "form": "unknown", "version": "0.1.60" },
+    { "tab": "t10mm", "pid": 89060, "form": "unknown", "version": "0.1.60" },
+    { "tab": "t39s", "pid": 98194, "form": "unknown", "version": "0.1.60" }
+  ]
+}
