@@ -571,8 +571,6 @@ def owning_tab(pid, parents, roots):
 
 
 def snapshot(args):
-    # The time of the PID list. A roll after it belongs to a later census.
-    captured = show_time(datetime.now(timezone.utc))
     try:
         found = subprocess.run(
             # The macOS pgrep leaves out its own ancestors unless it gets -a.
@@ -584,6 +582,11 @@ def snapshot(args):
         raise InputError(f"pgrep: {error}") from error
     if found.returncode not in (0, 1):
         raise InputError(f"pgrep exited {found.returncode}")
+    # The time of the PID list: the moment pgrep returned it. A wrapper that
+    # started while pgrep ran can be in the list, so an earlier time could put
+    # a later arrival in the starting snapshot. A roll after it belongs to a
+    # later census.
+    captured = show_time(datetime.now(timezone.utc))
     parents = {}
     for line in (read_command(["ps", "-axo", "pid=,ppid="]) or "").splitlines():
         pair = line.split()

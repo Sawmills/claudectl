@@ -1,5 +1,6 @@
 """Drive scripts/release_census.py through its command line."""
 
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -787,6 +788,24 @@ MAC = {
 }
 
 
+PGREP_THAT_DATES_ITS_EXIT = r'''#!/usr/bin/env python3
+import json, os, sys, time
+from datetime import datetime, timezone
+host = json.load(open(os.environ["CENSUS_HOST"]))
+time.sleep(0.2)
+sys.stdout.write("".join(pid + "\n" for pid in host["commands"]))
+sys.stdout.flush()
+with open(os.environ["CENSUS_HOST"] + ".pgrep-exit", "w") as out:
+    out.write(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
+'''
+
+
+def utc(text):
+    """A census time; it has no fraction or one of up to six digits."""
+    shape = "%Y-%m-%dT%H:%M:%S.%fZ" if "." in text else "%Y-%m-%dT%H:%M:%SZ"
+    return datetime.strptime(text, shape)
+
+
 class SnapshotTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -850,6 +869,18 @@ class SnapshotTests(unittest.TestCase):
                 6666: {"tab": "unknown", "pid": 6666, "form": "run", "version": "0.1.60"},
             },
         )
+
+    def test_the_snapshot_time_is_not_before_the_pid_list(self):
+        # A wrapper that starts while pgrep runs is in the PID list, so the
+        # snapshot time must not come before the end of the listing.
+        self.install("pgrep", PGREP_THAT_DATES_ITS_EXIT)
+
+        result = self.snapshot(MAC)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        captured = utc(json.loads(result.stdout)["captured_at"])
+        listed = utc((self.root / "host.json.pgrep-exit").read_text())
+        self.assertGreaterEqual(captured, listed)
 
     def test_a_snapshot_is_valid_input_for_the_check(self):
         start = self.root / "start.json"
