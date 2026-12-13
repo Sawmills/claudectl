@@ -202,12 +202,14 @@ def read_receipts(directory):
                 words = row.group(2).split()
                 pid = row_field(words, "pid", PID_VALUE)
                 version = row_field(words, "ver", VERSION_VALUE)
-                tabs = {name.group("tab")} | set(row_values(words, "tab"))
+                named = row_values(words, "tab")
+                # A repeated tab= field is never one tab: "" makes the set too large.
+                tabs = {name.group("tab")} | set(named) | ({""} if len(named) > 1 else set())
                 receipts.append(
                     {
                         "source": f"{path.name}:{number}",
                         "tabs": tabs | ({armed["tab"]} if armed else set()),
-                        "armed": armed if armed and armed["old"] else None,
+                        "armed": armed if armed and armed["old"] and armed["version"] else None,
                         "at": parse_time(row.group(1), path.name) if row.group(1) else None,
                         "pid": int(pid.group(0)) if pid else None,
                         "version": version.group(1) if version else None,
@@ -226,14 +228,14 @@ def receipt_fault(receipt, wrapper, opened, target, taken_pids):
         return "conflict", "receipt is older than the release start or the starting snapshot"
     armed = receipt["armed"]
     if armed is None:
-        return "conflict", "no ARMED row binds one tab and one starting PID"
+        return "conflict", "no ARMED row binds one tab, one starting PID and its version"
     if len(receipt["tabs"]) > 1:
         return "conflict", "log name and rows name different tabs"
     if armed["old"] != wrapper["pid"]:
         return "conflict", f"ARMED row binds PID {armed['old']}"
     if armed["at"] is not None and receipt["at"] < armed["at"]:
         return "conflict", "ARMED row is later than the NEW wrapper row"
-    if armed["version"] not in (None, wrapper["version"]) and wrapper["version"] != UNKNOWN:
+    if wrapper["version"] not in (armed["version"], UNKNOWN):
         return "conflict", f"ARMED row names version {armed['version']}"
     if receipt["pid"] is None:
         return "conflict", "NEW wrapper row gives no replacement PID"
@@ -307,7 +309,7 @@ def census_fault(wrapper, moment, new_pid, current, target):
             continue
         if row["tab"] not in (wrapper["tab"], UNKNOWN):
             return f"new PID {new_pid} runs in tab {row['tab']}"
-        if row["tab"] == wrapper["tab"] and row["version"] not in (target, UNKNOWN):
+        if row["version"] not in (target, UNKNOWN):
             return f"new PID {new_pid} runs {row['version']}"
     return None
 
@@ -339,7 +341,10 @@ def check(args):
     owners = {}
     for receipt in receipts:
         in_window = receipt["at"] is not None and opened <= receipt["at"] <= cutoff
-        bound = receipt["armed"] is not None and len(receipt["tabs"]) == 1
+        armed = receipt["armed"]
+        bound = armed is not None and len(receipt["tabs"]) == 1
+        if bound and in_window and armed["at"] is not None:
+            bound = armed["at"] <= receipt["at"]
         if bound and receipt["pid"] is not None and receipt["version"] == target and in_window:
             owners.setdefault(receipt["pid"], set()).update(receipt["tabs"])
     shared_pids = {pid for pid, tabs in owners.items() if len(tabs) > 1}

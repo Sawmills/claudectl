@@ -46,13 +46,12 @@ scripts/release_census.py check \
   --dispositions dispositions.json \
   --target 0.1.60 \
   --since 2026-12-12T07:00:41Z \
-  --cutoff 2026-12-12T10:14:20Z \
-  --current later.json
+  --cutoff 2026-12-12T10:14:20Z
 ```
 
 - `--since` is the release start, such as the tag push. `--cutoff` is the time
   of the report. Records after the cutoff are ignored. All times are UTC.
-- `--dispositions` and `--current` are optional. `--current` is a later
+- `--dispositions` and `--current <snapshot>` are optional. `--current` is a later
   snapshot of the same host, captured after the starting snapshot and at or
   before the cutoff.
   It gives the later arrivals.
@@ -79,14 +78,14 @@ A `conflict` has one of these causes:
 
 - The starting snapshot has two wrappers in the tab. The summary counts that
   tab one time.
-- No `ARMED` row binds one tab and one starting PID.
+- No `ARMED` row binds one tab, one starting PID and its version.
 - The log name, the `ARMED` row or the `NEW wrapper` row name different tabs.
 - The `ARMED` row binds a PID or a version that is not the starting one.
 - The `ARMED` row is later than the `NEW wrapper` row.
 - The receipt is older than the release start or the starting snapshot.
 - The `NEW wrapper` row gives no new PID, a starting PID, or a PID that
   another tab has in a receipt or in a census after the receipt.
-- A census after the receipt shows the new PID in the tab on another version.
+- A census after the receipt shows the new PID on another version.
 - An exemption or retirement names a different PID.
 - A retirement is older than the starting snapshot. An exemption can be older,
   because an owner can exempt a tab before the release.

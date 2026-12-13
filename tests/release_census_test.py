@@ -510,6 +510,8 @@ class CheckTests(unittest.TestCase):
             "ARMED pid=73012 tab=t1014",
             "2026-12-12T10:14:21Z ARMED tab=t1014 old=73012 ver=0.1.59",
             "ARMED tab=t1014 old=73012 ver=0.1.58",
+            "ARMED tab=t1014 old=73012 ver=0.1.58 ver=0.1.57",
+            "ARMED tab=t1014 old=73012",
             "ARMED tab=t1014 old=73012 ver=0.1.59\n2026-12-12T10:14:00Z STOP deadline, no roll",
         ):
             with self.subTest(armed=armed):
@@ -528,6 +530,7 @@ class CheckTests(unittest.TestCase):
             "NEW wrapper pid=23550 ver=0.1.60 seen 2026-12-12T10:14:20Z",
             "2026-12-12T10:14:20Z NEW wrapper pid=23550-old ver=0.1.60",
             "2026-12-12T10:14:20Z NEW wrapper tab=t704 pid=23550 ver=0.1.60",
+            "2026-12-12T10:14:20Z NEW wrapper tab=t1014 tab=t1014 pid=23550 ver=0.1.60",
         ):
             with self.subTest(row=row):
                 self.t1014_log("ARMED tab=t1014 old=73012 ver=0.1.59", row)
@@ -548,15 +551,27 @@ class CheckTests(unittest.TestCase):
                 self.assertEqual(self.row(result, "t1014")[5], "missing")
                 self.assertEqual(result.returncode, 1)
 
-    def test_a_row_without_an_armed_row_does_not_take_a_pid(self):
-        (self.inputs / "receipts/roll160-t10zz-20261212.log").write_text(
-            "2026-12-12T09:00:00Z NEW wrapper pid=23550 ver=0.1.60\n"
-        )
+    def test_a_row_without_a_good_armed_row_does_not_take_a_pid(self):
+        for armed in ("", "2026-12-12T09:00:01Z ARMED tab=t10zz old=600 ver=0.1.59\n"):
+            with self.subTest(armed=armed):
+                (self.inputs / "receipts/roll160-t10zz-20261212.log").write_text(
+                    armed + "2026-12-12T09:00:00Z NEW wrapper pid=23550 ver=0.1.60\n"
+                )
 
-        result = self.check("2026-12-12T10:14:20Z")
+                result = self.check("2026-12-12T10:14:20Z")
 
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.row(result, "t1014")[5], "rolled")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.row(result, "t1014")[5], "rolled")
+
+    def test_a_replacement_on_another_version_in_an_unknown_tab_is_a_conflict(self):
+        def change(later):
+            row = [row for row in later["wrappers"] if row["tab"] == "t1014"]
+            row[0].update(tab="unknown", version="0.1.59")
+
+        result = self.check("2026-12-13T01:14:00Z", *self.later_census(change))
+
+        self.assertEqual(self.row(result, "t1014")[5], "conflict")
+        self.assertEqual(result.returncode, 1)
 
     def test_two_starting_wrappers_in_one_tab_leave_the_tab_open(self):
         start = json.loads((self.inputs / "start.json").read_text())
