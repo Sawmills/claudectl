@@ -29,6 +29,7 @@ UNCLASSIFIED = "unclassified"
 FORMS = ("run", "server run", UNCLASSIFIED, UNKNOWN)
 KINDS = {"exemption": "exempt", "retirement": "retired"}
 OPEN = ("missing", "conflict", UNKNOWN)
+ON_TARGET = ("rolled", "on-target-at-start")
 
 TIME = re.compile(r"\b(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?Z")
 VERSION = re.compile(r"\b(\d+\.\d+\.\d+)\b")
@@ -185,9 +186,11 @@ def read_receipts(directory):
     return receipts
 
 
-def receipt_fault(receipt, wrapper, target, shared):
+def receipt_fault(receipt, wrapper, snapshot, target, shared_pids):
     """Why this receipt does not prove the wrapper's roll, or None when it does."""
     armed = receipt["armed"]
+    if receipt["at"] < snapshot["captured_at"]:
+        return "conflict", "receipt is older than the starting snapshot"
     if len(receipt["tabs"]) > 1:
         return "conflict", "log name and ARMED row name different tabs"
     if armed is None or armed["pid"] is None:
@@ -196,14 +199,14 @@ def receipt_fault(receipt, wrapper, target, shared):
         return "conflict", f"ARMED row binds PID {armed['pid']}"
     if receipt["pid"] is None or receipt["pid"] == wrapper["pid"]:
         return "conflict", "NEW wrapper row gives no replacement PID"
-    if receipt["pid"] in shared:
+    if receipt["pid"] in shared_pids:
         return "conflict", f"new PID {receipt['pid']} also appears for another tab"
     if receipt["version"] != target:
         return "missing", f"NEW wrapper row loaded {receipt['version'] or UNKNOWN}"
     return None
 
 
-def dispose(wrapper, snapshot, receipts, dispositions, target, cutoff, shared):
+def dispose(wrapper, snapshot, receipts, dispositions, target, cutoff, shared_pids):
     """The state of one starting wrapper at the cutoff: (state, time, detail)."""
     if wrapper["form"] == UNCLASSIFIED:
         return UNCLASSIFIED, None, "not a wrapper; not counted"
@@ -218,7 +221,7 @@ def dispose(wrapper, snapshot, receipts, dispositions, target, cutoff, shared):
         if receipt["at"] is None:
             faults.append(("missing", f"NEW wrapper row has no UTC time ({receipt['source']})"))
         elif receipt["at"] <= cutoff:
-            fault = receipt_fault(receipt, wrapper, target, shared)
+            fault = receipt_fault(receipt, wrapper, snapshot, target, shared_pids)
             if fault:
                 faults.append((fault[0], f"{fault[1]} ({receipt['source']})"))
             else:
@@ -243,7 +246,7 @@ def dispose(wrapper, snapshot, receipts, dispositions, target, cutoff, shared):
 
 def still_running(wrapper, moment, current):
     """True when a census taken after the receipt still shows the starting PID."""
-    return current is not None and current["captured_at"] >= moment and any(
+    return current is not None and moment <= current["captured_at"] and any(
         row["tab"] == wrapper["tab"] and row["pid"] == wrapper["pid"]
         for row in current["wrappers"]
     )
@@ -261,17 +264,19 @@ def check(args):
         raise InputError(f"--target: expected a version such as 0.1.60, got {target!r}")
     if cutoff < since or cutoff < start["captured_at"]:
         raise InputError("--cutoff is before --since or before the starting snapshot")
+    if current is not None and cutoff < current["captured_at"]:
+        raise InputError("--current was captured after --cutoff")
 
     owners = {}
     for receipt in receipts:
         if receipt["pid"] is not None and receipt["at"] is not None and receipt["at"] <= cutoff:
             owners.setdefault(receipt["pid"], set()).update(receipt["tabs"])
-    shared = {pid for pid, tabs in owners.items() if len(tabs) > 1}
+    shared_pids = {pid for pid, tabs in owners.items() if len(tabs) > 1}
 
     rows = []
     for wrapper in start["wrappers"]:
         state, moment, detail = dispose(
-            wrapper, start, receipts, dispositions, target, cutoff, shared
+            wrapper, start, receipts, dispositions, target, cutoff, shared_pids
         )
         if state == "rolled" and still_running(wrapper, moment, current):
             taken = show_time(current["captured_at"])
@@ -281,17 +286,22 @@ def check(args):
 
     def order(row):
         wrapper, state, moment, _ = row
-        group = (
-            0
-            if state in ("rolled", "on-target-at-start")
-            else 1 if state in OPEN else 2 if state != UNCLASSIFIED else 3
-        )
+        group = 0 if state in ON_TARGET else 1 if state in OPEN else 2
+        if state == UNCLASSIFIED:
+            group = 3
         return group, moment or cutoff, wrapper["tab"], wrapper["pid"] or 0
 
     rows.sort(key=order)
+    open_count = sum(state in OPEN for _, state, _, _ in rows)
+    print("\n".join(report(rows, start, current, target, since, cutoff)))
+    return 1 if open_count else 0
+
+
+def report(rows, start, current, target, since, cutoff):
+    """The lines of the check output for the ordered rows."""
     counted = [row for row in rows if row[1] != UNCLASSIFIED]
     states = [state for _, state, _, _ in counted]
-    on_target = [row for row in counted if row[1] in ("rolled", "on-target-at-start")]
+    on_target = [row for row in counted if row[1] in ON_TARGET]
     open_count = sum(state in OPEN for state in states)
     eligible = len(counted) - states.count("exempt") - states.count("retired")
 
@@ -344,11 +354,10 @@ def check(args):
     else:
         out.append("elapsed: " + ("open" if open_count else "no receipt"))
     out.append("result: " + ("OPEN" if open_count else "COMPLETE"))
-    print("\n".join(out))
-    return 1 if open_count else 0
+    return out
 
 
-def tool(argv):
+def read_command(argv):
     """Run one read-only host command. None when it cannot run or fails."""
     try:
         done = subprocess.run(
@@ -361,7 +370,7 @@ def tool(argv):
 
 
 def wrapper_form(pid):
-    words = (tool(["ps", "-p", str(pid), "-o", "command="]) or "").split()
+    words = (read_command(["ps", "-p", str(pid), "-o", "command="]) or "").split()
     if not words:
         return UNKNOWN
     if words[1:2] == ["run"]:
@@ -381,10 +390,10 @@ def loaded_version(pid, proc_root):
             cellar = None
         if cellar:
             return cellar.group(1)
-        versions = set(VERSION.findall(tool([str(image), "--version"]) or ""))
+        versions = set(VERSION.findall(read_command([str(image), "--version"]) or ""))
     else:
         lsof = shutil.which("lsof") or "/usr/sbin/lsof"
-        listing = tool([lsof, "-a", "-p", str(pid), "-d", "txt", "-Fn"]) or ""
+        listing = read_command([lsof, "-a", "-p", str(pid), "-d", "txt", "-Fn"]) or ""
         versions = {
             match.group(1)
             for match in (CELLAR.search(line) for line in listing.splitlines())
@@ -396,14 +405,14 @@ def loaded_version(pid, proc_root):
 def tab_roots():
     """Root PID of each live terminal, or None when hc cannot list them."""
     try:
-        listing = json.loads(tool(["hc", "ls", "--json"]) or "")
+        listing = json.loads(read_command(["hc", "ls", "--json"]) or "")
         addresses = [terminal["address"] for terminal in listing["terminals"]]
     except (ValueError, KeyError, TypeError):
         return None
     roots = {}
     for address in addresses:
         try:
-            pid = json.loads(tool(["hc", "get", address, "--json"]) or "")["pid"]
+            pid = json.loads(read_command(["hc", "get", address, "--json"]) or "")["pid"]
         except (ValueError, KeyError, TypeError):
             continue
         if isinstance(pid, int):
@@ -434,7 +443,7 @@ def snapshot(args):
     if found.returncode not in (0, 1):
         raise InputError(f"pgrep exited {found.returncode}")
     parents = {}
-    for line in (tool(["ps", "-axo", "pid=,ppid="]) or "").splitlines():
+    for line in (read_command(["ps", "-axo", "pid=,ppid="]) or "").splitlines():
         pair = line.split()
         if len(pair) == 2 and pair[0].isdigit() and pair[1].isdigit():
             parents[int(pair[0])] = int(pair[1])

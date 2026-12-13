@@ -45,7 +45,7 @@ scripts/release_census.py check \
 - `--since` is the release start, such as the tag push. `--cutoff` is the time
   of the report. Records after the cutoff are ignored. All times are UTC.
 - `--dispositions` and `--current` are optional. `--current` is a later
-  snapshot. It gives the later arrivals.
+  snapshot, captured at or before the cutoff. It gives the later arrivals.
 - The same input files and cutoff always give the same output.
 
 The check prints one row for each starting tab:
@@ -69,6 +69,7 @@ A `conflict` has one of these causes:
 
 - The log name and the `ARMED` row name different tabs.
 - The `ARMED` row binds a PID that is not the starting PID.
+- The receipt is older than the starting snapshot.
 - The `NEW wrapper` row gives no new PID, or a PID that another tab also has.
 - An exemption or retirement names a different PID.
 - A census taken after the receipt still shows the starting PID in the tab.
@@ -118,5 +119,6 @@ Mac mini. Nine tabs started and eight were eligible.
 | 10:13:35     | 7 of 8                  | OPEN (t1014 on 0.1.59)     |
 | 10:14:20     | 8 of 8, one exemption   | COMPLETE, elapsed 3h13m39s |
 
-Without the t1014 log the roll stays OPEN, also when later arrivals run 0.1.60.
+The census of 2026-12-13 at 01:14 UTC adds three later arrivals. With that
+census and cutoff, and without the t1014 log, the roll stays OPEN.
 `tests/release_census_test.py` runs this replay.

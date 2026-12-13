@@ -122,9 +122,10 @@ class CheckTests(unittest.TestCase):
         )
 
     def test_the_same_inputs_and_cutoff_give_the_same_output(self):
+        (self.inputs / "receipts/roll160-t1014-20261212.log").unlink()
         current = ("--current", str(self.inputs / "later.json"))
-        first = self.check("2026-12-12T10:02:05Z", *current)
-        second = self.check("2026-12-12T10:02:05Z", *current)
+        first = self.check("2026-12-13T01:14:00Z", *current)
+        second = self.check("2026-12-13T01:14:00Z", *current)
 
         self.assertEqual(
             (first.returncode, first.stdout), (second.returncode, second.stdout)
@@ -225,10 +226,41 @@ class CheckTests(unittest.TestCase):
             path.read_text().replace('"pid": 23550', '"pid": 73012')
         )
 
-        result = self.check("2026-12-12T10:14:20Z", "--current", str(path))
+        result = self.check("2026-12-13T01:14:00Z", "--current", str(path))
 
         self.assertEqual(self.row(result, "t1014")[5], "conflict")
         self.assertEqual(result.returncode, 1)
+
+    def test_a_receipt_older_than_the_starting_snapshot_is_a_conflict(self):
+        log = self.inputs / "receipts/roll160-t1014-20261212.log"
+        log.write_text(log.read_text().replace("T10:14:20Z", "T07:00:40Z"))
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(self.row(result, "t1014")[5], "conflict")
+        self.assertEqual(result.returncode, 1)
+
+    def test_a_census_from_after_the_cutoff_is_refused(self):
+        result = self.check(
+            "2026-12-12T10:14:20Z", "--current", str(self.inputs / "later.json")
+        )
+
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("--current was captured after --cutoff", result.stderr)
+
+    def test_later_arrivals_are_counted_apart_from_a_complete_roll(self):
+        result = self.check(
+            "2026-12-13T01:14:00Z", "--current", str(self.inputs / "later.json")
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("eligible starting tabs on 0.1.60: 8 of 8\n", result.stdout)
+        self.assertIn(
+            "later arrivals: 3 (3 on 0.1.60) at 2026-12-13T01:14:00Z: t10kk t10mj t10mm\n",
+            result.stdout,
+        )
+        self.assertIn("elapsed: 3h13m39s\n", result.stdout)
 
     def test_unusable_input_is_an_error_not_a_result(self):
         (self.inputs / "start.json").write_text("{}")

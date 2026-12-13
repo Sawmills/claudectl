@@ -284,6 +284,7 @@ Run `claudectl --help` or `claudectl <command> --help` for full usage and flags.
 | [Local Profiles & CLI Reference](docs/cli-reference.md)     | Local profiles, macOS Keychain preflight, `status --json` schema, limit resets, switching  |
 | [Session Settings & Diagnostics](docs/session-settings.md)  | Merged `--settings` rules, supervision hooks, restart diagnostics                          |
 | [Server Operations Runbook](docs/account-server-runbook.md) | Deploying, operating, and troubleshooting `claudectl-server`                               |
+| [Release Census](docs/release-census.md)                    | Read-only check that each starting wrapper tab reached a release                           |
 | [Domain Glossary](GLOSSARY.md)                              | Canonical terminology for accounts, sessions, holds, and usage windows                     |
 
 ---
