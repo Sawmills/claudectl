@@ -483,6 +483,7 @@ pub(super) struct Gate {
     unknown_evidence: bool,
     quiet: Option<ObservedQuiet>,
     weekly_limit: Option<WeeklyLimit>,
+    login_lost: bool,
     terminal: Option<PathBuf>,
     production: ProductionEvidence,
     state: RestartState,
@@ -528,6 +529,7 @@ impl Gate {
             unknown_evidence: false,
             quiet: None,
             weekly_limit: None,
+            login_lost: false,
             terminal: None,
             production: ProductionEvidence::default(),
             state: RestartState::Watching,
@@ -772,6 +774,18 @@ impl Gate {
         });
     }
 
+    pub(super) fn confirm_login_loss(&mut self, lost: bool) {
+        self.login_lost = lost;
+    }
+
+    /// A dead token whose account needs a login cannot do any work here. Quiet timing
+    /// protects nothing; holds and workload vetoes still apply.
+    fn leaves_lost_login(&self, idle: &super::renew::Idle, cause: Cause, expires_at: i64) -> bool {
+        cause == Cause::Failover
+            && self.login_lost
+            && (idle.auth_failed.is_some() || now() >= expires_at)
+    }
+
     fn weekly_limit_matches(&self, idle: &super::renew::Idle, cause: Cause) -> bool {
         cause == Cause::Failover
             && self.weekly_limit.as_ref().is_some_and(|proof| {
@@ -850,7 +864,9 @@ impl Gate {
             .session
             .as_deref()
             .and_then(|session| self.cron_activity.last_fire(&self.directory, session));
-        if cause != Cause::AuthRecovery
+        let skips_quiet =
+            cause == Cause::AuthRecovery || self.leaves_lost_login(idle, cause, held_expires_at);
+        if !skips_quiet
             && !self.cron_cooldown.is_zero()
             && self.last_cron_fire.is_some_and(|at| {
                 now().saturating_sub(at)
@@ -925,8 +941,8 @@ impl Gate {
         let reason = if reason.is_some() {
             self.quiet = None;
             reason
-        } else if cause == Cause::AuthRecovery {
-            // The current session has already reported a rejected credential.
+        } else if skips_quiet {
+            // The held credential was rejected, or it expired and needs a new login.
             None
         } else {
             let input_at = input_at.expect("terminal evidence was checked");
@@ -2167,6 +2183,37 @@ mod tests {
             );
             assert_eq!(gate.forced(Cause::AuthRecovery), None);
         }
+    }
+
+    #[test]
+    fn a_confirmed_login_loss_skips_quiet_and_cron_waits_but_not_workload_vetoes() {
+        let (_home, mut gate, mut idle) = setup();
+        let transcript = gate.directory.join("transcript.jsonl");
+        atomic(
+            &gate.directory.join("model-transcript.json"),
+            &json!({"path":transcript,"session_id":idle.session}),
+        )
+        .unwrap();
+        let fire = json!({"type":"user","sessionId":idle.session,
+            "wakeupSource":"schedule_wakeup","timestamp":chrono::Utc::now().to_rfc3339()});
+        std::fs::write(transcript, format!("{fire}\n")).unwrap();
+        idle.since = Some(now());
+        idle.auth_failed = idle.since;
+        assert!(!gate.check(&idle, Cause::Failover, i64::MAX));
+        gate.confirm_login_loss(true);
+        assert!(gate.check(&idle, Cause::Failover, i64::MAX));
+        assert!(!gate.check(&idle, Cause::Renewal, i64::MAX));
+        // Expiry alone also makes the token dead; a live token keeps the waits.
+        idle.auth_failed = None;
+        assert!(gate.check(&idle, Cause::Failover, now() - 1));
+        assert!(!gate.check(&idle, Cause::Failover, i64::MAX));
+        idle.auth_failed = idle.since;
+        let marker = gate.directory.join("session-end-intent.1");
+        atomic(&marker, &json!({"at":now(),"session_id":idle.session})).unwrap();
+        assert!(!gate.check(&idle, Cause::Failover, i64::MAX));
+        std::fs::remove_file(marker).unwrap();
+        idle.since = None;
+        assert!(!gate.check(&idle, Cause::Failover, i64::MAX));
     }
 
     #[test]

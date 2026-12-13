@@ -6,6 +6,7 @@ use assert_cmd::Command;
 use axum::{
     Json, Router,
     extract::{Query, State},
+    http::StatusCode,
     routing::{get, post},
 };
 use serde_json::{Value, json};
@@ -40,6 +41,17 @@ struct Fake {
     post_start_usage: Option<Value>,
     completed_cron: Option<std::path::PathBuf>,
     target_barrier: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    /// `work` answers token requests after the first grant with this status and error.
+    /// Status 0 drops the connection without a reply.
+    work_error: Option<(u16, &'static str)>,
+    /// Observation still returns the held grant; only a forced refresh fails.
+    acquire_only: bool,
+    /// The account list and usage agree that `work` needs an interactive login.
+    login_required: bool,
+    /// A login on the server ends the errors after this many.
+    recover_after: Option<usize>,
+    work_failures: usize,
+    work_life_ms: Option<i64>,
 }
 type Shared = Arc<Mutex<Fake>>;
 
@@ -48,12 +60,14 @@ fn identity(org: &str) -> Value {
 }
 
 async fn accounts(State(shared): State<Shared>) -> Json<Value> {
-    if let Some(accounts) = &shared.lock().unwrap().start_accounts {
+    let fake = shared.lock().unwrap();
+    if let Some(accounts) = &fake.start_accounts {
         return Json(accounts.clone());
     }
+    let login_required = fake.work_used && fake.login_required;
     Json(json!([
         {"provider": "anthropic", "account_id": WORK, "alias": "work",
-            "identity": identity("org-work"), "available": true},
+            "identity": identity("org-work"), "available": !login_required},
         {"provider": "anthropic", "account_id": SPARE, "alias": "spare",
             "identity": identity("org-spare"), "available": true},
     ]))
@@ -77,6 +91,12 @@ async fn usage(
         && let Some(usage) = &fake.post_start_usage
     {
         return Json(usage.clone());
+    }
+    if id == WORK && fake.work_used && fake.login_required {
+        return Json(
+            json!({"data": null, "observed_at": null, "next_retry_at": 0,
+            "stale": true, "error": "login_required"}),
+        );
     }
     if let Some(data) = fake.start_usage.get(&id) {
         return Json(json!({
@@ -109,12 +129,30 @@ async fn usage(
     }))
 }
 
-async fn token(State(shared): State<Shared>, Json(body): Json<Value>) -> Json<Value> {
+async fn token(State(shared): State<Shared>, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
     let id = body["account_id"].as_str().unwrap_or_default().to_string();
     {
         let mut fake = shared.lock().unwrap();
         fake.token_requests.push(id.clone());
         fake.token_request_bodies.push(body.clone());
+        if id == WORK
+            && fake.work_used
+            && let Some((status, error)) = fake.work_error
+            && (!fake.acquire_only || body["previous_revision"].is_string())
+        {
+            fake.work_failures += 1;
+            // A failed refresh leaves the account not ready: later observations fail too.
+            fake.acquire_only = false;
+            if fake.recover_after == Some(fake.work_failures) {
+                fake.work_error = None;
+                fake.login_required = false;
+                fake.renew_work = true;
+            }
+            drop(fake);
+            assert_ne!(status, 0, "scripted connection loss");
+            let status = StatusCode::from_u16(status).unwrap();
+            return (status, Json(json!({"error": error})));
+        }
     }
     let barrier = if id == SPARE {
         shared.lock().unwrap().target_barrier.clone()
@@ -151,15 +189,20 @@ async fn token(State(shared): State<Shared>, Json(body): Json<Value>) -> Json<Va
     } else {
         (format!("token-{name}"), format!("revision-{name}"), 8)
     };
-    Json(json!({
+    let life_ms = match shared.lock().unwrap().work_life_ms {
+        Some(life_ms) if id == WORK && !renewed => life_ms,
+        _ => hours * 3_600_000,
+    };
+    let grant = json!({
         "provider": "anthropic", "account_id": id, "user_id": "person",
         "identity": identity(org),
         "access_token": token,
-        "expires_at": chrono::Utc::now().timestamp_millis() + hours * 3_600_000,
+        "expires_at": chrono::Utc::now().timestamp_millis() + life_ms,
         "scopes": ["user:inference", "user:profile"],
         "revision": revision,
         "generation": 1,
-    }))
+    });
+    (StatusCode::OK, Json(grant))
 }
 
 fn private_write(path: &Path, contents: &str) {
@@ -219,6 +262,8 @@ for event in ({"hook_event_name": "SessionStart", "session_id": "sess-1"},
             time.sleep(.01)
         else:
             raise AssertionError("initial renewal quiet deferral was never observed")
+    if os.environ.get("FAKE_TURN_END") and event["hook_event_name"] == "StopFailure":
+        event = json.loads(os.environ["FAKE_TURN_END"])
     transcript = os.path.join(os.environ["HOME"], "live-model.jsonl")
     if os.path.exists(transcript): event["transcript_path"] = transcript
     subprocess.run(["/bin/sh", "-c", command], input=json.dumps(event).encode(), check=True)
@@ -290,6 +335,8 @@ struct Env {
     limit_crons: bool,
     late_blocker: Option<&'static str>,
     delay_limit: bool,
+    /// The hook event that ends the turn on `work`, in place of the usage limit.
+    turn_end: Option<Value>,
 }
 
 #[test]
@@ -535,7 +582,22 @@ impl Env {
             limit_crons: false,
             late_blocker: None,
             delay_limit: false,
+            turn_end: None,
         }
+    }
+    /// The turn on `work` fails with 401 and the server needs a new login for `work`.
+    fn login_lost() -> Self {
+        let mut env = Env::new();
+        env.turn_end = Some(
+            json!({"hook_event_name": "StopFailure", "session_id": "sess-1",
+            "error": "authentication_failed"}),
+        );
+        {
+            let mut fake = env.fake.lock().unwrap();
+            fake.work_error = Some((503, "account_unavailable_or_login_required"));
+            fake.login_required = true;
+        }
+        env
     }
     fn new_start(five_hour: [f64; 3]) -> Self {
         let mut env = Env::new();
@@ -600,6 +662,11 @@ impl Env {
         }
         if self.fail_resume {
             command.env("FAKE_FAIL_RESUME", "1");
+        }
+        if let Some(event) = &self.turn_end {
+            command
+                .env("FAKE_TURN_END", event.to_string())
+                .env("HERDR_TAB_ID", "login-test-tab");
         }
         if self.start_only {
             command.env("FAKE_START_ONLY", "1");
@@ -1194,4 +1261,184 @@ fn a_pending_failover_still_observes_renewal_replacements() {
         "a waiting failover must not suppress safe observation of a replacement"
     );
     assert_deferred(&env, &output, "failover");
+}
+
+fn assert_moved_for_login(env: &Env, output: &std::process::Output) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(7), "{stderr}");
+    let runs = env.runs();
+    assert_eq!(runs.len(), 2, "{stderr}");
+    assert_eq!(runs[1]["token"], "token-spare");
+    let args = runs[1]["args"].as_array().unwrap();
+    let resume = args.iter().position(|arg| arg == "--resume").unwrap();
+    assert_eq!(args[resume + 1], "sess-1");
+    let moved = env.records().pop().unwrap();
+    assert_eq!(
+        (&moved["from"], &moved["to"], &moved["session_id"]),
+        (&json!("work"), &json!("spare"), &json!("sess-1"))
+    );
+    assert!(
+        stderr.contains("work needs login (login_required); resuming session sess-1 on spare"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("usage limit"), "{stderr}");
+}
+
+#[test]
+fn a_rejected_token_whose_account_needs_login_moves_the_session() {
+    // The server can report the loss on the observation or on the forced refresh.
+    for acquire_only in [false, true] {
+        let env = Env::login_lost();
+        env.fake.lock().unwrap().acquire_only = acquire_only;
+        if acquire_only {
+            let card = env.home.path().join("Code/.fleet/login-test");
+            private_write(
+                &card.join("operator.md"),
+                "operator_tab: login-test-tab\ncron_prompts: check.txt */5 * * * *\n",
+            );
+            private_write(&card.join("check.txt"), "Check the owned lanes.");
+        }
+        let output = env.run(&["run", "work", "--failover"], "5");
+        assert_moved_for_login(&env, &output);
+        assert_eq!(env.records().len(), 1);
+        // With saved crons the resumed session restores them; otherwise it only continues.
+        let runs = env.runs();
+        let prompt = runs[1]["args"].as_array().unwrap().last().unwrap();
+        let prompt = prompt.as_str().unwrap();
+        assert!(
+            prompt.contains("Continue the previous request."),
+            "{prompt}"
+        );
+        assert_eq!(prompt.contains("claudectl cron recovery"), acquire_only);
+        assert_eq!(prompt.contains("schedule: */5 * * * *"), acquire_only);
+    }
+}
+
+/// The session restarts once, on `work`, with the token a later login gave it.
+fn assert_recovered_on_work(env: &Env, output: &std::process::Output) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(7), "{stderr}");
+    let runs = env.runs();
+    assert_eq!(runs.len(), 2, "{stderr}");
+    assert_eq!(runs[1]["token"], "token-work-2");
+    assert!(stderr.contains("server token renewed"), "{stderr}");
+    assert!(env.records().is_empty());
+    let fake = env.fake.lock().unwrap();
+    assert!(!fake.token_requests.iter().any(|id| id == SPARE));
+}
+
+#[test]
+fn an_expired_token_whose_account_needs_login_moves_the_idle_session() {
+    let mut env = Env::login_lost();
+    env.turn_end = Some(json!({"hook_event_name": "Stop", "session_id": "sess-1"}));
+    env.fake.lock().unwrap().work_life_ms = Some(3_000);
+    let output = env.run(&["run", "work", "--failover"], "10");
+    assert_moved_for_login(&env, &output);
+    // The last turn completed: nothing to continue, only session crons to restore.
+    let runs = env.runs();
+    let prompt = runs[1]["args"].as_array().unwrap().last().unwrap();
+    let prompt = prompt.as_str().unwrap();
+    assert!(
+        !prompt.contains("Continue the previous request"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.starts_with("claudectl restarted this session"),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn a_dead_token_stays_on_its_account_unless_the_server_confirms_the_login_loss() {
+    for error in [
+        (503, "persistence_failed"),
+        (0, "connection lost"),
+        // This code is also the server's fallback, and here the account is still ready.
+        (503, "account_unavailable_or_login_required"),
+    ] {
+        let env = Env::login_lost();
+        {
+            let mut fake = env.fake.lock().unwrap();
+            fake.work_error = Some(error);
+            fake.login_required = false;
+            fake.recover_after = Some(8);
+        }
+        let output = env.run(&["run", "work", "--failover"], "10");
+        assert_recovered_on_work(&env, &output);
+    }
+}
+
+#[test]
+fn a_transient_error_does_not_move_a_session_even_when_the_account_is_not_ready() {
+    let env = Env::login_lost();
+    {
+        let mut fake = env.fake.lock().unwrap();
+        fake.work_error = Some((503, "persistence_failed"));
+        fake.recover_after = Some(8);
+    }
+    let output = env.run(&["run", "work", "--failover"], "10");
+    assert_recovered_on_work(&env, &output);
+}
+
+#[test]
+fn a_rejected_token_with_a_replacement_rotates_on_the_same_account() {
+    let env = Env::login_lost();
+    {
+        let mut fake = env.fake.lock().unwrap();
+        fake.work_error = None;
+        fake.login_required = false;
+        fake.renew_work = true;
+    }
+    let output = env.run(&["run", "work", "--failover"], "10");
+    assert_recovered_on_work(&env, &output);
+}
+
+#[test]
+fn no_failover_keeps_a_lost_login_on_its_account_until_a_new_login() {
+    let env = Env::login_lost();
+    env.fake.lock().unwrap().recover_after = Some(8);
+    let output = env.run(&["run", "work", "--no-failover"], "10");
+    assert_recovered_on_work(&env, &output);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("no other account"));
+}
+
+#[test]
+fn a_lost_login_waits_for_a_staggered_target_and_then_moves() {
+    let env = Env::login_lost();
+    let previous = json!({"at": chrono::Utc::now().timestamp_millis() - 56_000,
+        "from": "third", "to": "spare", "session_id": "previous"});
+    private_write(
+        &env.home.path().join(".claudectl/server/failovers.jsonl"),
+        &format!("{previous}\n"),
+    );
+    let output = env.run(&["run", "work", "--failover"], "15");
+    assert_moved_for_login(&env, &output);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("no other account"));
+    let records = env.records();
+    assert_eq!(records[0], previous);
+    let waited = records[1]["at"].as_i64().unwrap() - previous["at"].as_i64().unwrap();
+    assert!(waited >= 60_000, "moved after {waited} ms");
+}
+
+#[test]
+fn a_lost_login_without_room_says_so_and_still_recovers_after_a_new_login() {
+    const NOTICE: &str = "work needs login (login_required) and no other account has room now\nspare: 5h limit\nTry: claudectl status";
+    let env = Env::login_lost();
+    env.fake.lock().unwrap().spare_full = true;
+    let output = env.run(&["run", "work", "--failover"], "3");
+    assert_eq!(output.status.code(), Some(99));
+    let notice = std::fs::read_to_string(env.log.with_extension("log.notice")).unwrap();
+    assert_eq!(notice, NOTICE);
+    assert!(String::from_utf8_lossy(&output.stderr).contains(NOTICE));
+    assert!(env.records().is_empty());
+
+    let env = Env::login_lost();
+    {
+        let mut fake = env.fake.lock().unwrap();
+        fake.spare_full = true;
+        fake.recover_after = Some(12);
+    }
+    let output = env.run(&["run", "work", "--failover"], "10");
+    assert_recovered_on_work(&env, &output);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("no other account"));
 }

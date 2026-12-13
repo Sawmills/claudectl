@@ -184,6 +184,13 @@ pub(super) struct Idle {
 }
 
 impl Idle {
+    /// Whether the latest turn ended on a usage limit or an authentication failure.
+    pub(super) fn turn_failed(&self) -> bool {
+        let limited = self.limited.as_ref();
+        let limited = limited.filter(|(session, _)| Some(session) == self.session.as_ref());
+        let limited = limited.map(|(_, at)| *at);
+        self.since.is_some() && (self.since == limited || self.since == self.auth_failed)
+    }
     fn exit_applies(&self, id: Option<&str>, at: Option<i64>) -> bool {
         self.session.is_none()
             || id.is_none_or(|id| {
@@ -1070,6 +1077,22 @@ pub(super) fn record_hook(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_latest_turn_counts_as_failed() {
+        let failures: [fn() -> Event; 2] = [|| Event::Limited("s".into()), || Event::AuthFailed];
+        for failure in failures {
+            let failed_after = |next: Option<Event>| {
+                let mut events = vec![(0, Event::SessionStart("s".into())), (1, failure())];
+                events.extend(next.map(|event| (2, event)));
+                idle_state(&events).turn_failed()
+            };
+            assert!(failed_after(None));
+            assert!(failed_after(Some(Event::IdlePrompt)));
+            assert!(!failed_after(Some(Event::Stop)));
+            assert!(!failed_after(Some(Event::Session("fork".into()))));
+        }
+    }
+
     #[test]
     fn an_exit_survives_later_idle_notifications_for_the_same_conversation() {
         let mut idle = idle_state(&parse_events(

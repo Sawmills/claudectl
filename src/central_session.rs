@@ -539,8 +539,15 @@ impl Terminal {
 enum RestartKind {
     /// A newer token of the same account (SAW-12610).
     Renew(Access),
-    /// The account is at a usage limit: the session moves to `account` (SAW-12693).
-    Failover { account: Account, access: Access },
+    /// The account is at a usage limit (SAW-12693) or needs a login (FLT-2535), as `why`
+    /// says: the session moves to `account`. `interrupted`: the last turn failed, so the
+    /// resumed session continues it.
+    Failover {
+        account: Account,
+        access: Access,
+        why: &'static str,
+        interrupted: bool,
+    },
 }
 #[cfg(unix)]
 struct Restart {
@@ -564,8 +571,16 @@ impl Restart {
 struct Failover {
     /// Accounts this run already left.
     tried: Vec<String>,
-    /// Failovers in the last hour (its own budget, apart from renewals).
-    last_hour: usize,
+    /// When this run failed over (its own budget, apart from renewals).
+    moved_at: Vec<i64>,
+}
+#[cfg(unix)]
+impl Failover {
+    /// Counted at each use: a long session gets its budget back.
+    fn last_hour(&self) -> usize {
+        let recent = |at: &&i64| now() - **at < 3_600_000;
+        self.moved_at.iter().filter(recent).count()
+    }
 }
 #[cfg(unix)]
 #[derive(Default)]
@@ -630,6 +645,27 @@ struct Pending {
     deadline: super::failover::Deadline,
     /// Shown when Claude exits: why the session did not move.
     notice: Option<String>,
+    /// How many token reads in a row said that the held account may need a login.
+    login_losses: u32,
+    /// The earliest next attempt to leave an account that needs a login.
+    login_retry_at: i64,
+    /// Like `notice`, until a renewed login gives the session a usable token.
+    login_notice: Option<String>,
+}
+#[cfg(unix)]
+impl Pending {
+    fn token_failed(&mut self, error: &anyhow::Error) {
+        self.login_losses = if may_need_login(error) {
+            self.login_losses.saturating_add(1)
+        } else {
+            0
+        };
+    }
+    /// One answer is not enough: the server also gives it for a short provider failure, and
+    /// the account reads as not ready while the server refreshes it.
+    fn login_lost(&self) -> bool {
+        self.login_losses >= 2
+    }
 }
 /// Fold the events appended to `path` since the last read into the activity. A missing log
 /// before the first event is no error. Salvage valid metadata after damaged records so
@@ -979,9 +1015,17 @@ impl Monitor {
             };
             gate.request_at(cause, Instant::now(), self.held_expires_at);
             gate.check(&activity.idle, cause, self.held_expires_at);
-            if failover_pending
-                && let Some((session_id, failed_at)) = activity.idle.limited.clone()
-                && let Some((account, access)) = self.failover_target(
+            if !pending.login_lost() {
+                gate.confirm_login_loss(false);
+            }
+            let login_pending = pending.login_lost()
+                && token_dead
+                && self.failover.is_some()
+                && now() >= pending.login_retry_at;
+            let target = if login_pending {
+                self.login_target(&mut activity, &mut gate, &timing, &mut pending)
+            } else if failover_pending && let Some((_, failed_at)) = activity.idle.limited.clone() {
+                self.failover_target(
                     &mut activity,
                     &mut gate,
                     &timing,
@@ -989,12 +1033,25 @@ impl Monitor {
                     failed_at,
                     now,
                 )
-            {
+            } else {
+                None
+            };
+            if let Some((account, access)) = target {
+                let cause = super::restart_gate::Cause::Failover;
                 match self.stop_for_restart(&mut activity, &mut gate, &timing, cause) {
-                    Ok(Some(_)) => {
+                    Ok(Some(session_id)) => {
                         signalled_at = Some(Instant::now());
                         sent = Some(Restart {
-                            kind: RestartKind::Failover { account, access },
+                            kind: RestartKind::Failover {
+                                account,
+                                access,
+                                why: if login_pending {
+                                    super::failover::NEEDS_LOGIN
+                                } else {
+                                    super::failover::USAGE_LIMIT
+                                },
+                                interrupted: activity.idle.turn_failed(),
+                            },
                             session_id,
                             cause,
                             revisions: gate.recovery_context(),
@@ -1041,8 +1098,12 @@ impl Monitor {
                     request_auth,
                 );
                 let mut access = match self.client.observe(&self.account.account_id) {
-                    Ok(access) => access,
-                    Err(_) => {
+                    Ok(access) => {
+                        pending.login_losses = 0;
+                        access
+                    }
+                    Err(error) => {
+                        pending.token_failed(&error);
                         if token_dead || next_access.is_some() {
                             gate.failed(
                                 &activity.idle,
@@ -1093,7 +1154,8 @@ impl Monitor {
                         .acquire(&self.account.account_id, Some(&self.held_revision))
                     {
                         Ok(access) => access,
-                        Err(_) => {
+                        Err(error) => {
+                            pending.token_failed(&error);
                             gate.failed(
                                 &activity.idle,
                                 cause,
@@ -1122,6 +1184,7 @@ impl Monitor {
                 if access.revision != self.held_revision && validate(&self.account, &access).is_ok()
                 {
                     next_access = Some(access);
+                    self.clear_login_notice(&mut pending);
                     checked_auth = request_auth;
                     checked_at = now();
                 } else {
@@ -1197,7 +1260,8 @@ impl Monitor {
         // The wrapper makes the exit-intent decision after the process group has stopped.
         outcome.restart = sent.filter(|_| exec::signals::stop_request().is_none());
         outcome.activity = activity;
-        outcome.notice = match (pending.notice.take(), cron_log_error) {
+        let notice = pending.login_notice.take().or(pending.notice.take());
+        outcome.notice = match (notice, cron_log_error) {
             (Some(notice), Some(error)) => Some(format!("{notice}\n{error}")),
             (notice, error) => notice.or(error),
         };
@@ -1236,7 +1300,7 @@ impl Monitor {
         }
         let mut inputs = self.inputs(activity, timing, None);
         if cause == super::restart_gate::Cause::Failover {
-            inputs.restarts_last_hour = self.failover.as_ref().map_or(0, |f| f.last_hour);
+            inputs.restarts_last_hour = self.failover.as_ref().map_or(0, Failover::last_hour);
         }
         if cause != super::restart_gate::Cause::Failover
             && (!super::renew::restart_needed(&inputs)
@@ -1334,7 +1398,7 @@ impl Monitor {
         }
         let state = self.failover.as_ref()?;
         let mut inputs = self.inputs(activity, timing, None);
-        inputs.restarts_last_hour = state.last_hour;
+        inputs.restarts_last_hour = state.last_hour();
         inputs.idle_after_ms = 0;
         super::renew::idle_gate(&inputs).ok()?;
         inputs.idle_after_ms = timing.idle_after_ms;
@@ -1386,13 +1450,106 @@ impl Monitor {
         let ServerView::Rows(rows) = server_view(&self.paths, false, &[], None) else {
             return None;
         };
+        match self.reserve_target(activity, gate, timing, &rows, clock)? {
+            failover::Reserved::Taken(_, target) => Some(target),
+            failover::Reserved::StaggeredUntil(until) => {
+                pending.deadline.wait_until(until);
+                None
+            }
+            failover::Reserved::NotTaken => None,
+            failover::Reserved::NoRoom(reasons) => {
+                pending.handled = Some(failed_at);
+                pending.notice = Some(self.no_room(failover::USAGE_LIMIT, &reasons));
+                None
+            }
+        }
+    }
+    /// The account to move to when the held token is dead and the server confirms that its
+    /// account needs an interactive login. None: not confirmed, busy, or no account now.
+    /// The monitor keeps observing the held account, so a renewed login still recovers here.
+    fn login_target(
+        &self,
+        activity: &mut Activity,
+        gate: &mut super::restart_gate::Gate,
+        timing: &super::renew::Timing,
+        pending: &mut Pending,
+    ) -> Option<(Account, Access)> {
+        use super::failover;
+        pending.login_retry_at = now() + timing.retry_ms;
+        // The idle gate lets a dead token past the restart budget. A move does not get that.
+        if self.failover.as_ref()?.last_hour() >= super::renew::RESTARTS_PER_HOUR {
+            return None;
+        }
+        let ServerView::Rows(rows) = server_view(&self.paths, false, &[], None) else {
+            return None;
+        };
+        let confirmed = failover::needs_login(&rows, &self.account.alias);
+        gate.confirm_login_loss(confirmed);
+        if !confirmed
+            || !gate.check(
+                &activity.idle,
+                super::restart_gate::Cause::Failover,
+                self.held_expires_at,
+            )
+        {
+            return None;
+        }
+        let reserved = self.reserve_target(activity, gate, timing, &rows, now)?;
+        if !matches!(reserved, failover::Reserved::NoRoom(_)) {
+            self.clear_login_notice(pending);
+        }
+        match reserved {
+            failover::Reserved::Taken(_, target) => Some(target),
+            failover::Reserved::StaggeredUntil(until) => {
+                pending.login_retry_at = until;
+                None
+            }
+            failover::Reserved::NotTaken => None,
+            failover::Reserved::NoRoom(reasons) => {
+                pending.login_retry_at = now() + failover::STAGGER_MS;
+                pending.login_notice = Some(self.no_room(failover::NEEDS_LOGIN, &reasons));
+                None
+            }
+        }
+    }
+    /// The account recovered or another one has room: only a usage-limit notice stays.
+    fn clear_login_notice(&self, pending: &mut Pending) {
+        if pending.login_notice.take().is_some() {
+            let mut status = self.status.clone();
+            if let Some(notice) = &pending.notice {
+                status["failover"] = notice.clone().into();
+            }
+            let _ = atomic(&self.directory.join("session.json"), &status);
+        }
+    }
+    /// Never printed over Claude's screen: session.json now, stderr at exit.
+    fn no_room(&self, why: &str, reasons: &str) -> String {
+        let notice = format!(
+            "{} {why} and no other account has room now\n{reasons}\nTry: claudectl status",
+            self.account.alias
+        );
+        let mut status = self.status.clone();
+        status["failover"] = notice.clone().into();
+        let _ = atomic(&self.directory.join("session.json"), &status);
+        notice
+    }
+    /// Take and record an account from `rows`. None: the lock or the record failed.
+    fn reserve_target(
+        &self,
+        activity: &mut Activity,
+        gate: &mut super::restart_gate::Gate,
+        timing: &super::renew::Timing,
+        rows: &[ServerRow],
+        clock: impl Fn() -> i64,
+    ) -> Option<super::failover::Reserved<(Account, Access)>> {
+        let state = self.failover.as_ref()?;
         let session_id = activity.idle.session.clone()?;
         // The record is written before SIGTERM, so sessions that hit the limit together see
         // it. If Claude exits on its own meanwhile, the record stays without a switch (rare;
         // it only spreads the next failovers).
-        let taken = failover::reserve(
+        super::failover::reserve(
             &self.paths,
-            &rows,
+            rows,
             &self.account.alias,
             &state.tried,
             (&self.directory, &session_id),
@@ -1402,6 +1559,8 @@ impl Monitor {
                 // Automatic failover observes the target's current grant. The Engine owns
                 // expiry, migration and explicit rotation.
                 let access = self.client.observe(&account.account_id).ok()?;
+                // Claude still runs: an unusable grant must not cost it its process.
+                validate(&account, &access).ok()?;
                 // All remote reads have completed. Do not reserve an account for work
                 // that became busy during them; the signal still has its final admission.
                 let _admission = gate
@@ -1422,7 +1581,7 @@ impl Monitor {
                     return None;
                 }
                 let mut inputs = self.inputs(activity, timing, None);
-                inputs.restarts_last_hour = state.last_hour;
+                inputs.restarts_last_hour = state.last_hour();
                 if gate
                     .idle_gate(&inputs, super::restart_gate::Cause::Failover)
                     .is_err()
@@ -1436,29 +1595,8 @@ impl Monitor {
                 }
                 Some((account, access))
             },
-        );
-        match taken {
-            Ok(failover::Reserved::Taken(_, target)) => Some(target),
-            Ok(failover::Reserved::StaggeredUntil(until)) => {
-                pending.deadline.wait_until(until);
-                None
-            }
-            // The lock or the record failed, or the account had no token now: try again.
-            Err(_) | Ok(failover::Reserved::NotTaken) => None,
-            Ok(failover::Reserved::NoRoom(reasons)) => {
-                pending.handled = Some(failed_at);
-                // Never printed over Claude's screen: session.json now, stderr at exit.
-                let notice = format!(
-                    "{} reached its usage limit and no other account has room now\n{reasons}\nTry: claudectl status",
-                    self.account.alias
-                );
-                let mut status = self.status.clone();
-                status["failover"] = notice.clone().into();
-                let _ = atomic(&self.directory.join("session.json"), &status);
-                pending.notice = Some(notice);
-                None
-            }
-        }
+        )
+        .ok()
     }
 }
 
@@ -1588,10 +1726,7 @@ pub fn run(
             status: session.status(),
             failover: (failover && hooks.is_some()).then(|| Failover {
                 tried: tried.clone(),
-                last_hour: failovers
-                    .iter()
-                    .filter(|&&at| now() - at < 3_600_000)
-                    .count(),
+                moved_at: failovers.clone(),
             }),
             crons: cron_recovery.take(),
         };
@@ -1751,12 +1886,21 @@ pub fn run(
                 eprintln!("claudectl: server token renewed; resuming session {session_id}");
                 false
             }
-            RestartKind::Failover { account, access } => {
+            RestartKind::Failover {
+                account,
+                access,
+                why,
+                interrupted,
+            } => {
                 // A new session for the new account: its session.json names the new alias
                 // before Claude starts again. The checked binary moves with it.
                 // The switch was recorded when the account was reserved (`failover::reserve`).
-                launch_args = super::failover::resume_args(args, &session_id)
-                    .context("building failover arguments")?;
+                launch_args = if interrupted {
+                    super::failover::resume_args(args, &session_id)
+                } else {
+                    super::failover::prompted_resume(args, &session_id, super::renew::CRON_NOTE)
+                }
+                .context("building failover arguments")?;
                 let from = session.account().alias.clone();
                 let next = Session::new(paths, &account, access)?;
                 let moved = next.directory().join("claude");
@@ -1768,10 +1912,10 @@ pub fn run(
                 tried.push(from.clone());
                 failovers.push(now());
                 eprintln!(
-                    "claudectl: {from} reached its usage limit; resuming session {session_id} on {}",
+                    "claudectl: {from} {why}; resuming session {session_id} on {}",
                     account.alias
                 );
-                true
+                interrupted
             }
         };
         // Failover moves the hooks and settings into a new run directory. Arm cron
@@ -1934,7 +2078,12 @@ mod tests {
                 "new-live",
             ),
             (
-                RestartKind::Failover { account, access },
+                RestartKind::Failover {
+                    account,
+                    access,
+                    why: super::super::failover::USAGE_LIMIT,
+                    interrupted: true,
+                },
                 Cause::Failover,
                 "limited",
             ),
@@ -2025,7 +2174,7 @@ mod tests {
             status,
             failover: Some(Failover {
                 tried: vec![],
-                last_hour: 1,
+                moved_at: vec![now()],
             }),
             crons: None,
         };
@@ -3316,6 +3465,134 @@ if os.read(int(sys.argv[3]), 1) == b"G":
     }
 
     #[cfg(all(unix, feature = "server"))]
+    #[test]
+    fn a_quiet_session_moves_only_for_a_lost_login_within_the_failover_budget() {
+        use super::super::restart_gate::{Cause, Gate};
+        if rerun_in_loopback_child(
+            "a_quiet_session_moves_only_for_a_lost_login_within_the_failover_budget",
+        ) {
+            return;
+        }
+        let hour = 3_600_000;
+        for (login_required, moved_ago, scope, moves) in [
+            (false, hour, "user:inference", false),
+            (true, 0, "user:inference", false),
+            (true, hour, "user:profile", false),
+            (true, hour, "user:inference", true),
+        ] {
+            let (_home, _child, mut monitor, mut activity) = admission_fixture();
+            monitor.held_expires_at = now() - 1;
+            // Three failovers use up the budget of one hour.
+            monitor.failover.as_mut().unwrap().moved_at = vec![now() - moved_ago; 3];
+            let mut gate = Gate::new(
+                &monitor.paths.home,
+                &monitor.directory,
+                monitor.pid,
+                &monitor.account.alias,
+            );
+            let quiet_at = Instant::now();
+            let expired = monitor.held_expires_at;
+            gate.check_at(
+                &activity.idle,
+                Cause::Failover,
+                expired,
+                quiet_at - Duration::from_secs(600),
+            );
+            assert!(gate.check_at(&activity.idle, Cause::Failover, expired, quiet_at));
+            let spare = Account {
+                alias: "spare".into(),
+                account_id: "b".repeat(64),
+                ..monitor.account.clone()
+            };
+            let work = Account {
+                available: !login_required,
+                ..monitor.account.clone()
+            };
+            let accounts = json!([work, spare]);
+            let grant = json!({
+                "provider": "anthropic", "account_id": spare.account_id, "identity": spare.identity,
+                "user_id": "synthetic", "access_token": "synthetic", "expires_at": i64::MAX,
+                "scopes": [scope], "revision": "r", "generation": 1,
+            });
+            let reply = move |request: &str| match request {
+                "GET /v2/anthropic/accounts" => Some(accounts.clone()),
+                "POST /v2/anthropic/token" => Some(grant.clone()),
+                _ => Some(json!({
+                    "data": {
+                        "five_hour": {"utilization": 10}, "seven_day": {"utilization": 20},
+                        "extra_usage": {"is_enabled": false},
+                    },
+                    "observed_at": now(), "next_retry_at": i64::MAX, "stale": false, "error": null
+                })),
+            };
+            with_monitor_server(&mut monitor, reply, |monitor, _| {
+                // An earlier attempt found no room.
+                let mut pending = Pending {
+                    login_notice: Some(monitor.no_room("needs login", "spare: 5h limit")),
+                    ..Pending::default()
+                };
+                let timing = super::super::renew::timing();
+                let target = monitor.login_target(&mut activity, &mut gate, &timing, &mut pending);
+                assert_eq!(
+                    target.map(|(account, _)| account.alias).as_deref(),
+                    moves.then_some("spare")
+                );
+                // A spare that has room makes the notice wrong, even if its grant is unusable.
+                let has_room = login_required && moved_ago == hour;
+                assert_eq!(pending.login_notice.is_none(), has_room);
+            });
+            let moved = root(&monitor.paths).join("failovers.jsonl").exists();
+            assert_eq!(moved, moves);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_login_loss_needs_two_failed_token_reads_in_a_row() {
+        let failed = |reason: &str| {
+            anyhow::Error::from(ServerError {
+                status: 503,
+                reason: reason.into(),
+            })
+        };
+        let lost = failed("account_unavailable_or_login_required");
+        let mut pending = Pending::default();
+        pending.token_failed(&lost);
+        assert!(!pending.login_lost());
+        pending.token_failed(&failed("persistence_failed"));
+        pending.token_failed(&lost);
+        assert!(!pending.login_lost(), "another error starts the count over");
+        pending.token_failed(&lost);
+        assert!(pending.login_lost());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clearing_a_login_notice_restores_the_saved_status() {
+        let (_home, _child, monitor, _activity) = admission_fixture();
+        let saved = || -> Value {
+            serde_json::from_slice(&private_read(&monitor.directory.join("session.json")).unwrap())
+                .unwrap()
+        };
+        for limit in [None, Some("work reached its usage limit".to_string())] {
+            let mut pending = Pending {
+                notice: limit.clone(),
+                login_notice: Some(monitor.no_room("needs login", "spare: 5h limit")),
+                ..Pending::default()
+            };
+            assert!(
+                saved()["failover"]
+                    .as_str()
+                    .unwrap()
+                    .contains("needs login")
+            );
+            monitor.clear_login_notice(&mut pending);
+            assert!(pending.login_notice.is_none());
+            assert_eq!(saved()["failover"].as_str(), limit.as_deref());
+        }
+    }
+
+    #[cfg(all(unix, feature = "server"))]
     const STAGGER_FAILURE_AT: i64 = 1_000_000;
 
     #[cfg(all(unix, feature = "server"))]
@@ -3415,7 +3692,7 @@ if os.read(int(sys.argv[3]), 1) == b"G":
             let grant = json!({
                 "provider": "anthropic", "account_id": spare.account_id, "identity": spare.identity,
                 "user_id": "synthetic", "access_token": "synthetic", "expires_at": i64::MAX,
-                "scopes": [], "revision": "r", "generation": 1,
+                "scopes": ["user:inference"], "revision": "r", "generation": 1,
             });
             let (current_usage, spare_usage) = (current_usage.clone(), spare_usage.clone());
             let target_week = target_week.clone();
@@ -3516,7 +3793,7 @@ if os.read(int(sys.argv[3]), 1) == b"G":
         assert_eq!(pending.last_read, 0);
         assert!(pending.handled.is_none());
         assert_eq!(monitor.restarts, 1);
-        assert_eq!(monitor.failover.as_ref().unwrap().last_hour, 1);
+        assert_eq!(monitor.failover.as_ref().unwrap().last_hour(), 1);
         assert!(!root(&monitor.paths).join("failovers.lock").exists());
         assert!(!root(&monitor.paths).join("failovers.jsonl").exists());
         assert!(child.0.try_wait().unwrap().is_none());

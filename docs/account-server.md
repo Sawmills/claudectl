@@ -274,7 +274,7 @@ obtained, the server is observed at most thirty seconds apart, including during 
 Entering authentication recovery or detecting expiry revalidates a cached successor. A fresh
 authentication failure cannot use a candidate checked before that failure. Before
 signaling, reobserve any candidate retained through a long workload or hold wait.
-Account failover retains its ten-minute quiet requirement and has no forced deadline.
+Usage-limit failover retains its ten-minute quiet requirement and has no forced deadline.
 Before their deadline, authentication recovery and renewal respect workload blockers.
 Renewal also waits for quiet. Authentication recovery skips the quiet window and the
 post-cron cooldown. The cooldown still applies to renewal after its deadline. Explicit production holds prevent every restart
@@ -305,7 +305,7 @@ Claude status to the foreground native terminal.
 The monitor checks each session every five seconds. Ordinary deferrals warn five minutes
 before expiry. Expiry follows renewal; only that session's own authentication failure
 starts auth recovery. Both wait for workload admission until their configured maximum
-wait. Renewal and failover honor the post-cron cooldown. A failed hook or unreadable event
+wait. Renewal and usage-limit failover honor the post-cron cooldown. A failed hook or unreadable event
 log keeps ordinary admission closed; monitoring continues so the known session can still
 recover after its deadline. A missing session
 ID emits one failed-recovery notice until evidence changes.
@@ -428,7 +428,7 @@ Set `CLAUDECTL_RESTART_MAX_WAIT_SECS` on the wrapper to change that maximum. Rep
 failures and new prompts do not reset it. After the deadline, ordinary workload checks
 can be overridden; explicit production holds remain a veto until hold end.
 
-Renewal and failover, including forced renewal and weekly-limit failover, also wait
+Renewal and usage-limit failover, including forced renewal and weekly-limit failover, also wait
 at least two minutes after the current session's latest observed cron fire. Set
 `CLAUDECTL_RESTART_CRON_COOLDOWN_SECS` to change this cooldown. A new fire extends it,
 even past the forced-restart deadline. The gate reads `schedule_wakeup`, `loop_wakeup`
@@ -453,6 +453,21 @@ and terminal-input quiet checks still block failover. Model-specific weekly limi
 five-hour limits and ordinary renewal keep their existing quiet delays. Cache expiry
 or the known weekly reset invalidates the exception, including during target-account
 reads and the final signal checks.
+
+A lost login also moves a session when failover is on. All of these must hold: the held
+token expired or the session reported an authentication failure, the token endpoint
+answers `account_unavailable_or_login_required`, and the account list or usage confirms
+that the account is not ready. The token endpoint must give that answer twice in a row;
+any other answer starts the count over. The move skips the quiet window and post-cron
+cooldown. Running turns, background tasks, production markers, pending hooks, exit intent
+and explicit holds still block it, and it has no forced deadline. It shares the failover
+budget of three moves in one hour. Timeouts, lost
+connections and other server errors keep the same-account retry. When no account has
+room, `session.json` and the exit message name `login_required` and each rejected
+account. The session keeps observing its account, so `claudectl renew <account>` still
+recovers it. With `--no-failover`, that renewal is the only recovery. After the move, the
+session continues its previous request only if that turn failed. An idle session gets the
+same cron note as a renewal.
 
 After admission opens, `restart_pending` retains expiry attention while a token read,
 restart budget or account choice still prevents a restart. Gate eligibility does not clear
@@ -493,7 +508,7 @@ digits, `:`, `_`, `-`, and internal `/` or `.` qualifiers; other internal punctu
 Unicode makes an ID unusable. Supplied IDs that cannot identify a lane report unknown
 evidence. A standalone session with neither ID and no goal file skips lane outboxes. An open marker defers admission even when Claude has no local task-output child. Missing or unreadable marker evidence is reported as
 `evidence_unknown` and keeps admission closed. Restoring clear workload evidence starts a
-new admission check. Renewal and ordinary failover also start a new quiet window. It does
+new admission check. Renewal and five-hour-limit failover also start a new quiet window. It does
 not provide input-admission proof. Explicit holds remain the preferred production boundary.
 
 Marker history is tracked independently in each source. The ticket and full step label

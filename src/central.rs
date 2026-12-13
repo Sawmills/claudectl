@@ -267,6 +267,13 @@ impl std::fmt::Display for Unavailable {
     }
 }
 impl std::error::Error for Unavailable {}
+/// The token endpoint could not serve the account. It also answers unrecognised failures
+/// with this code, so a caller must confirm the login loss before it acts on it.
+fn may_need_login(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ServerError>()
+        .is_some_and(|e| e.reason == "account_unavailable_or_login_required")
+}
 /// True when the server cannot serve now: unreachable, a lost reply, or HTTP 5xx.
 pub fn server_down(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Unavailable>().is_some()
