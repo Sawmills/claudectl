@@ -1,2 +1,2 @@
-ARMED tab=t1hd pid=31277
-2026-12-12T07:13:07Z NEW wrapper pid=57717 version=0.1.60
+ARMED tab=t1hd old=31277 ver=0.1.59
+2026-12-12T07:13:07Z NEW wrapper pid=57717 ver=0.1.60

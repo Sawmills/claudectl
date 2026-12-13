@@ -1,2 +1,2 @@
-ARMED tab=t1g9 pid=96539
-2026-12-12T07:11:23Z NEW wrapper pid=41873 version=0.1.60
+ARMED tab=t1g9 old=96539 ver=0.1.59
+2026-12-12T07:11:23Z NEW wrapper pid=41873 ver=0.1.60

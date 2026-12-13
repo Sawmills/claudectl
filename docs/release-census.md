@@ -22,9 +22,10 @@ scripts/release_census.py snapshot --host mac-mini > start.json
 ```
 
 Each row has the tab, the PID, the wrapper form and the loaded version. The
-version comes from the process image (the Homebrew Cellar path on macOS,
-`/proc/<pid>/exe --version` on Linux), not from the binary on disk. The tab is
-the one `hc` terminal whose root process is the wrapper or its ancestor.
+version is the one that the process loaded, not the one of a newer binary on
+disk. On macOS it comes from the Homebrew Cellar path of the process image.
+The tab is the one `hc` terminal whose root process is the wrapper or its
+ancestor. The time of the snapshot is the time of its PID list.
 
 The census never runs the image of a process. On Linux it asks the
 `claudectl` on `PATH` for its version, and only when the process runs that
@@ -76,10 +77,12 @@ eligible tabs. The elapsed time runs from `--since` to the last receipt.
 
 A `conflict` has one of these causes:
 
-- The starting snapshot has two wrappers in the tab.
+- The starting snapshot has two wrappers in the tab. The summary counts that
+  tab one time.
 - No `ARMED` row binds one tab and one starting PID.
-- The log name and the `ARMED` row name different tabs.
-- The `ARMED` row binds a PID that is not the starting PID.
+- The log name, the `ARMED` row or the `NEW wrapper` row name different tabs.
+- The `ARMED` row binds a PID or a version that is not the starting one.
+- The `ARMED` row is later than the `NEW wrapper` row.
 - The receipt is older than the release start or the starting snapshot.
 - The `NEW wrapper` row gives no new PID, a starting PID, or a PID that
   another tab has in a receipt or in a census after the receipt.
@@ -92,23 +95,28 @@ A `conflict` has one of these causes:
 
 ## Record formats
 
-Roll logs are `*.log` files named `roll<release>-<tab>-<YYYYMMDD>.log`. The check
-ignores a file with another name. It reads two kinds of row and ignores the
-others:
+Roll logs are the Guide roll logs: `*.log` files named
+`roll<release>-<tab>-<YYYYMMDD>.log`. The check ignores a file with another
+name. It reads three kinds of row and ignores the others:
 
 ```text
-ARMED tab=t1014 pid=73012
-2026-12-12T10:14:20Z NEW wrapper pid=23550 version=0.1.60
+2026-12-12T07:41:19Z STOP deadline, no roll
+2026-12-12T10:13:35Z ARMED pid=18094 tab=t1014 old=73012 ver=0.1.59 zsh=54585 sid=<redacted>
+2026-12-12T10:14:20Z NEW wrapper pid=23550 ver=0.1.60
 ```
 
-A row is `ARMED` or `<UTC time> NEW wrapper`, then `key=value` words. An `ARMED`
-row can start with a UTC time. The check reads `tab=`, `pid=` and `version=`.
-Each must occur one time only, with a whole value: a tab name, a positive PID,
-the exact loaded version. Other words are ignored.
+- `ARMED` binds the tab (`tab=`) to its starting PID (`old=`) and the version
+  of that wrapper (`ver=`). `pid=` on this row is the roll helper and is not
+  read.
+- `STOP` ends the `ARMED` row before it. A retry needs a new `ARMED` row.
+- `NEW wrapper` is the receipt. It must start with a UTC time that ends in `Z`
+  and give the new PID (`pid=`) and the exact loaded version (`ver=`). It
+  uses the last `ARMED` row before it.
 
-The `NEW wrapper` row must start with a UTC time that ends in `Z`. A row without the time,
-or with a different or unreadable version, is not a receipt. A time can have
-up to six fraction digits.
+Each field that the check reads must occur one time only in its row, with a
+whole value: a tab name, a positive PID, an exact version. A time can have up
+to six fraction digits. A row that does not meet this is not a receipt, or
+binds nothing, and the tab stays open.
 
 Exemptions and retirements:
 

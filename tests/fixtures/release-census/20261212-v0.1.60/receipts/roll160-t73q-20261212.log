@@ -1,2 +1,3 @@
-ARMED tab=t73q pid=88716
-2026-12-12T07:10:44Z NEW wrapper pid=33125 version=0.1.60
+2026-12-12T07:09:59Z ARMED pid=29004 tab=t73q old=88716 ver=0.1.59 zsh=1532 sid=<redacted>
+2026-12-12T07:10:44Z NEW wrapper pid=33125 ver=0.1.60
+2026-12-12T07:10:51Z EXIT=0

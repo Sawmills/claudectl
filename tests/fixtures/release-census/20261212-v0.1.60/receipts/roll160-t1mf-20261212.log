@@ -1,2 +1,2 @@
-ARMED tab=t1mf pid=18424
-2026-12-12T07:11:55Z NEW wrapper pid=45575 version=0.1.60
+ARMED tab=t1mf old=18424 ver=0.1.59
+2026-12-12T07:11:55Z NEW wrapper pid=45575 ver=0.1.60

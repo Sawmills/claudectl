@@ -34,9 +34,10 @@ ON_TARGET = ("rolled", "on-target-at-start")
 TIME = re.compile(r"\b(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,6}))?Z")
 VERSION = re.compile(r"\b(\d+\.\d+\.\d+)\b")
 CELLAR = re.compile(r"/Cellar/claudectl/(\d+\.\d+\.\d+)(?:_\d+)?/bin/claudectl$")
-LOG_NAME = re.compile(r"^roll[^-]*-(?P<tab>[^-]+)-\d{8}\.log$")
+LOG_NAME = re.compile(r"^roll[^-]+-(?P<tab>[^-]+)-\d{8}\.log$")
 STAMP = r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z)"
 ARMED = re.compile(r"(?:" + STAMP + r"\s+)?ARMED((?:\s+\S+)*)")
+STOP = re.compile(r"(?:" + STAMP + r"\s+)?STOP(?:\s.*)?")
 NEW_WRAPPER = re.compile(r"(?:" + STAMP + r"\s+)?NEW wrapper((?:\s+\S+)*)")
 TAB_VALUE = re.compile(r"[0-9A-Za-z]+")
 PID_VALUE = re.compile(r"[1-9]\d*")
@@ -152,14 +153,35 @@ def read_dispositions(path):
     return records
 
 
+def row_values(words, key):
+    return [word[len(key) + 1 :] for word in words if word.lower().startswith(key + "=")]
+
+
 def row_field(words, key, shape):
     """The match of key=<value> when the row has the key once and the value is whole."""
-    values = [word[len(key) + 1 :] for word in words if word.lower().startswith(key + "=")]
+    values = row_values(words, key)
     return shape.fullmatch(values[0]) if len(values) == 1 else None
 
 
+def read_armed(row, log):
+    """The binding of an ARMED row: tab, starting PID (old=), its version, time."""
+    words = row.group(2).split()
+    tab = row_field(words, "tab", TAB_VALUE)
+    old = row_field(words, "old", PID_VALUE)
+    version = row_field(words, "ver", VERSION_VALUE)
+    return {
+        "tab": tab.group(0) if tab else None,
+        "old": int(old.group(0)) if tab and old else None,
+        "version": version.group(1) if version else None,
+        "at": parse_time(row.group(1), log) if row.group(1) else None,
+    }
+
+
 def read_receipts(directory):
-    """Each NEW wrapper row of each roll log, with the ARMED row before it."""
+    """Each NEW wrapper row of each roll log, with the ARMED row that it follows.
+
+    A STOP row ends the ARMED row before it, so a retry needs a new ARMED row.
+    """
     root = Path(directory)
     if not root.is_dir():
         raise InputError(f"receipts {directory}: not a directory")
@@ -174,30 +196,27 @@ def read_receipts(directory):
         except OSError as error:
             raise InputError(f"receipts {path}: {error}") from error
         for number, line in enumerate(lines, 1):
-            row = NEW_WRAPPER.fullmatch(line.strip())
+            line = line.strip()
+            row = NEW_WRAPPER.fullmatch(line)
             if row:
                 words = row.group(2).split()
                 pid = row_field(words, "pid", PID_VALUE)
-                version = row_field(words, "version", VERSION_VALUE)
+                version = row_field(words, "ver", VERSION_VALUE)
+                tabs = {name.group("tab")} | set(row_values(words, "tab"))
                 receipts.append(
                     {
                         "source": f"{path.name}:{number}",
-                        "tabs": {name.group("tab")} | ({armed["tab"]} if armed else set()),
-                        "bound": armed["pid"] if armed and len(armed) == 2 else None,
+                        "tabs": tabs | ({armed["tab"]} if armed else set()),
+                        "armed": armed if armed and armed["old"] else None,
                         "at": parse_time(row.group(1), path.name) if row.group(1) else None,
                         "pid": int(pid.group(0)) if pid else None,
                         "version": version.group(1) if version else None,
                     }
                 )
-                continue
-            row = ARMED.fullmatch(line.strip())
-            if row:
-                words = row.group(2).split()
-                tab = row_field(words, "tab", TAB_VALUE)
-                pid = row_field(words, "pid", PID_VALUE)
-                armed = {"tab": tab.group(0) if tab else None}
-                if tab and pid:
-                    armed["pid"] = int(pid.group(0))
+            elif ARMED.fullmatch(line):
+                armed = read_armed(ARMED.fullmatch(line), path.name)
+            elif STOP.fullmatch(line):
+                armed = None
     return receipts
 
 
@@ -205,12 +224,17 @@ def receipt_fault(receipt, wrapper, opened, target, taken_pids):
     """Why this receipt does not prove the wrapper's roll, or None when it does."""
     if receipt["at"] < opened:
         return "conflict", "receipt is older than the release start or the starting snapshot"
-    if receipt["bound"] is None:
+    armed = receipt["armed"]
+    if armed is None:
         return "conflict", "no ARMED row binds one tab and one starting PID"
     if len(receipt["tabs"]) > 1:
-        return "conflict", "log name and ARMED row name different tabs"
-    if receipt["bound"] != wrapper["pid"]:
-        return "conflict", f"ARMED row binds PID {receipt['bound']}"
+        return "conflict", "log name and rows name different tabs"
+    if armed["old"] != wrapper["pid"]:
+        return "conflict", f"ARMED row binds PID {armed['old']}"
+    if armed["at"] is not None and receipt["at"] < armed["at"]:
+        return "conflict", "ARMED row is later than the NEW wrapper row"
+    if armed["version"] not in (None, wrapper["version"]) and wrapper["version"] != UNKNOWN:
+        return "conflict", f"ARMED row names version {armed['version']}"
     if receipt["pid"] is None:
         return "conflict", "NEW wrapper row gives no replacement PID"
     if receipt["pid"] in taken_pids:
@@ -315,7 +339,7 @@ def check(args):
     owners = {}
     for receipt in receipts:
         in_window = receipt["at"] is not None and opened <= receipt["at"] <= cutoff
-        bound = receipt["bound"] is not None and len(receipt["tabs"]) == 1
+        bound = receipt["armed"] is not None and len(receipt["tabs"]) == 1
         if bound and receipt["pid"] is not None and receipt["version"] == target and in_window:
             owners.setdefault(receipt["pid"], set()).update(receipt["tabs"])
     shared_pids = {pid for pid, tabs in owners.items() if len(tabs) > 1}
@@ -350,10 +374,14 @@ def check(args):
 def report(rows, start, current, target, since, cutoff):
     """The lines of the check output for the ordered rows."""
     counted = [row for row in rows if row[1] != UNCLASSIFIED]
-    states = [state for _, state, _, _ in counted]
+    # The summary counts tabs. Wrappers that share a tab are one conflict.
+    tabs = {}
+    for index, (wrapper, state, _, _) in enumerate(counted):
+        tabs.setdefault(index if wrapper["tab"] == UNKNOWN else wrapper["tab"], state)
+    states = list(tabs.values())
     on_target = [row for row in counted if row[1] in ON_TARGET]
     open_count = sum(state in OPEN for state in states)
-    eligible = len(counted) - states.count("exempt") - states.count("retired")
+    eligible = len(states) - states.count("exempt") - states.count("retired")
 
     out = [
         f"release census: target {target}, start {show_time(since)}, cutoff {show_time(cutoff)}",
@@ -446,13 +474,14 @@ def loaded_version(pid, proc_root):
     image = Path(proc_root) / str(pid) / "exe"
     if os.path.lexists(str(image)):
         installed = shutil.which("claudectl")
-        try:
-            same = installed is not None and os.path.samefile(str(image), installed)
-        except OSError:
-            same = False
-        said = (read_command([installed, "--version"]) or "").strip() if same else ""
+        loaded = file_identity(str(image))
+        if installed is None or loaded is None or file_identity(installed) != loaded:
+            return UNKNOWN
+        said = (read_command([installed, "--version"]) or "").strip()
         answer = VERSION_ANSWER.fullmatch(said)
-        return answer.group(1) if answer else UNKNOWN
+        # An upgrade during the question makes the answer uncertain.
+        still = file_identity(installed) == loaded == file_identity(str(image))
+        return answer.group(1) if answer and still else UNKNOWN
     lsof = shutil.which("lsof") or "/usr/sbin/lsof"
     listing = read_command([lsof, "-a", "-p", str(pid), "-d", "txt", "-Fn"]) or ""
     versions = {
@@ -461,6 +490,14 @@ def loaded_version(pid, proc_root):
         if match
     }
     return versions.pop() if len(versions) == 1 else UNKNOWN
+
+
+def file_identity(path):
+    try:
+        status = os.stat(path)
+    except OSError:
+        return None
+    return status.st_dev, status.st_ino
 
 
 def tab_roots():
@@ -480,7 +517,7 @@ def tab_roots():
             pid = json.loads(read_command(["hc", "get", address, "--json"]) or "")["pid"]
         except (ValueError, KeyError, TypeError):
             return None
-        if isinstance(pid, bool) or not isinstance(pid, int):
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
             return None
         roots.setdefault(pid, set()).add(address)
     return roots
@@ -499,6 +536,8 @@ def owning_tab(pid, parents, roots):
 
 
 def snapshot(args):
+    # The time of the PID list. A roll after it belongs to a later census.
+    captured = show_time(datetime.now(timezone.utc))
     try:
         found = subprocess.run(
             ["pgrep", "-x", "claudectl"], stdout=subprocess.PIPE,
@@ -533,7 +572,7 @@ def snapshot(args):
         "{\n"
         '  "schema": 1,\n'
         f'  "host": {json.dumps(args.host)},\n'
-        f'  "captured_at": "{show_time(datetime.now(timezone.utc))}",\n'
+        f'  "captured_at": "{captured}",\n'
         '  "wrappers": [' + ("\n" + lines + "\n  " if lines else "") + "]\n"
         "}"
     )

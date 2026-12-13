@@ -134,7 +134,7 @@ class CheckTests(unittest.TestCase):
 
     def test_a_receipt_bound_to_another_pid_is_a_conflict(self):
         log = self.inputs / "receipts/roll160-t1014-20261212.log"
-        log.write_text(log.read_text().replace("pid=73012", "pid=73013"))
+        log.write_text(log.read_text().replace("old=73012", "old=73013"))
 
         result = self.check("2026-12-12T10:14:20Z")
 
@@ -156,7 +156,7 @@ class CheckTests(unittest.TestCase):
 
     def test_a_receipt_for_another_version_does_not_close_the_tab(self):
         log = self.inputs / "receipts/roll160-t1014-20261212.log"
-        log.write_text(log.read_text().replace("version=0.1.60", "version=0.1.59"))
+        log.write_text(log.read_text().replace("ver=0.1.60", "ver=0.1.59"))
 
         result = self.check("2026-12-12T10:14:20Z")
 
@@ -269,11 +269,11 @@ class CheckTests(unittest.TestCase):
         path.write_text(text.replace(old, new))
 
     def test_a_receipt_must_name_the_exact_loaded_version(self):
-        for loaded in ("version=unknown target=0.1.60", "version=0.1.60-rc.1", "0.1.60"):
+        for loaded in ("ver=unknown target=0.1.60", "ver=0.1.60-rc.1", "0.1.60"):
             with self.subTest(loaded=loaded):
                 log = self.inputs / "receipts/roll160-t1014-20261212.log"
                 log.write_text(
-                    "ARMED tab=t1014 pid=73012\n"
+                    "ARMED tab=t1014 old=73012 ver=0.1.59\n"
                     f"2026-12-12T10:14:20Z NEW wrapper pid=23550 {loaded}\n"
                 )
 
@@ -334,8 +334,8 @@ class CheckTests(unittest.TestCase):
             with self.subTest(pid=pid):
                 log = self.inputs / "receipts/roll160-t1014-20261212.log"
                 log.write_text(
-                    "ARMED tab=t1014 pid=73012\n"
-                    f"2026-12-12T10:14:20Z NEW wrapper pid={pid} version=0.1.60\n"
+                    "ARMED tab=t1014 old=73012 ver=0.1.59\n"
+                    f"2026-12-12T10:14:20Z NEW wrapper pid={pid} ver=0.1.60\n"
                 )
 
                 result = self.check("2026-12-12T10:14:20Z")
@@ -361,8 +361,8 @@ class CheckTests(unittest.TestCase):
 
     def test_an_archived_log_does_not_take_a_reused_pid(self):
         (self.inputs / "receipts/roll159-t73q-20261101.log").write_text(
-            "ARMED tab=t73q pid=500\n"
-            "2026-11-01T09:00:00Z NEW wrapper pid=23550 version=0.1.59\n"
+            "ARMED tab=t73q old=500 ver=0.1.58\n"
+            "2026-11-01T09:00:00Z NEW wrapper pid=23550 ver=0.1.59\n"
         )
 
         result = self.check("2026-12-12T10:14:20Z")
@@ -409,13 +409,13 @@ class CheckTests(unittest.TestCase):
 
     def test_only_one_plain_version_field_names_the_loaded_version(self):
         for loaded in (
-            "target-version=0.1.60 version=unknown",
-            "version=0.1.60 version=0.1.59",
+            "target-ver=0.1.60 ver=unknown",
+            "ver=0.1.60 ver=0.1.59",
         ):
             with self.subTest(loaded=loaded):
                 log = self.inputs / "receipts/roll160-t1014-20261212.log"
                 log.write_text(
-                    "ARMED tab=t1014 pid=73012\n"
+                    "ARMED tab=t1014 old=73012 ver=0.1.59\n"
                     f"2026-12-12T10:14:20Z NEW wrapper pid=23550 {loaded}\n"
                 )
 
@@ -475,8 +475,8 @@ class CheckTests(unittest.TestCase):
 
     def test_a_row_that_is_not_a_receipt_does_not_take_a_pid(self):
         (self.inputs / "receipts/roll160-t10zz-20261212.log").write_text(
-            "ARMED tab=t10zz pid=600\n"
-            "2026-12-12T09:00:00Z NEW wrapper pid=23550 version=unknown\n"
+            "ARMED tab=t10zz old=600 ver=0.1.59\n"
+            "2026-12-12T09:00:00Z NEW wrapper pid=23550 ver=unknown\n"
         )
 
         result = self.check("2026-12-12T10:14:20Z")
@@ -502,14 +502,19 @@ class CheckTests(unittest.TestCase):
 
     def test_a_malformed_armed_row_binds_nothing(self):
         for armed in (
-            "ARMED tab=t704 tab=t73q pid=73012",
-            "ARMED tab=t1014 pid=unknown pid=73012",
-            "ARMED tab=t1014 pid=73012-old",
-            "ARMED pid=73012",
+            "ARMED tab=t704 tab=t73q old=73012",
+            "ARMED tab=t1014 old=unknown old=73012",
+            "ARMED tab=t1014 old=73012-old",
+            "ARMED old=73012",
+            # pid= on an ARMED row is the helper, not the starting wrapper.
+            "ARMED pid=73012 tab=t1014",
+            "2026-12-12T10:14:21Z ARMED tab=t1014 old=73012 ver=0.1.59",
+            "ARMED tab=t1014 old=73012 ver=0.1.58",
+            "ARMED tab=t1014 old=73012 ver=0.1.59\n2026-12-12T10:14:00Z STOP deadline, no roll",
         ):
             with self.subTest(armed=armed):
                 self.t1014_log(
-                    armed, "2026-12-12T10:14:20Z NEW wrapper pid=23550 version=0.1.60"
+                    armed, "2026-12-12T10:14:20Z NEW wrapper pid=23550 ver=0.1.60"
                 )
 
                 result = self.check("2026-12-12T10:14:20Z")
@@ -519,12 +524,13 @@ class CheckTests(unittest.TestCase):
 
     def test_a_row_that_only_mentions_a_new_wrapper_is_not_a_receipt(self):
         for row in (
-            "2026-12-12T10:14:20Z waiting for NEW wrapper pid=23550 version=0.1.60",
-            "NEW wrapper pid=23550 version=0.1.60 seen 2026-12-12T10:14:20Z",
-            "2026-12-12T10:14:20Z NEW wrapper pid=23550-old version=0.1.60",
+            "2026-12-12T10:14:20Z waiting for NEW wrapper pid=23550 ver=0.1.60",
+            "NEW wrapper pid=23550 ver=0.1.60 seen 2026-12-12T10:14:20Z",
+            "2026-12-12T10:14:20Z NEW wrapper pid=23550-old ver=0.1.60",
+            "2026-12-12T10:14:20Z NEW wrapper tab=t704 pid=23550 ver=0.1.60",
         ):
             with self.subTest(row=row):
-                self.t1014_log("ARMED tab=t1014 pid=73012", row)
+                self.t1014_log("ARMED tab=t1014 old=73012 ver=0.1.59", row)
 
                 result = self.check("2026-12-12T10:14:20Z")
 
@@ -533,16 +539,18 @@ class CheckTests(unittest.TestCase):
 
     def test_a_log_with_another_name_is_not_a_roll_log(self):
         log = self.inputs / "receipts/roll160-t1014-20261212.log"
-        log.rename(self.inputs / "receipts/notes.log")
+        for other in ("notes.log", "roll-t1014-20261212.log"):
+            with self.subTest(other=other):
+                log = log.rename(self.inputs / "receipts" / other)
 
-        result = self.check("2026-12-12T10:14:20Z")
+                result = self.check("2026-12-12T10:14:20Z")
 
-        self.assertEqual(self.row(result, "t1014")[5], "missing")
-        self.assertEqual(result.returncode, 1)
+                self.assertEqual(self.row(result, "t1014")[5], "missing")
+                self.assertEqual(result.returncode, 1)
 
     def test_a_row_without_an_armed_row_does_not_take_a_pid(self):
         (self.inputs / "receipts/roll160-t10zz-20261212.log").write_text(
-            "2026-12-12T09:00:00Z NEW wrapper pid=23550 version=0.1.60\n"
+            "2026-12-12T09:00:00Z NEW wrapper pid=23550 ver=0.1.60\n"
         )
 
         result = self.check("2026-12-12T10:14:20Z")
@@ -560,8 +568,9 @@ class CheckTests(unittest.TestCase):
         result = self.check("2026-12-12T10:14:20Z")
 
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("eligible starting tabs on 0.1.60: 7 of 9\n", result.stdout)
-        self.assertIn("open: 2\n", result.stdout)
+        # Two wrapper rows, one tab: the summary counts tabs.
+        self.assertIn("eligible starting tabs on 0.1.60: 7 of 8\n", result.stdout)
+        self.assertIn("open: 1\n", result.stdout)
 
     def test_unusable_input_is_an_error_not_a_result(self):
         (self.inputs / "start.json").write_text("{}")
@@ -713,8 +722,8 @@ class SnapshotTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         # The wrapper on 0.1.60 has no certain tab, so it stays open.
-        self.assertIn("eligible starting tabs on 0.1.60: 0 of 6\n", result.stdout)
-        self.assertIn("open: 6\n", result.stdout)
+        self.assertIn("eligible starting tabs on 0.1.60: 0 of 5\n", result.stdout)
+        self.assertIn("open: 5\n", result.stdout)
         self.assertIn("unclassified processes: 1\n", result.stdout)
 
     def test_without_the_terminal_list_each_tab_is_unknown(self):
@@ -745,6 +754,19 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(
             {row["tab"] for row in self.wrappers(result).values()}, {"unknown"}
         )
+        self.assertIn("hc", result.stderr)
+
+    def test_a_terminal_without_a_root_pid_leaves_each_tab_unknown(self):
+        host = {
+            "commands": {"100": "claudectl run amir4"},
+            "parents": {"100": "1", "1": "0"},
+            "images": {},
+            "tabs": {"t0": 0},
+        }
+
+        result = self.snapshot(host)
+
+        self.assertEqual(self.wrappers(result)[100]["tab"], "unknown")
         self.assertIn("hc", result.stderr)
 
     def linux_host(self, program, answer):

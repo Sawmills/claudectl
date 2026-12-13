@@ -1,2 +1,3 @@
-ARMED tab=t1014 pid=73012
-2026-12-12T10:14:20Z NEW wrapper pid=23550 version=0.1.60
+2026-12-12T07:41:19Z STOP deadline, no roll
+2026-12-12T10:13:35Z ARMED pid=18094 tab=t1014 old=73012 ver=0.1.59 zsh=54585 sid=<redacted>
+2026-12-12T10:14:20Z NEW wrapper pid=23550 ver=0.1.60
