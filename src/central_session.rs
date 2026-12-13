@@ -3590,21 +3590,23 @@ if os.read(int(sys.argv[3]), 1) == b"G":
                 monitor.pid,
                 &monitor.account.alias,
             );
-            let tasks = std::env::temp_dir()
-                .join(format!("claude-{}", unsafe { libc::geteuid() }))
-                .join(format!("flt2538-{}/tasks", std::process::id()));
             let intent = monitor.directory.join("session-end-intent.1");
             let mut hold = None;
             let mut task = None;
             match blocker {
                 "turn" => activity.idle.since = None,
                 "task" => {
-                    std::fs::create_dir_all(&tasks).unwrap();
+                    let uid = unsafe { libc::geteuid() };
+                    let root = std::env::temp_dir().join(format!("claude-{uid}"));
+                    std::fs::create_dir_all(&root).unwrap();
+                    let scratch = tempfile::tempdir_in(root).unwrap();
+                    let tasks = scratch.path().join("tasks");
+                    std::fs::create_dir(&tasks).unwrap();
                     let output = std::fs::File::create(tasks.join("task.output")).unwrap();
                     let mut command = Command::new("/bin/sleep");
                     command.arg("30").stdout(output);
                     command.process_group(monitor.pid as i32);
-                    task = Some(command.spawn().unwrap());
+                    task = Some((command.spawn().unwrap(), scratch));
                 }
                 "hold" => hold = Some(admission_hold(&monitor.paths.home, monitor.pid)),
                 _ => atomic(&intent, &json!({"at":now(),"session_id":"s"})).unwrap(),
@@ -3622,10 +3624,9 @@ if os.read(int(sys.argv[3]), 1) == b"G":
                 assert_eq!(take_requests(), [""; 0], "{blocker}");
 
                 activity.idle.since = Some(now());
-                if let Some(mut task) = task {
+                if let Some((mut task, _scratch)) = task {
                     task.kill().unwrap();
                     task.wait().unwrap();
-                    std::fs::remove_dir_all(tasks.parent().unwrap()).unwrap();
                 }
                 if let Some(hold) = hold {
                     std::fs::remove_file(hold).unwrap();
