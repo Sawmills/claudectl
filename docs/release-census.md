@@ -85,13 +85,17 @@ A `conflict` has one of these causes:
   tab one time.
 - No `ARMED` row binds one tab, one starting PID and its version.
 - The log name, the `ARMED` row or the `NEW wrapper` row name different tabs.
-- The `ARMED` row binds a PID or a version that is not the starting one.
+- The `ARMED` row binds a PID or a version that is not the starting one, or
+  its `ver=` is blank and the starting version is not exact.
 - The `ARMED` row is later than the `NEW wrapper` row.
 - The receipt is older than the release start or the starting snapshot.
-- The `NEW wrapper` row gives no new PID, a starting PID, or a PID that
-  another tab has in a receipt or in a census after the receipt.
+- The `NEW wrapper` or `RECEIPT` row gives no new PID, a starting PID, or a
+  PID that another tab has in a receipt or in a census after the receipt.
 - A census after the receipt shows the new PID on another version, or as a
   command that is not a wrapper.
+- A `RECEIPT` row does not name the tab of its log, or two `RECEIPT` rows for
+  the tab give different new PIDs or versions.
+- A census after a `RECEIPT` row shows the tab on another version.
 - An exemption or retirement names a different PID.
 - A retirement is older than the starting snapshot. An exemption can be older,
   because an owner can exempt a tab before the release.
@@ -102,22 +106,31 @@ A `conflict` has one of these causes:
 
 Roll logs are the Guide roll logs: `*.log` files named
 `roll<release>-<tab>-<YYYYMMDD>.log`. The check ignores a file with another
-name. It reads three kinds of row and ignores the others:
+name. The directory can also hold the logs of prior releases: the check ignores
+a receipt from before `--since` for another version. An old receipt for the
+target version is a conflict. It reads four kinds of row and ignores the others:
 
 ```text
 2026-12-12T07:41:19Z STOP deadline, no roll
 2026-12-12T10:13:35Z ARMED pid=18094 tab=t1014 old=73012 ver=0.1.59 zsh=54585 sid=<redacted>
 2026-12-12T10:14:20Z NEW wrapper pid=23550 ver=0.1.60
+2026-12-13T10:16:46Z RECEIPT tab=t1mm new_pid=54792 ver=claudectl 0.1.61; recovered by hand
 ```
 
 - `ARMED` binds the tab (`tab=`) to its starting PID (`old=`) and the version
   of that wrapper (`ver=`). `pid=` on this row is the roll helper and is not
-  read.
+  read. A blank `ver=` means that the wrapper exited before the row; the
+  starting snapshot then gives the version.
 - `STOP` ends the `ARMED` row before it. A retry needs a new `ARMED` row.
 - `NEW wrapper` is the receipt. It must start with a UTC time that ends in `Z`
   and give the new PID (`pid=`) and the exact loaded version (`ver=`). It
   uses the last `ARMED` row before it, and uses it up: a second attempt needs
   its own `ARMED` row.
+- `RECEIPT` is a manual receipt for a tab that was recovered without the roll
+  helper. It needs no `ARMED` row. It must start with a UTC time and give the
+  tab (`tab=`), the new PID (`new_pid=`) and the loaded version (`ver=`, with
+  or without `claudectl` before the number). Text after a semicolon is a
+  comment.
 
 Each field that the check reads must occur one time only in its row, with a
 whole value: a tab name, a positive PID, an exact version. A time can have up

@@ -714,6 +714,162 @@ class CheckTests(unittest.TestCase):
         self.assertIn("eligible starting tabs on 0.1.60: 7 of 8\n", result.stdout)
         self.assertIn("open: 1\n", result.stdout)
 
+    def test_a_blank_armed_version_is_the_one_of_the_starting_pid(self):
+        # The v0.1.61 recovery of t704: the old wrapper exited before ARMED.
+        def rows(old, version, *more):
+            return (
+                f"2026-12-12T10:14:07Z ARMED pid=58589 tab=t1014 old={old} ver={version} zsh=1508",
+                "2026-12-12T10:14:07Z RELAUNCH_ONLY: old wrapper must be gone",
+                "2026-12-12T10:14:11Z OLD wrapper gone; tab now: none zsh",
+                *more,
+                "2026-12-12T10:14:20Z NEW wrapper pid=58647 ver=0.1.60",
+            )
+
+        for rolled, armed in (
+            (True, rows(73012, "")),
+            (False, rows(73013, "")),
+            (False, rows(73012, "0.1.58")),
+            (False, rows(73012, "unknown")),
+            (False, rows(73012, " ver=0.1.58")),
+            (False, rows(73012, " 0.1.58")),
+            (False, rows(73012, "", "2026-12-12T10:14:12Z STOP deadline, no roll")),
+        ):
+            with self.subTest(armed=armed[0], rows=len(armed)):
+                self.t1014_log(*armed)
+
+                result = self.check("2026-12-12T10:14:20Z")
+
+                self.assertEqual(
+                    self.row(result, "t1014")[5], "rolled" if rolled else "conflict"
+                )
+                self.assertEqual(result.returncode, 0 if rolled else 1)
+
+    def test_a_blank_armed_version_needs_a_known_starting_version(self):
+        self.rewrite(
+            "start.json",
+            '"pid": 73012, "form": "server run", "version": "0.1.59"',
+            '"pid": 73012, "form": "server run", "version": "0.1.59-old"',
+        )
+        self.t1014_log(
+            "ARMED tab=t1014 old=73012 ver=",
+            "2026-12-12T10:14:20Z NEW wrapper pid=58647 ver=0.1.60",
+        )
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(self.row(result, "t1014")[5], "conflict")
+
+    def test_a_blank_armed_version_of_a_later_arrival_does_not_take_a_pid(self):
+        (self.inputs / "receipts/roll160-t10zz-20261212.log").write_text(
+            "ARMED tab=t10zz old=600 ver=\n"
+            "2026-12-12T09:00:00Z NEW wrapper pid=23550 ver=0.1.60\n"
+        )
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(self.row(result, "t1014")[5], "rolled")
+
+    def test_a_manual_receipt_closes_a_recovered_tab(self):
+        # The v0.1.61 recovery of t1mm, which the roll helper did not do.
+        row = (
+            "2026-12-12T10:14:20Z RECEIPT tab=t1014 new_pid=54793 claude_pid=54874"
+            " ver=claudectl 0.1.60 acct=<redacted> sid=<redacted> model=claude-opus-5-5;"
+            " recovered by hand about 09:58Z to 10:05Z (login failure),"
+            " not by the roll helper; ps and version verified"
+        )
+        for state, rows in (
+            ("rolled", (row,)),
+            ("rolled", (row, row)),
+            ("rolled", (row.replace("claudectl 0.1.60", "0.1.60"),)),
+            ("rolled", ("2026-12-12T10:14:20Z RECEIPT tab=t1014 new_pid=54793 ver=0.1.60; ok",)),
+            ("rolled", ("2026-12-12T10:14:20Z RECEIPT tab=t1014 new_pid=54793 ver=0.1.60 ; ok",)),
+            ("conflict", (row.replace("10:14:20Z", "07:00:40Z"),)),
+            ("conflict", (row.replace("new_pid=54793", "new_pid=73012"),)),
+            ("conflict", (row.replace("new_pid=54793", "new_pid=11934"),)),
+            ("conflict", (row.replace("new_pid=54793 ", ""),)),
+            ("conflict", (row.replace("tab=t1014", "tab=t704"),)),
+            ("conflict", (row.replace("tab=t1014 ", ""),)),
+            ("conflict", (row, row.replace("new_pid=54793", "new_pid=54794"))),
+            ("conflict", (
+                row,
+                row.replace("0.1.60", "0.1.59").replace("new_pid=54793", "new_pid=54794"),
+            )),
+            ("conflict", (
+                row.replace("0.1.60", "0.1.59"),
+                row.replace("0.1.60", "0.1.59").replace("new_pid=54793", "new_pid=54794"),
+            )),
+            ("conflict", (row, row.replace("0.1.60", "0.1.59"))),
+            ("missing", (row.replace("0.1.60", "0.1.59"),)),
+            ("missing", (row.replace("10:14:20Z", "10:14:21Z"),)),
+            ("missing", (row.replace("RECEIPT", "expected RECEIPT"),)),
+        ):
+            with self.subTest(rows=rows):
+                self.t1014_log(*rows)
+
+                result = self.check("2026-12-12T10:14:20Z")
+
+                self.assertEqual(self.row(result, "t1014")[5], state)
+                self.assertEqual(result.returncode, 0 if state == "rolled" else 1)
+
+    def test_a_later_census_must_agree_with_a_manual_receipt(self):
+        self.t1014_log("2026-12-12T10:14:20Z RECEIPT tab=t1014 new_pid=54793 ver=0.1.60")
+        for state, pid, version in (
+            ("rolled", 54793, "0.1.60"),
+            ("rolled", 60000, "0.1.60"),
+            ("conflict", 54793, "0.1.59"),
+            ("conflict", 60000, "0.1.59"),
+            ("conflict", 73012, "0.1.59"),
+        ):
+            with self.subTest(pid=pid, version=version):
+                def change(later):
+                    row = [row for row in later["wrappers"] if row["tab"] == "t1014"]
+                    row[0].update(pid=pid, version=version)
+
+                result = self.check("2026-12-13T01:14:00Z", *self.later_census(change))
+
+                self.assertEqual(self.row(result, "t1014")[5], state)
+
+    def test_a_manual_receipt_takes_its_pid(self):
+        self.t1014_log("2026-12-12T10:14:20Z RECEIPT tab=t1014 new_pid=23101 ver=0.1.60")
+
+        result = self.check("2026-12-12T10:14:20Z")
+
+        self.assertEqual(self.row(result, "t1014")[5], "conflict")
+        self.assertEqual(self.row(result, "t704")[4], "conflict")
+
+    def test_a_shared_directory_can_hold_the_logs_of_the_prior_release(self):
+        # One prior log is a roll and one is a manual recovery, both before --since.
+        for tab, row in (
+            ("t1014", "ARMED tab=t1014 old=500 ver=0.1.58\n"
+                      "2026-12-11T09:00:00Z NEW wrapper pid=73012 ver={}\n"),
+            ("t704", "2026-12-11T09:00:00Z RECEIPT tab=t704 new_pid=54792 ver=claudectl {}\n"),
+        ):
+            with self.subTest(tab=tab):
+                receipts = self.inputs / "receipts"
+                prior = receipts / f"roll159-{tab}-20261211.log"
+                prior.write_text(row.format("0.1.59"))
+
+                result = self.check("2026-12-12T10:14:20Z")
+                self.assertIn("result: COMPLETE\n", result.stdout)
+                self.assertNotIn("conflict", result.stdout)
+
+                # Without its own receipt the tab is open, and the prior log is no conflict.
+                own = receipts / f"roll160-{tab}-20261212.log"
+                kept = own.read_text()
+                own.unlink()
+                state = 5 if tab == "t1014" else 4
+                result = self.check("2026-12-12T10:14:20Z")
+                self.assertEqual(self.row(result, tab)[state], "missing")
+                self.assertIn("no 0.1.60 receipt", result.stdout)
+
+                # The same row for the target version is a reused receipt.
+                prior.write_text(row.format("0.1.60"))
+                result = self.check("2026-12-12T10:14:20Z")
+                self.assertEqual(self.row(result, tab)[state], "conflict")
+                self.assertEqual(result.returncode, 1)
+                own.write_text(kept)
+                prior.unlink()
+
     def test_unusable_input_is_an_error_not_a_result(self):
         (self.inputs / "start.json").write_text("{}")
 
