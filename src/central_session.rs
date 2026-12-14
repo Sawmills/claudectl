@@ -4004,77 +4004,90 @@ if os.read(int(sys.argv[3]), 1) == b"G":
 
     #[cfg(unix)]
     #[test]
-    fn dropping_a_session_allows_an_in_flight_session_end_to_finish() {
+    fn dropping_a_session_drains_session_end_or_times_out_a_stuck_hook() {
         use super::super::restart_gate::{admission, signal_order};
         use std::sync::mpsc;
 
-        for waiting_for_signal_order in [true, false] {
+        for (phase, stuck) in [
+            ("initial intent", false),
+            ("signal", false),
+            ("admission", false),
+            ("signal", true),
+            ("admission", true),
+        ] {
             let (_home, session) = session_fixture();
             let dir = session.directory().to_owned();
             let status = dir.join("restart-status.json");
             atomic(&status, &json!({"at":1,"session_id":"s","deferred":true})).unwrap();
-            let (lock, marker) = if waiting_for_signal_order {
-                (
-                    signal_order(&dir, true).unwrap(),
-                    format!("session-end-intent.{}", std::process::id()),
-                )
-            } else {
-                (admission(&dir).unwrap(), "hook.lock.opened".into())
-            };
-            std::thread::scope(|scope| {
-                let hook = scope.spawn(|| {
-                    super::super::renew::record_hook(
-                        dir.parent().unwrap(),
-                        &dir,
-                        r#"{"hook_event_name":"SessionEnd","session_id":"s","reason":"other"}"#,
-                        2,
-                    )
-                });
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while !dir.join(&marker).exists() {
-                    assert!(Instant::now() < deadline, "hook did not reach {marker}");
-                    std::thread::sleep(Duration::from_millis(2));
+            let intent = dir.join(format!("session-end-intent.{}", std::process::id()));
+            let lock = match phase {
+                "initial intent" => {
+                    // The native hook has published its first record, before hook-pending.
+                    atomic(&intent, &json!({"at":2,"session_id":null})).unwrap();
+                    None
                 }
-                let (starting, started) = mpsc::sync_channel(0);
-                let (finished, dropped) = mpsc::channel();
-                scope.spawn(move || {
-                    starting.send(()).unwrap();
-                    drop(session);
-                    finished.send(()).unwrap();
+                "signal" => {
+                    let order = signal_order(&dir, true).unwrap();
+                    order.set_len(u64::from(stuck)).unwrap();
+                    Some(order)
+                }
+                _ => Some(admission(&dir).unwrap()),
+            };
+            let directory = &dir;
+            let sessions = directory.parent().unwrap();
+            std::thread::scope(|scope| {
+                let (resume, paused) = mpsc::channel();
+                let hook = scope.spawn(move || {
+                    paused.recv().unwrap();
+                    let session_end = !(phase == "admission" && stuck);
+                    let input: &[u8] = if session_end {
+                        br#"{"hook_event_name":"SessionEnd","session_id":"s","reason":"other"}"#
+                    } else {
+                        br#"{"hook_event_name":"Stop","session_id":"s","transcript_path":"chat.jsonl"}"#
+                    };
+                    super::super::renew::hook_from(sessions, directory, input, 2, session_end)
                 });
-                started.recv().unwrap();
-                let early = dropped.recv_timeout(Duration::from_millis(50)).is_ok();
-                drop(lock);
-                let published = hook.join().unwrap();
-                assert!(
-                    !early,
-                    "session removed while SessionEnd was pending at {marker}"
-                );
-                published.unwrap();
-                dropped.recv_timeout(Duration::from_secs(5)).unwrap();
-            });
-            assert!(!status.try_exists().unwrap());
-            assert!(!dir.try_exists().unwrap());
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_stuck_hook_cannot_keep_a_dropped_session_alive() {
-        let (_home, session) = session_fixture();
-        let dir = session.directory().to_owned();
-        let lock = super::super::restart_gate::hook_admission(&dir).unwrap();
-        std::thread::scope(|scope| {
-            let (finished, dropped) = std::sync::mpsc::channel();
-            scope.spawn(move || {
+                if lock.is_some() {
+                    resume.send(()).unwrap();
+                    let ready = || match phase {
+                        "signal" => private_read(&intent)
+                            .ok()
+                            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                            .is_some_and(|v| v["session_id"] == "s"),
+                        _ => dir.join("hook.lock.opened").exists(),
+                    };
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !ready() {
+                        assert!(Instant::now() < deadline, "hook did not reach {phase}");
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                let (finished, dropped) = mpsc::channel();
+                let release = scope.spawn(move || {
+                    let wait = Duration::from_millis(if stuck { 5_000 } else { 50 });
+                    let early = dropped.recv_timeout(wait).is_ok();
+                    if lock.is_none() {
+                        resume.send(()).unwrap();
+                    }
+                    drop(lock);
+                    early
+                });
                 drop(session);
                 let _ = finished.send(());
+                assert_eq!(release.join().unwrap(), stuck, "teardown at {phase}");
+                let result = hook.join().unwrap();
+                if stuck {
+                    assert!(result.is_err(), "late hook published after teardown");
+                } else {
+                    result.unwrap();
+                }
             });
-            let result = dropped.recv_timeout(Duration::from_secs(5));
-            drop(lock);
-            result.expect("session teardown stalled on hook.lock");
-        });
-        assert!(!dir.try_exists().unwrap());
+            assert!(!status.try_exists().unwrap());
+            assert!(
+                !dir.try_exists().unwrap(),
+                "SessionEnd recreated the run directory"
+            );
+        }
     }
 
     #[cfg(unix)]

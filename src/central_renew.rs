@@ -2,7 +2,7 @@
 //! A different token revision alone does not restart a healthy Claude session.
 use std::ffi::{OsStr, OsString};
 
-use super::atomic;
+use super::atomic_in_existing_dir;
 
 /// Idle time after the last turn before a restart (ms).
 pub(super) const IDLE_AFTER_STOP_MS: i64 = 600_000;
@@ -412,7 +412,7 @@ pub(super) fn record_model_transcript(
             .ok()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
         if previous.as_ref() != Some(&location) {
-            atomic(&file, &location)?;
+            atomic_in_existing_dir(&file, &location)?;
         }
     }
     Ok(())
@@ -772,7 +772,9 @@ fn mark_hook_error(dir: &std::path::Path) {
 
 fn publish_hook_intent(dir: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
     let pending = dir.join(format!("hook-pending.{}", std::process::id()));
-    if let Err(error) = atomic(&pending, &serde_json::json!({"pid": std::process::id()})) {
+    if let Err(error) =
+        atomic_in_existing_dir(&pending, &serde_json::json!({"pid": std::process::id()}))
+    {
         mark_hook_error(dir);
         let _ = std::fs::remove_file(&pending);
         return Err(error);
@@ -791,13 +793,13 @@ fn publish_session_end_intent(
         let mut record = serde_json::json!({"at": at, "session_id": session});
         // Even an input-blocked hook is a veto. Only promote the completed,
         // non-user shutdown after it has observed our signal under the same lock.
-        atomic(&marker, &record)?;
+        atomic_in_existing_dir(&marker, &record)?;
         #[cfg(unix)]
         if reason == Some("other") {
             let order = super::restart_gate::signal_order(dir, true)?;
             if order.metadata()?.len() == 1 {
                 record["owned_shutdown"] = true.into();
-                atomic(&marker, &record)?;
+                atomic_in_existing_dir(&marker, &record)?;
                 return Ok(SessionEnd::OwnedShutdown);
             }
         }
@@ -806,7 +808,7 @@ fn publish_session_end_intent(
         Ok(SessionEnd::Stop)
     })()
     .inspect_err(|_| {
-        let _ = atomic(
+        let _ = atomic_in_existing_dir(
             &dir.join("session-end-error"),
             &serde_json::json!({"at":at,"session_id":session}),
         );
@@ -1633,7 +1635,7 @@ mod tests {
         use std::io::Write;
         let directory = tempfile::tempdir().unwrap();
         let transcript = directory.path().join("transcript.jsonl");
-        atomic(
+        atomic_in_existing_dir(
             &directory.path().join("model-transcript.json"),
             &serde_json::json!({"path":transcript,"session_id":"s"}),
         )

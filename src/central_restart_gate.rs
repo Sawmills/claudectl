@@ -473,7 +473,7 @@ pub(super) fn teardown_admission(directory: &Path) -> Option<Admission> {
     loop {
         if let Ok(hook) = try_hook_admission(directory)
             && let Ok(restart) = try_admission(directory)
-            && matches!(hook_pending(directory, process_live), Ok(None))
+            && matches!(unfinished_hook(directory), Ok(false))
         {
             return Some(Admission {
                 _restart: Some(restart),
@@ -485,6 +485,23 @@ pub(super) fn teardown_admission(directory: &Path) -> Option<Admission> {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn unfinished_hook(directory: &Path) -> Result<bool> {
+    for entry in std::fs::read_dir(directory)? {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        // Native SessionEnd publishes its PID before the ordinary pending marker.
+        let pid = name
+            .strip_prefix("session-end-intent.")
+            .or_else(|| name.strip_prefix("hook-pending."));
+        if let Some(pid) = pid.and_then(|s| s.parse::<u32>().ok()).filter(|&p| p != 0)
+            && process_live(pid)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// One gate per live Claude child. All automatic restart callers cross `check`.
@@ -1702,16 +1719,15 @@ fn completed_stop_covers(directory: &Path, status: &Value) -> Result<bool> {
     let mut covered = false;
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
-        if !entry
-            .file_name()
-            .as_bytes()
-            .starts_with(b"session-end-intent.done.")
-        {
+        let name = entry.file_name();
+        if !name.as_bytes().starts_with(b"session-end-intent.done.") {
             continue;
         }
         let receipt: Value = serde_json::from_slice(&private_read(&entry.path())?)?;
         let ended_at = receipt["at"].as_i64().context("invalid SessionEnd time")?;
-        let session = &receipt["session_id"];
+        let session = receipt
+            .get("session_id")
+            .context("missing SessionEnd session_id")?;
         anyhow::ensure!(
             session.is_null() || session.is_string(),
             "invalid SessionEnd session_id"
@@ -2142,14 +2158,9 @@ mod tests {
         let dir = root(&paths).join("sessions/run-ended");
         private_dir(&dir).unwrap();
         File::create(dir.join("owner.lock")).unwrap();
-        atomic(
-            &dir.join("restart-status.json"),
-            &json!({
-                "run":"run-ended","alias":"work","at":20,"session_id":"s","deferred":true,
-                "reason":"quiet_window","stage":"deferred","restart_deferred_total":7
-            }),
-        )
-        .unwrap();
+        let status = json!({"run":"run-ended","alias":"work","at":20,"session_id":"s",
+            "deferred":true,"reason":"quiet_window","stage":"deferred","restart_deferred_total":7});
+        atomic(&dir.join("restart-status.json"), &status).unwrap();
         (home, paths, dir)
     }
 
@@ -2180,6 +2191,13 @@ mod tests {
             atomic(&status, &legacy).unwrap();
             assert!(deferred_sessions(&paths).unwrap().is_empty());
         }
+        let receipt = dir.join(format!("session-end-intent.done.{}.20", std::process::id()));
+        atomic(&receipt, &json!({"at":20,"session_id":null})).unwrap();
+        assert!(deferred_sessions(&paths).unwrap().is_empty());
+        atomic(&receipt, &json!({"at":20})).unwrap();
+        let rows = deferred_sessions(&paths).unwrap();
+        assert_eq!(rows.len(), 1, "incomplete receipt hid an unbound deferral");
+        assert_eq!(rows[0]["reason"], "stale_run");
     }
 
     #[test]
@@ -2234,18 +2252,9 @@ mod tests {
             ("previous incarnation".into(), "stale_hold", "blocked"),
             (process_start(pid).unwrap(), "explicit_hold", "deferred"),
         ] {
-            atomic(
-                &hold_path(&paths.home, &dir).unwrap(),
-                &Hold {
-                    run: "run-ended".into(),
-                    alias: "work".into(),
-                    reason: "maintenance".into(),
-                    owner_pid: pid,
-                    owner_started,
-                    at: 10,
-                },
-            )
-            .unwrap();
+            let hold = json!({"run":"run-ended","alias":"work","reason":"maintenance",
+                "owner_pid":pid,"owner_started":owner_started,"at":10});
+            atomic(&hold_path(&paths.home, &dir).unwrap(), &hold).unwrap();
             let rows = deferred_sessions(&paths).unwrap();
             assert_eq!(rows.len(), 1);
             let row = &rows[0];

@@ -156,8 +156,15 @@ pub(super) fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 pub(super) fn atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    private_dir(path.parent().context("file has no parent")?)?;
+    atomic_in_existing_dir(path, value)
+}
+/// Hook publication must fail if the wrapper has already removed the run directory.
+pub(super) fn atomic_in_existing_dir<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let parent = path.parent().context("file has no parent")?;
-    private_dir(parent)?;
+    if !std::fs::symlink_metadata(parent)?.is_dir() {
+        bail!("server directory must be a real directory");
+    }
     if std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_file() || m.file_type().is_symlink()) {
         bail!("server state must be a regular file");
     }
