@@ -676,7 +676,7 @@ pub(super) fn record_transcript(directory: &Path, event: &Value) -> Result<()> {
         event["transcript_path"].as_str(),
         event["session_id"].as_str(),
     ) {
-        atomic(
+        atomic_in_existing_dir(
             &directory.join(TRANSCRIPT),
             &json!({"path":path,"session_id":session}),
         )?;
