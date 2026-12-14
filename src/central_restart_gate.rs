@@ -467,6 +467,26 @@ pub(super) struct Admission {
     _hook: Option<File>,
 }
 
+/// Let hooks that published intent before taking the locks finish their writes.
+pub(super) fn teardown_admission(directory: &Path) -> Option<Admission> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        if let Ok(hook) = try_hook_admission(directory)
+            && let Ok(restart) = try_admission(directory)
+            && matches!(hook_pending(directory, process_live), Ok(None))
+        {
+            return Some(Admission {
+                _restart: Some(restart),
+                _hook: Some(hook),
+            });
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// One gate per live Claude child. All automatic restart callers cross `check`.
 pub(super) struct Gate {
     directory: PathBuf,
@@ -1673,9 +1693,45 @@ pub fn hold(paths: &Paths, command: HoldCommand) -> Result<()> {
     Ok(())
 }
 
+/// A completed Stop receipt covers only deferrals at or before that exit.
+fn completed_stop_covers(directory: &Path, status: &Value) -> Result<bool> {
+    let Some(at) = status["at"].as_i64() else {
+        return Ok(false);
+    };
+    // Inspect every receipt: one unreadable record makes the evidence uncertain.
+    let mut covered = false;
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .as_bytes()
+            .starts_with(b"session-end-intent.done.")
+        {
+            continue;
+        }
+        let receipt: Value = serde_json::from_slice(&private_read(&entry.path())?)?;
+        let ended_at = receipt["at"].as_i64().context("invalid SessionEnd time")?;
+        let session = &receipt["session_id"];
+        anyhow::ensure!(
+            session.is_null() || session.is_string(),
+            "invalid SessionEnd session_id"
+        );
+        // The native hook omits owned_shutdown on a clean stop.
+        let stop = match receipt.get("owned_shutdown") {
+            None => true,
+            Some(v) => !v.as_bool().context("invalid owned_shutdown flag")?,
+        };
+        covered |= stop
+            && ended_at >= at
+            && (status["session_id"].is_null() || &status["session_id"] == session);
+    }
+    Ok(covered)
+}
+
 /// Current deferred sessions, including holds retained after wrapper/process exit.
 pub fn deferred_sessions(paths: &Paths) -> Result<Vec<Value>> {
     let mut rows = BTreeMap::new();
+    let mut ended = BTreeMap::new();
     let sessions = root(paths).join("sessions");
     match std::fs::read_dir(&sessions) {
         Ok(entries) => {
@@ -1693,6 +1749,10 @@ pub fn deferred_sessions(paths: &Paths) -> Result<Vec<Value>> {
                             let live = owner_live(&directory);
                             let value = if live {
                                 value
+                            } else if completed_stop_covers(&directory, &value).unwrap_or(false) {
+                                // Only an independent hold still needs this run's diagnostics.
+                                ended.insert(run_id(&directory)?.to_owned(), value);
+                                continue;
                             } else {
                                 let mut stale = value;
                                 stale["reason"] = "stale_run".into();
@@ -1745,9 +1805,15 @@ pub fn deferred_sessions(paths: &Paths) -> Result<Vec<Value>> {
                     || !process_start(hold.owner_pid)
                         .is_ok_and(|start| start == hold.owner_started);
                 let row = rows.entry(run.into()).or_insert_with(|| {
-                    json!({"run":run,"alias":hold.alias,
-                "deferred":true,"reason":if stale {"stale_hold"} else {"explicit_hold"},
-                "stage":if stale {"blocked"} else {"deferred"}})
+                    let mut row = ended
+                        .remove(run)
+                        .unwrap_or_else(|| json!({"run":run,"alias":hold.alias,"deferred":true}));
+                    row["reason"] = "explicit_hold".into();
+                    row["stage"] = "deferred".into();
+                    if let Some(attention) = row.get_mut("attention_required") {
+                        *attention = false.into();
+                    }
+                    row
                 });
                 if stale {
                     row["reason"] = "stale_hold".into();
@@ -2068,6 +2134,126 @@ mod tests {
     fn status_reason(gate: &Gate) -> Value {
         let bytes = private_read(&gate.directory.join("restart-status.json")).unwrap();
         serde_json::from_slice::<Value>(&bytes).unwrap()["reason"].clone()
+    }
+
+    fn deferred_run() -> (tempfile::TempDir, Paths, PathBuf) {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path().to_owned());
+        let dir = root(&paths).join("sessions/run-ended");
+        private_dir(&dir).unwrap();
+        File::create(dir.join("owner.lock")).unwrap();
+        atomic(
+            &dir.join("restart-status.json"),
+            &json!({
+                "run":"run-ended","alias":"work","at":20,"session_id":"s","deferred":true,
+                "reason":"quiet_window","stage":"deferred","restart_deferred_total":7
+            }),
+        )
+        .unwrap();
+        (home, paths, dir)
+    }
+
+    #[test]
+    fn a_completed_session_end_covers_an_orphaned_deferral() {
+        let (_home, paths, dir) = deferred_run();
+        let owner = File::open(dir.join("owner.lock")).unwrap();
+        owner.lock().unwrap();
+        super::super::renew::record_hook(
+            dir.parent().unwrap(),
+            &dir,
+            r#"{"hook_event_name":"SessionEnd","session_id":"s"}"#,
+            20,
+        )
+        .unwrap();
+        assert_eq!(
+            deferred_sessions(&paths).unwrap()[0]["reason"],
+            "quiet_window"
+        );
+        drop(owner);
+        let rows = deferred_sessions(&paths).unwrap();
+        assert!(rows.is_empty(), "{rows:?}");
+        let status = dir.join("restart-status.json");
+        for legacy in [
+            json!({"deferred":true,"at":19}),
+            json!({"deferred":true,"at":19,"session_id":null}),
+        ] {
+            atomic(&status, &legacy).unwrap();
+            assert!(deferred_sessions(&paths).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn an_orphaned_deferral_stays_blocked_without_a_valid_covering_stop() {
+        let (_home, paths, dir) = deferred_run();
+        let assert_stale = || {
+            let rows = deferred_sessions(&paths).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["reason"], "stale_run");
+            assert_eq!(rows[0]["stage"], "blocked");
+            assert_eq!(rows[0]["attention_required"], true);
+        };
+        assert_stale();
+        let stop = json!({"at":21,"session_id":"s","owned_shutdown":false});
+        atomic(&dir.join("session-end-intent.1"), &stop).unwrap();
+        assert_stale();
+        let done = dir.join("session-end-intent.done.1.21");
+        for receipt in [
+            json!({"at":19,"session_id":"s"}),
+            json!({"at":21,"session_id":"other"}),
+            json!({"at":21,"session_id":null}),
+            json!({"at":21,"session_id":"s","owned_shutdown":true}),
+            json!({"at":21,"session_id":"s","owned_shutdown":"false"}),
+            json!({"session_id":"s"}),
+            json!([21, "s", false]),
+        ] {
+            atomic(&done, &receipt).unwrap();
+            assert_stale();
+        }
+        atomic(&done, &stop).unwrap();
+        let damaged = dir.join("session-end-intent.done.2.21");
+        atomic(&damaged, &stop).unwrap();
+        std::fs::write(&damaged, b"{").unwrap();
+        assert_stale();
+        std::fs::remove_file(&damaged).unwrap();
+        std::fs::create_dir(&damaged).unwrap();
+        assert_stale();
+        std::fs::remove_dir(&damaged).unwrap();
+        assert!(deferred_sessions(&paths).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_completed_session_end_keeps_the_hold_and_its_deferral_count() {
+        let (_home, paths, dir) = deferred_run();
+        atomic(
+            &dir.join("session-end-intent.done.1.21"),
+            &json!({"at":21,"session_id":"s"}),
+        )
+        .unwrap();
+        let pid = std::process::id();
+        for (owner_started, reason, stage) in [
+            ("previous incarnation".into(), "stale_hold", "blocked"),
+            (process_start(pid).unwrap(), "explicit_hold", "deferred"),
+        ] {
+            atomic(
+                &hold_path(&paths.home, &dir).unwrap(),
+                &Hold {
+                    run: "run-ended".into(),
+                    alias: "work".into(),
+                    reason: "maintenance".into(),
+                    owner_pid: pid,
+                    owner_started,
+                    at: 10,
+                },
+            )
+            .unwrap();
+            let rows = deferred_sessions(&paths).unwrap();
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!(row["reason"], reason);
+            assert_eq!(row["stage"], stage);
+            assert_eq!(row["attention_required"] == true, reason == "stale_hold");
+            assert_eq!(row["restart_deferred_total"], 7);
+        }
     }
 
     #[test]

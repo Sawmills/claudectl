@@ -19,6 +19,28 @@ pub struct Session {
     /// renewing. The guard leaves expiry to `server run` and skips a renewing session.
     renewal: String,
 }
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        use std::io::ErrorKind::{DirectoryNotEmpty, NotFound};
+
+        let dir = self.directory.path();
+        #[cfg(unix)]
+        let _admission = super::restart_gate::teardown_admission(dir);
+        // Retire the cached status under the owner lease even if a late rename
+        // interrupts recursive removal.
+        let _ = std::fs::remove_file(dir.join("restart-status.json"));
+        for _ in 0..3 {
+            match std::fs::remove_dir_all(dir) {
+                Err(e) if matches!(e.kind(), NotFound | DirectoryNotEmpty) && dir.exists() => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => break,
+            }
+        }
+    }
+}
+
 /// The Claude settings file for `dir`: every hook event the renewal monitor reads runs
 /// `hook server hook <dir>`.
 fn write_hook_settings(dir: &Path, hook: &Path) -> Result<PathBuf> {
@@ -3978,6 +4000,81 @@ if os.read(int(sys.argv[3]), 1) == b"G":
         };
         let session = Session::new(&paths, &account, access).unwrap();
         (home, session)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_session_allows_an_in_flight_session_end_to_finish() {
+        use super::super::restart_gate::{admission, signal_order};
+        use std::sync::mpsc;
+
+        for waiting_for_signal_order in [true, false] {
+            let (_home, session) = session_fixture();
+            let dir = session.directory().to_owned();
+            let status = dir.join("restart-status.json");
+            atomic(&status, &json!({"at":1,"session_id":"s","deferred":true})).unwrap();
+            let (lock, marker) = if waiting_for_signal_order {
+                (
+                    signal_order(&dir, true).unwrap(),
+                    format!("session-end-intent.{}", std::process::id()),
+                )
+            } else {
+                (admission(&dir).unwrap(), "hook.lock.opened".into())
+            };
+            std::thread::scope(|scope| {
+                let hook = scope.spawn(|| {
+                    super::super::renew::record_hook(
+                        dir.parent().unwrap(),
+                        &dir,
+                        r#"{"hook_event_name":"SessionEnd","session_id":"s","reason":"other"}"#,
+                        2,
+                    )
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !dir.join(&marker).exists() {
+                    assert!(Instant::now() < deadline, "hook did not reach {marker}");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let (starting, started) = mpsc::sync_channel(0);
+                let (finished, dropped) = mpsc::channel();
+                scope.spawn(move || {
+                    starting.send(()).unwrap();
+                    drop(session);
+                    finished.send(()).unwrap();
+                });
+                started.recv().unwrap();
+                let early = dropped.recv_timeout(Duration::from_millis(50)).is_ok();
+                drop(lock);
+                let published = hook.join().unwrap();
+                assert!(
+                    !early,
+                    "session removed while SessionEnd was pending at {marker}"
+                );
+                published.unwrap();
+                dropped.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+            assert!(!status.try_exists().unwrap());
+            assert!(!dir.try_exists().unwrap());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_hook_cannot_keep_a_dropped_session_alive() {
+        let (_home, session) = session_fixture();
+        let dir = session.directory().to_owned();
+        let lock = super::super::restart_gate::hook_admission(&dir).unwrap();
+        std::thread::scope(|scope| {
+            let (finished, dropped) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                drop(session);
+                let _ = finished.send(());
+            });
+            let result = dropped.recv_timeout(Duration::from_secs(5));
+            drop(lock);
+            result.expect("session teardown stalled on hook.lock");
+        });
+        assert!(!dir.try_exists().unwrap());
     }
 
     #[cfg(unix)]
