@@ -493,6 +493,8 @@ pub(super) struct Gate {
     revisions: Revisions,
     auth_wait: Option<(String, Instant)>,
     auth_ready: bool,
+    auth_bgtask_wait: Option<(String, i64, Instant)>,
+    auth_bgtask_grace: Duration,
     max_wait: Duration,
     cron_cooldown: Duration,
     last_cron_fire: Option<i64>,
@@ -510,6 +512,7 @@ fn seconds_setting(name: &str, default: u64) -> Duration {
 
 impl Gate {
     pub(super) fn new(home: &Path, directory: &Path, pid: u32, alias: &str) -> Self {
+        let max_wait = seconds_setting("CLAUDECTL_RESTART_MAX_WAIT_SECS", 600);
         Self {
             directory: directory.to_path_buf(),
             home: home.to_path_buf(),
@@ -539,7 +542,10 @@ impl Gate {
             revisions: Revisions::default(),
             auth_wait: None,
             auth_ready: false,
-            max_wait: seconds_setting("CLAUDECTL_RESTART_MAX_WAIT_SECS", 600),
+            auth_bgtask_wait: None,
+            auth_bgtask_grace: seconds_setting("CLAUDECTL_AUTH_RECOVERY_BGTASK_GRACE_SECS", 30)
+                .min(max_wait),
+            max_wait,
             cron_cooldown: seconds_setting("CLAUDECTL_RESTART_CRON_COOLDOWN_SECS", 120),
             last_cron_fire: None,
             cron_activity: super::renew::CronActivity::default(),
@@ -605,6 +611,7 @@ impl Gate {
     pub(super) fn recovered(&mut self) {
         self.state = self.state.transition(RestartEvent::Recovered);
         self.auth_wait = None;
+        self.auth_bgtask_wait = None;
         self.auth_ready = false;
     }
 
@@ -688,6 +695,18 @@ impl Gate {
                 session,
                 cause,
                 RecoveryEvent::Forced(reason, self.revisions.clone()),
+            );
+        } else if cause == Cause::AuthRecovery
+            && let Some((waiting, failed_at, _)) = &self.auth_bgtask_wait
+            && Some(waiting.as_str()) == session
+        {
+            // The final ordinary check kept this wait only if the task was still live.
+            let _ = append_restart_record(
+                &self.home,
+                &json!({"at":now(),"event":"restart_background_task_grace_elapsed",
+                    "run":run_id(&self.directory).unwrap_or("unknown"),"session_id":session,
+                    "cause":cause,"reason":Reason::BackgroundTask,"stage":"signal",
+                    "auth_failed_at":failed_at,"grace_secs":self.auth_bgtask_grace.as_secs()}),
             );
         }
         self.state = self.state.transition(RestartEvent::Signalled);
@@ -827,6 +846,29 @@ impl Gate {
         })
     }
 
+    fn background_task_reason(
+        &mut self,
+        idle: &super::renew::Idle,
+        cause: Cause,
+        observed_at: Instant,
+    ) -> Option<Reason> {
+        let (Cause::AuthRecovery, Some(session), Some(failed_at)) =
+            (cause, &idle.session, idle.auth_failed)
+        else {
+            return Some(Reason::BackgroundTask);
+        };
+        // Higher-priority vetoes do not sample tasks. Keep the first observation for this failure.
+        let since = match &self.auth_bgtask_wait {
+            Some((previous, at, since)) if previous == session && *at == failed_at => *since,
+            _ => {
+                self.auth_bgtask_wait = Some((session.clone(), failed_at, observed_at));
+                observed_at
+            }
+        };
+        (observed_at.saturating_duration_since(since) < self.auth_bgtask_grace)
+            .then_some(Reason::BackgroundTask)
+    }
+
     fn check_at_mode(
         &mut self,
         idle: &super::renew::Idle,
@@ -946,8 +988,11 @@ impl Gate {
                 Err(_) => Some(Reason::EvidenceUnknown),
                 Ok(false) if idle.since.is_none() => Some(Reason::RunningTurn),
                 Ok(false) => match live_task(self.pid) {
-                    Ok(true) => Some(Reason::BackgroundTask),
-                    Ok(false) => None,
+                    Ok(true) => self.background_task_reason(idle, cause, observed_at),
+                    Ok(false) => {
+                        self.auth_bgtask_wait = None;
+                        None
+                    }
                     Err(_) => Some(Reason::EvidenceUnknown),
                 },
             }
@@ -1975,7 +2020,9 @@ fn task_descriptors(pids: &[u32]) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::renew::Idle;
     use super::*;
+    use std::os::unix::process::CommandExt;
 
     struct Fixture {
         _home: tempfile::TempDir,
@@ -1995,6 +2042,7 @@ mod tests {
         let child = Command::new("/bin/sh")
             .args(["-c", "read -r _"])
             .stdin(std::process::Stdio::piped())
+            .process_group(0)
             .spawn()
             .unwrap();
         let gate = Gate::new(home.path(), &dir, child.id(), "work");
@@ -2004,6 +2052,164 @@ mod tests {
             ..Default::default()
         };
         (Fixture { _home: home, child }, gate, idle)
+    }
+
+    fn background_task(leader: u32) -> Fixture {
+        let (_home, output) = task_output();
+        let child = Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(output)
+            .process_group(leader as i32)
+            .spawn()
+            .unwrap();
+        Fixture { _home, child }
+    }
+
+    fn status_reason(gate: &Gate) -> Value {
+        let bytes = private_read(&gate.directory.join("restart-status.json")).unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()["reason"].clone()
+    }
+
+    #[test]
+    fn auth_recovery_grants_a_live_background_task_thirty_seconds() {
+        let Some((_leader, mut gate, mut idle)) = isolated_grace_fixture(&[]) else {
+            return;
+        };
+        let _task = background_task(gate.pid);
+        idle.auth_failed = idle.since;
+        let start = Instant::now();
+        for seconds in [0, 29, 30, 30, 31] {
+            let at = start + Duration::from_secs(seconds);
+            let clear = gate.check_at(&idle, Cause::AuthRecovery, i64::MAX, at);
+            assert_eq!(clear, seconds >= 30, "at {seconds}s");
+            if !clear {
+                assert_eq!(status_reason(&gate), "background_task");
+            }
+            assert_eq!(gate.forced(Cause::AuthRecovery), None);
+        }
+    }
+
+    #[test]
+    fn background_task_grace_resets_on_new_failure_session_recovery_or_observed_task_gap() {
+        let Some((_leader, mut gate, mut idle)) = isolated_grace_fixture(&[]) else {
+            return;
+        };
+        let task = background_task(gate.pid);
+        let start = Instant::now();
+        let check = |gate: &mut Gate, idle: &_, seconds| {
+            let at = start + Duration::from_secs(seconds);
+            gate.check_at(idle, Cause::AuthRecovery, i64::MAX, at)
+        };
+        for (session, failure, seconds) in [("one", 1, 0), ("one", 2, 30), ("two", 2, 60)] {
+            idle.session = Some(session.into());
+            idle.auth_failed = Some(failure);
+            assert!(!check(&mut gate, &idle, seconds));
+            assert!(check(&mut gate, &idle, seconds + 30));
+        }
+        gate.recovered();
+        assert!(!check(&mut gate, &idle, 90));
+        assert!(check(&mut gate, &idle, 120));
+        drop(task);
+        assert!(check(&mut gate, &idle, 120));
+        let _next_task = background_task(gate.pid);
+        assert!(!check(&mut gate, &idle, 120));
+    }
+
+    #[test]
+    fn renewal_and_failover_keep_their_background_task_veto() {
+        let Some((_leader, mut gate, idle)) = isolated_grace_fixture(&[]) else {
+            return;
+        };
+        let _task = background_task(gate.pid);
+        let start = Instant::now();
+        let expires = now();
+        gate.request_at(Cause::Renewal, start, expires);
+        for seconds in [0, 30, 599, 600] {
+            let at = start + Duration::from_secs(seconds);
+            assert!(!gate.check_at(&idle, Cause::Failover, expires, at));
+            assert_eq!(status_reason(&gate), "background_task");
+            let renewal = gate.check_at(&idle, Cause::Renewal, expires, at);
+            assert_eq!(renewal, seconds == 600);
+            if seconds < 600 {
+                assert_eq!(status_reason(&gate), "background_task");
+            }
+        }
+    }
+
+    // Run the case in a clean child; only that child creates the fixture.
+    fn isolated_grace_fixture(settings: &[(&str, &str)]) -> Option<(Fixture, Gate, Idle)> {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap();
+        const CHILD: &str = "CLAUDECTL_TEST_GRACE_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            return Some(setup());
+        }
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env_clear()
+            .env(CHILD, name)
+            .envs(settings.iter().copied())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        None
+    }
+
+    #[test]
+    fn background_task_grace_is_clamped_to_the_configured_max_wait() {
+        if let Some((_leader, gate, _)) = isolated_grace_fixture(&[
+            ("CLAUDECTL_RESTART_MAX_WAIT_SECS", "7"),
+            ("CLAUDECTL_AUTH_RECOVERY_BGTASK_GRACE_SECS", "90"),
+        ]) {
+            assert_eq!(gate.auth_bgtask_grace, Duration::from_secs(7));
+        }
+    }
+
+    #[test]
+    fn background_task_grace_preserves_other_auth_recovery_vetoes() {
+        let settings = [("HERDR_TAB_ID", "grace-test")];
+        let Some((_leader, mut gate, mut idle)) = isolated_grace_fixture(&settings) else {
+            return;
+        };
+        let _task = background_task(gate.pid);
+        idle.auth_failed = idle.since;
+        let cause = Cause::AuthRecovery;
+        let start = Instant::now();
+        assert!(!gate.check_at(&idle, cause, i64::MAX, start));
+        let at = start + Duration::from_secs(30);
+        assert!(gate.check_at(&idle, cause, i64::MAX, at));
+        let intent = gate.directory.join("session-end-intent.1");
+        let end = json!({"at":now(),"session_id":idle.session});
+        let hold_file = hold_path(&gate.home, &gate.directory).unwrap();
+        let pending = gate.directory.join(format!("hook-pending.{}", gate.pid));
+        let hook_error = gate.directory.join("hook-error");
+        let hold = json!({"run":"run-gate","reason":"step","at":0,"alias":"work",
+            "owner_pid":gate.pid,"owner_started":process_start(gate.pid).unwrap()});
+        for (path, contents, reason) in [
+            (hold_file, hold, Some("explicit_hold")),
+            (intent.clone(), end, None),
+            (intent, json!({}), Some("exit_intent_unknown")),
+            (pending, json!({"pid":gate.pid}), Some("queued_hook")),
+            (hook_error, Value::Null, Some("evidence_unknown")),
+        ] {
+            atomic(&path, &contents).unwrap();
+            assert!(!gate.check_at(&idle, cause, i64::MAX, at));
+            if let Some(reason) = reason {
+                assert_eq!(status_reason(&gate), reason);
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+        assert!(gate.check_at(&idle, cause, i64::MAX, at));
+        idle.since = None;
+        assert!(!gate.check_at(&idle, cause, i64::MAX, at));
+        assert_eq!(status_reason(&gate), "running_turn");
+        idle.since = idle.auth_failed;
+        let dir = gate.home.join("Code/.fleet/voice-between");
+        private_dir(&dir).unwrap();
+        let outbox = dir.join("slack-outbox.md");
+        std::fs::write(outbox, "grace-test [starting] FLT-1 step\n").unwrap();
+        assert!(!gate.check_at(&idle, cause, i64::MAX, at));
+        assert_eq!(status_reason(&gate), "open_production_step");
     }
 
     #[test]
@@ -3573,8 +3779,7 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn native_descriptor_reader_distinguishes_tasks_from_mcp_stdio() {
+    fn task_output() -> (tempfile::TempDir, File) {
         let uid = unsafe { libc::geteuid() };
         let root = std::env::temp_dir().join(format!("claude-{uid}"));
         std::fs::create_dir_all(&root).unwrap();
@@ -3585,6 +3790,12 @@ mod tests {
         let tasks = scratch.path().join("tasks");
         std::fs::create_dir(&tasks).unwrap();
         let file = File::create(tasks.join("fixture.output")).unwrap();
+        (scratch, file)
+    }
+
+    #[test]
+    fn native_descriptor_reader_distinguishes_tasks_from_mcp_stdio() {
+        let (_scratch, file) = task_output();
         let mut child = Command::new("/bin/sleep")
             .arg("10")
             .stdout(file)
