@@ -446,6 +446,11 @@ impl Fixture {
         if let Some(seconds) = max_wait_secs {
             command.env("CLAUDECTL_RESTART_MAX_WAIT_SECS", seconds);
         }
+        if mode == "task_grace" {
+            command
+                .env("FAKE_MODE", "task")
+                .env("CLAUDECTL_AUTH_RECOVERY_BGTASK_GRACE_SECS", "1");
+        }
         if mode == "auth_crons" {
             command
                 .env("HERDR_TAB_ID", "model-test-tab")
@@ -1663,6 +1668,30 @@ fn auth_recovery_waits_for_a_running_turn_before_its_configured_deadline() {
     );
     assert!(!f.home.path().join("terminated").exists());
     f.wait_recovered();
+    f.finish_recovered();
+}
+
+#[test]
+fn auth_recovery_resumes_through_background_task_grace() {
+    let mut f =
+        Fixture::with_restart_deadline("task_grace", 600_000, false, &["--resume", "s"], None);
+    f.wait("background_task", "deferred");
+    f.revoke();
+    std::fs::write(f.home.path().join("provider-probe"), "").unwrap();
+    f.wait("background_task", "blocked");
+    f.wait_recovered();
+    let journal = f.journal();
+    assert!(journal.iter().all(|row| row["event"] != "restart_forced"));
+    let signals: Vec<_> = journal
+        .iter()
+        .filter(|row| row["event"] == "restart_background_task_grace_elapsed")
+        .collect();
+    assert_eq!(signals.len(), 1);
+    assert_eq!(signals[0]["cause"], "auth_recovery");
+    assert_eq!(signals[0]["session_id"], "s");
+    assert_eq!(signals[0]["grace_secs"], 1);
+    assert!(signals[0]["auth_failed_at"].is_i64());
+    assert!(!f.home.path().join("task-done").exists());
     f.finish_recovered();
 }
 
