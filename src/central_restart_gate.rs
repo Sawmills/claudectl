@@ -1710,9 +1710,12 @@ pub fn hold(paths: &Paths, command: HoldCommand) -> Result<()> {
     Ok(())
 }
 
-/// A completed Stop receipt covers only deferrals at or before that exit.
+/// A completed Stop covers earlier deferrals for the same identified session.
 fn completed_stop_covers(directory: &Path, status: &Value) -> Result<bool> {
     let Some(at) = status["at"].as_i64() else {
+        return Ok(false);
+    };
+    let Some(status_id) = status["session_id"].as_str().filter(|id| !id.is_empty()) else {
         return Ok(false);
     };
     // Inspect every receipt: one unreadable record makes the evidence uncertain.
@@ -1737,9 +1740,7 @@ fn completed_stop_covers(directory: &Path, status: &Value) -> Result<bool> {
             None => true,
             Some(v) => !v.as_bool().context("invalid owned_shutdown flag")?,
         };
-        covered |= stop
-            && ended_at >= at
-            && (status["session_id"].is_null() || &status["session_id"] == session);
+        covered |= stop && ended_at >= at && session.as_str() == Some(status_id);
     }
     Ok(covered)
 }
@@ -2183,21 +2184,28 @@ mod tests {
         drop(owner);
         let rows = deferred_sessions(&paths).unwrap();
         assert!(rows.is_empty(), "{rows:?}");
+    }
+
+    #[test]
+    fn an_unbound_deferral_cannot_be_retired_by_a_later_stop() {
+        let (_home, paths, dir) = deferred_run();
         let status = dir.join("restart-status.json");
-        for legacy in [
+        let receipt = dir.join("session-end-intent.done.1.20");
+        for unbound in [
             json!({"deferred":true,"at":19}),
             json!({"deferred":true,"at":19,"session_id":null}),
+            json!({"deferred":true,"at":19,"session_id":""}),
         ] {
-            atomic(&status, &legacy).unwrap();
-            assert!(deferred_sessions(&paths).unwrap().is_empty());
+            atomic(&status, &unbound).unwrap();
+            for id in [json!("s"), Value::Null, json!("")] {
+                atomic(&receipt, &json!({"at":20,"session_id":id})).unwrap();
+                let rows = deferred_sessions(&paths).unwrap();
+                assert_eq!(rows.len(), 1, "status {unbound}, receipt session {id}");
+                assert_eq!(rows[0]["reason"], "stale_run");
+                assert_eq!(rows[0]["stage"], "blocked");
+                assert_eq!(rows[0]["attention_required"], true);
+            }
         }
-        let receipt = dir.join(format!("session-end-intent.done.{}.20", std::process::id()));
-        atomic(&receipt, &json!({"at":20,"session_id":null})).unwrap();
-        assert!(deferred_sessions(&paths).unwrap().is_empty());
-        atomic(&receipt, &json!({"at":20})).unwrap();
-        let rows = deferred_sessions(&paths).unwrap();
-        assert_eq!(rows.len(), 1, "incomplete receipt hid an unbound deferral");
-        assert_eq!(rows[0]["reason"], "stale_run");
     }
 
     #[test]
@@ -2218,6 +2226,8 @@ mod tests {
         for receipt in [
             json!({"at":19,"session_id":"s"}),
             json!({"at":21,"session_id":"other"}),
+            json!({"at":21}),
+            json!({"at":21,"session_id":""}),
             json!({"at":21,"session_id":null}),
             json!({"at":21,"session_id":"s","owned_shutdown":true}),
             json!({"at":21,"session_id":"s","owned_shutdown":"false"}),
