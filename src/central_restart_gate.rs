@@ -857,6 +857,7 @@ impl Gate {
         else {
             return Some(Reason::BackgroundTask);
         };
+        // Higher-priority vetoes do not sample tasks. Keep the first observation for this failure.
         let since = match &self.auth_bgtask_wait {
             Some((previous, at, since)) if previous == session && *at == failed_at => *since,
             _ => {
@@ -2019,6 +2020,7 @@ fn task_descriptors(pids: &[u32]) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::renew::Idle;
     use super::*;
     use std::os::unix::process::CommandExt;
 
@@ -2054,8 +2056,7 @@ mod tests {
 
     fn background_task(leader: u32) -> Fixture {
         let (_home, output) = task_output();
-        let child = Command::new("/bin/sh")
-            .args(["-c", "read -r _"])
+        let child = Command::new("/bin/cat")
             .stdin(std::process::Stdio::piped())
             .stdout(output)
             .process_group(leader as i32)
@@ -2071,7 +2072,9 @@ mod tests {
 
     #[test]
     fn auth_recovery_grants_a_live_background_task_thirty_seconds() {
-        let (_leader, mut gate, mut idle) = setup();
+        let Some((_leader, mut gate, mut idle)) = isolated_grace_fixture(&[]) else {
+            return;
+        };
         let _task = background_task(gate.pid);
         idle.auth_failed = idle.since;
         let start = Instant::now();
@@ -2087,23 +2090,22 @@ mod tests {
     }
 
     #[test]
-    fn background_task_grace_starts_fresh_for_each_failure_session_and_task_observation() {
-        let (_leader, mut gate, mut idle) = setup();
+    fn background_task_grace_resets_on_new_failure_session_recovery_or_observed_task_gap() {
+        let Some((_leader, mut gate, mut idle)) = isolated_grace_fixture(&[]) else {
+            return;
+        };
         let task = background_task(gate.pid);
         let start = Instant::now();
         let check = |gate: &mut Gate, idle: &_, seconds| {
             let at = start + Duration::from_secs(seconds);
             gate.check_at(idle, Cause::AuthRecovery, i64::MAX, at)
         };
-        idle.auth_failed = Some(1);
-        assert!(!check(&mut gate, &idle, 0));
-        assert!(check(&mut gate, &idle, 30));
-        idle.auth_failed = Some(2);
-        assert!(!check(&mut gate, &idle, 30));
-        assert!(check(&mut gate, &idle, 60));
-        idle.session = Some("next-session".into());
-        assert!(!check(&mut gate, &idle, 60));
-        assert!(check(&mut gate, &idle, 90));
+        for (session, failure, seconds) in [("one", 1, 0), ("one", 2, 30), ("two", 2, 60)] {
+            idle.session = Some(session.into());
+            idle.auth_failed = Some(failure);
+            assert!(!check(&mut gate, &idle, seconds));
+            assert!(check(&mut gate, &idle, seconds + 30));
+        }
         gate.recovered();
         assert!(!check(&mut gate, &idle, 90));
         assert!(check(&mut gate, &idle, 120));
@@ -2115,7 +2117,9 @@ mod tests {
 
     #[test]
     fn renewal_and_failover_keep_their_background_task_veto() {
-        let (_leader, mut gate, idle) = setup();
+        let Some((_leader, mut gate, idle)) = isolated_grace_fixture(&[]) else {
+            return;
+        };
         let _task = background_task(gate.pid);
         let start = Instant::now();
         let expires = now();
@@ -2132,13 +2136,13 @@ mod tests {
         }
     }
 
-    // Give the production marker and settings their own process environment.
-    fn in_grace_test_env(settings: &[(&str, &str)]) -> bool {
+    // Run the case in a clean child; only that child creates the fixture.
+    fn isolated_grace_fixture(settings: &[(&str, &str)]) -> Option<(Fixture, Gate, Idle)> {
         let thread = std::thread::current();
         let name = thread.name().unwrap();
         const CHILD: &str = "CLAUDECTL_TEST_GRACE_CHILD";
         if std::env::var(CHILD).as_deref() == Ok(name) {
-            return true;
+            return Some(setup());
         }
         let status = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture"])
@@ -2148,26 +2152,25 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        false
+        None
     }
 
     #[test]
     fn background_task_grace_is_clamped_to_the_configured_max_wait() {
-        if in_grace_test_env(&[
+        if let Some((_leader, gate, _)) = isolated_grace_fixture(&[
             ("CLAUDECTL_RESTART_MAX_WAIT_SECS", "7"),
             ("CLAUDECTL_AUTH_RECOVERY_BGTASK_GRACE_SECS", "90"),
         ]) {
-            let (_leader, gate, _) = setup();
             assert_eq!(gate.auth_bgtask_grace, Duration::from_secs(7));
         }
     }
 
     #[test]
     fn background_task_grace_preserves_other_auth_recovery_vetoes() {
-        if !in_grace_test_env(&[("HERDR_TAB_ID", "grace-test")]) {
+        let settings = [("HERDR_TAB_ID", "grace-test")];
+        let Some((_leader, mut gate, mut idle)) = isolated_grace_fixture(&settings) else {
             return;
-        }
-        let (_leader, mut gate, mut idle) = setup();
+        };
         let _task = background_task(gate.pid);
         idle.auth_failed = idle.since;
         let cause = Cause::AuthRecovery;
@@ -2196,6 +2199,7 @@ mod tests {
             }
             std::fs::remove_file(path).unwrap();
         }
+        assert!(gate.check_at(&idle, cause, i64::MAX, at));
         idle.since = None;
         assert!(!gate.check_at(&idle, cause, i64::MAX, at));
         assert_eq!(status_reason(&gate), "running_turn");
