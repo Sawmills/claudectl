@@ -19,8 +19,7 @@ env:
 jobs:
   setup:
     name: Resolve tag
-    # trunk-ignore(actionlint/runner-label): Existing Namespace profile
-    runs-on: namespace-profile-sawmills-runner
+    runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       version: ${{ steps.resolve.outputs.version }}
@@ -68,8 +67,7 @@ jobs:
   build:
     name: Build ${{ matrix.label }}
     needs: setup
-    # trunk-ignore(actionlint/runner-label): Existing Namespace profile
-    runs-on: ${{ fromJSON('{"macos-15":"macos-15","macos-15-intel":"macos-15-intel","ubuntu-latest":"namespace-profile-sawmills-runner","ubuntu-22.04-arm":"namespace-profile-sawmills-runner-arm64"}')[matrix.os] }}
+    runs-on: ${{ matrix.os }}
     container: ${{ matrix.container || '' }}
     defaults:
       run:
@@ -85,10 +83,10 @@ jobs:
           - os: macos-15-intel
             target: x86_64-apple-darwin
             label: Darwin_x86_64
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             label: Linux_x86_64
-          - os: ubuntu-22.04-arm
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             label: Linux_arm64
             container: ubuntu:22.04
@@ -147,8 +145,7 @@ jobs:
   release:
     name: Publish release
     needs: [setup, build]
-    # trunk-ignore(actionlint/runner-label): Existing Namespace profile
-    runs-on: namespace-profile-sawmills-runner
+    runs-on: ubuntu-24.04
     outputs:
       sha_darwin_arm64: ${{ steps.shas.outputs.darwin_arm64 }}
       sha_darwin_x86_64: ${{ steps.shas.outputs.darwin_x86_64 }}
@@ -192,8 +189,7 @@ jobs:
   homebrew:
     name: Update Homebrew tap
     needs: [setup, release]
-    # trunk-ignore(actionlint/runner-label): Existing Namespace profile
-    runs-on: namespace-profile-sawmills-runner
+    runs-on: ubuntu-24.04
     steps:
       - id: token
         name: Create token

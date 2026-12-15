@@ -165,7 +165,7 @@ jobs:
       contents: read
       checks: write
     name: Trunk Check
-    runs-on: namespace-profile-sawmills-runner
+    runs-on: ubuntu-24.04
     env:
       TRUNK_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
