@@ -192,8 +192,9 @@ claudectl shim status
   `--claude`) as found, so the native installer's `~/.local/bin/claude` link keeps
   following updates. It records claudectl the same way. Run install again to change the
   account.
-- The shim passes the real Claude by path, so `server run` never finds the shim on PATH.
-  `server run --claude <shim>` is refused before any server call.
+- By default, `run`, `server run` and `server qualify` skip claudectl shims on `PATH`
+  and look for a native build behind the dotfiles wrapper. They refuse an explicit
+  `--claude <shim>` or a shim-only `PATH` before contacting the server.
 - `CLAUDECTL_SHIM=off claude ...` runs the real Claude. `-v`, `--version`, `-h`,
   `--help`, `update`, `doctor`, and `install` as the first argument also run it directly,
   without a server token.

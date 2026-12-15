@@ -88,8 +88,9 @@ The migration moves the refresh grant to the server. It is one-way: never restor
 copy afterwards.
 
 1. **Qualify the Claude build** on every machine that will run sessions:
-   `claudectl server qualify --claude claude`. If the first `claude` on `PATH` is a
-   `dotfiles-with` wrapper, qualification looks for the installed build at
+   `claudectl server qualify`. Qualification skips claudectl shims on `PATH` and
+   refuses a shim-only `PATH` or an explicit `--claude <shim>`. If the first remaining
+   `claude` is a `dotfiles-with` wrapper, qualification looks for the installed build at
    `~/.local/bin/claude` and then later on `PATH`. Use `--claude /path/to/claude` to
    check a specific build. A build that does not pass is refused by `server run`.
    `server run` also checks a new build on first use (for example after a Claude Code

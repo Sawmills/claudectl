@@ -411,10 +411,18 @@ fn preflight_with(
 pub const SERVER_RUN_ENV: &str = "CLAUDECTL_SERVER_RUN";
 
 pub(super) fn program(path: &Path) -> Result<PathBuf> {
+    let program = resolve_program_candidate(path)?;
+    #[cfg(unix)]
+    shim::refuse_resolved_shim(&program)?;
+    Ok(program)
+}
+
+/// Shared by preflight and execution. A shim is returned only for the caller to refuse.
+pub(super) fn resolve_program_candidate(path: &Path) -> Result<PathBuf> {
     if path.components().count() > 1 {
         let program = path.canonicalize()?;
         #[cfg(unix)]
-        if super::shim::is_dotfiles_wrapper(&program) {
+        if shim::is_dotfiles_wrapper(&program) {
             bail!(
                 "{} is a dotfiles wrapper; pass --claude /path/to/real/claude",
                 path.display()
@@ -425,7 +433,21 @@ pub(super) fn program(path: &Path) -> Result<PathBuf> {
     let search = std::env::var_os("PATH").unwrap_or_default();
     let mut candidates = std::env::split_paths(&search).map(|dir| dir.join(path));
     #[cfg(unix)]
-    let first = candidates.find(|p| super::shim::is_executable(p));
+    let first = {
+        let mut seen_shim = None;
+        let found = candidates.find_map(|p| {
+            if !shim::is_executable(&p) {
+                return None;
+            }
+            if path == Path::new("claude") && shim::is_shim(&p) {
+                seen_shim.get_or_insert(p);
+                return None;
+            }
+            Some(p)
+        });
+        // Preserve the specific refusal when the only matches were shims.
+        found.or(seen_shim)
+    };
     #[cfg(not(unix))]
     let first = candidates.find(|p| p.is_file());
     let program = first
@@ -434,12 +456,12 @@ pub(super) fn program(path: &Path) -> Result<PathBuf> {
         )?
         .canonicalize()?;
     #[cfg(unix)]
-    if path == Path::new("claude") && super::shim::is_dotfiles_wrapper(&program) {
+    if path == Path::new("claude") && shim::is_dotfiles_wrapper(&program) {
         let native = dirs::home_dir()
             .map(|home| home.join(".local/bin/claude"))
             .into_iter()
             .chain(candidates)
-            .find(|p| super::shim::has_native_executable_header(p))
+            .find(|p| shim::has_native_executable_header(p))
             .context("no native Claude build found behind the dotfiles wrapper; pass --claude /path/to/real/claude")?;
         return Ok(native.canonicalize()?);
     }
@@ -2078,6 +2100,48 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn program_refuses_explicit_and_path_only_shims() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD: &str = "CLAUDECTL_TEST_SHIM_PATH";
+        if let Some(shim) = std::env::var_os(CHILD) {
+            let shim = Path::new(&shim);
+            for path in [Path::new("claude"), shim] {
+                assert_eq!(
+                    program(path).unwrap_err().to_string(),
+                    format!(
+                        "{} is a claudectl shim, not Claude; pass the real Claude with --claude (see `claudectl shim status`)",
+                        shim.display()
+                    )
+                );
+            }
+            return;
+        }
+
+        // Isolate PATH from other tests in this process.
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().canonicalize().unwrap().join("claude");
+        std::fs::write(&shim, format!("#!/bin/sh\n{}\n", shim::MARKER)).unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "central::session::tests::program_refuses_explicit_and_path_only_shims",
+                "--nocapture",
+            ])
+            .env("PATH", dir.path())
+            .env(CHILD, &shim)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     #[cfg(unix)]
     #[test]
