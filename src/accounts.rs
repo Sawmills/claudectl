@@ -11,6 +11,12 @@ pub struct Window {
     pub resets_at: Option<i64>,
 }
 
+impl Window {
+    pub(crate) fn is_weekly(&self) -> bool {
+        matches!(self.name, "week" | "Fable" | "Opus" | "Sonnet")
+    }
+}
+
 /// The windows of a usage response, in display order: 5h and week always, then Fable,
 /// Opus and Sonnet when the response has them.
 pub fn windows(usage: &crate::api::UsageResponse) -> Vec<Window> {
@@ -27,12 +33,13 @@ pub fn windows(usage: &crate::api::UsageResponse) -> Vec<Window> {
     if usage.five_hour.is_none() && week.used.is_some() {
         five_hour.used = Some(0.0);
     }
+    let week_reset = week.resets_at;
     let mut out = vec![five_hour, week];
     if let Some(fable) = usage.fable_weekly() {
         out.push(Window {
             name: "Fable",
             used: fable.percent.filter(|n| n.is_finite() && *n >= 0.0),
-            resets_at: None,
+            resets_at: fable.reset_timestamp().or(week_reset),
         });
     }
     if usage.seven_day_opus.is_some() {
@@ -336,4 +343,45 @@ pub fn resolve<'a, S: AsRef<str>>(input: &str, names: &'a [S]) -> Result<&'a str
         );
     }
     bail!("no account named '{input}'{hint}\nAccounts: {listed}.\nTry: claudectl status")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn fable_reset_prefers_the_scoped_limit_then_falls_back_to_week() {
+        let mut cache: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/fable-weekly-usage.json"))
+                .unwrap();
+        let data = &mut cache["data"];
+        let check = |data: &Value, reset| {
+            let usage = serde_json::from_value(data.clone()).unwrap();
+            assert_eq!(
+                state(&windows(&usage)),
+                State::Limit {
+                    window: "Fable",
+                    resets_at: Some(reset)
+                }
+            );
+            assert!(
+                detail_rows(&usage, reset - 3_600)
+                    .iter()
+                    .any(|[name, used, time]| name == "Fable"
+                        && used == "100%"
+                        && time.starts_with("in 1h 0m ("))
+            );
+        };
+        check(data, 1_797_346_800);
+        // The captured resets fall in the same second. Move the overall reset to
+        // the next day to distinguish the scoped time from the fallback.
+        data["seven_day"]["resets_at"] = "2026-12-16T15:00:00Z".into();
+        check(data, 1_797_346_800);
+        data["limits"][2]
+            .as_object_mut()
+            .unwrap()
+            .remove("resets_at");
+        check(data, 1_797_433_200);
+    }
 }

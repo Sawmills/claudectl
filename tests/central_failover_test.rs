@@ -120,11 +120,13 @@ async fn usage(
     } else {
         30.0
     };
+    let observed = chrono::Utc::now();
+    let weekly_reset = (week == 100.0).then(|| (observed + chrono::Duration::days(1)).to_rfc3339());
     Json(json!({
-        "data": {"five_hour": {"utilization": five}, "seven_day": {"utilization": week},
+        "data": {"five_hour": {"utilization": five}, "seven_day": {"utilization": week, "resets_at": weekly_reset},
             "extra_usage": {"is_enabled": false}},
-        "observed_at": chrono::Utc::now().timestamp_millis(),
-        "next_retry_at": chrono::Utc::now().timestamp_millis() + 300_000,
+        "observed_at": observed.timestamp_millis(),
+        "next_retry_at": observed.timestamp_millis() + 300_000,
         "stale": false, "error": null,
     }))
 }
@@ -907,7 +909,20 @@ fn a_failed_failover_resume_keeps_the_prompt_only_for_the_fresh_fallback() {
 #[test]
 fn weekly_limited_idle_cron_turns_failover_within_two_minutes() {
     let mut env = Env::new();
-    env.fake.lock().unwrap().weekly_limit = true;
+    let observed = chrono::Utc::now();
+    let mut usage: Value =
+        serde_json::from_str(include_str!("fixtures/fable-weekly-usage.json")).unwrap();
+    usage["observed_at"] = (observed.timestamp_millis() - 1_000).into();
+    usage["next_retry_at"] = (observed.timestamp_millis() + 300_000).into();
+    usage["data"]["limits"][2]["resets_at"] =
+        (observed + chrono::Duration::hours(1)).to_rfc3339().into();
+    env.fake.lock().unwrap().post_start_usage = Some(usage);
+    let fire = json!({"type":"user","sessionId":"sess-1","wakeupSource":"schedule_wakeup",
+        "timestamp":observed.to_rfc3339()});
+    private_write(
+        &env.home.path().join("live-model.jsonl"),
+        &format!("{fire}\n"),
+    );
     env.limit_crons = true;
 
     let started = std::time::Instant::now();
@@ -922,6 +937,19 @@ fn weekly_limited_idle_cron_turns_failover_within_two_minutes() {
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(120));
     assert_eq!(turns.unwrap(), "2");
+    let journal = std::fs::read_to_string(
+        env.home
+            .path()
+            .join(".claudectl/server/restart-decisions.jsonl"),
+    )
+    .unwrap();
+    assert!(
+        journal
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .any(|row| row["activity"]["last_cron_fire_at"] == observed.timestamp_millis()),
+        "monitor did not observe the cron fire"
+    );
     let runs = env.runs();
     assert_eq!(runs.len(), 2);
     assert_eq!(runs[1]["token"], "token-spare");

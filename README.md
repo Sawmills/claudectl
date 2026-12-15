@@ -161,9 +161,9 @@ Automatic `use` and `run` choose an eligible account by earliest weekly reset, t
 <summary>Session restart, renewal, failover, and hold semantics</summary>
 
 - **Authentication recovery** requires that session's own authentication failure and a replacement token. It skips the quiet window and post-cron cooldown. A running turn can defer recovery for up to ten minutes by default (`CLAUDECTL_RESTART_MAX_WAIT_SECS`). Token expiry follows renewal.
-- **Renewal and usage-limit failover** wait two minutes after the session's latest observed cron fire (`CLAUDECTL_RESTART_CRON_COOLDOWN_SECS`).
+- **Renewal and ordinary usage-limit failover** wait two minutes after the session's latest observed cron fire (`CLAUDECTL_RESTART_CRON_COOLDOWN_SECS`).
 - **Renewal window:** Ordinary token renewals become eligible only within five minutes of token expiry and retain workload and quiet admission. A new revision alone never triggers a restart.
-- **Account failover** requires ten continuous minutes of observed quiet (a confirmed full weekly window skips turn and observed-quiet delays while keeping workload, hold, and terminal-input checks).
+- **Account failover** normally requires ten continuous minutes of observed quiet. When the overall, Fable, Opus, or Sonnet weekly window is full and its reset is still ahead, current server usage lets the failed turn skip the idle wait, observed quiet, and cron cooldown. Workload, hold, and terminal-input checks still apply.
 - **Lost login:** With failover on, a session whose token is rejected or expired moves to another account when the server confirms that its account needs a login. The move skips the quiet window and post-cron cooldown, but it never overrides a running turn, background task or hold. Server errors and timeouts keep the session on its account.
 - **Production holds:** Run `claudectl hold start --reason "ticket and step"` inside a supervised run (verify exit status 0) to block every automatic restart (including auth recovery and token expiry) until you run `claudectl hold end`. Stale holds are never cleared automatically.
 - **Model preservation & shutdown grace:** Automatic restarts preserve the model ID from the last assistant turn (including after `/model` changes), or fall back to the launch `--model`. Claude receives twenty seconds after `SIGTERM` to save its session before `SIGKILL`.
@@ -257,7 +257,7 @@ flowchart LR
 | `CLAUDECTL_SHIM=off`                               | Bypass the PATH shim and invoke real `claude` directly             |
 | `CLAUDECTL_SERVICE_TOKEN` / `CLAUDECTL_SERVER_URL` | Unattended service-account credentials for headless jobs           |
 | `CLAUDECTL_RESTART_MAX_WAIT_SECS`                  | Maximum wait before forced auth/renewal restart (default `600`)    |
-| `CLAUDECTL_RESTART_CRON_COOLDOWN_SECS`             | Post-cron cooldown, renewal and limit failover (default `120`)     |
+| `CLAUDECTL_RESTART_CRON_COOLDOWN_SECS`             | Post-cron wait for renewal and ordinary failover (default `120`)   |
 | `NO_COLOR`                                         | Any non-empty value disables ANSI colors in terminal tables        |
 
 </details>
