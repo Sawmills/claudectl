@@ -573,6 +573,7 @@ pub(super) fn reserve<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fable_usage;
 
     fn usage(data: Value, observed_at: i64, stale: bool) -> Usage {
         Usage {
@@ -626,7 +627,7 @@ mod tests {
     }
 
     fn fable_cache() -> Usage {
-        serde_json::from_str(include_str!("../tests/fixtures/fable-weekly-usage.json")).unwrap()
+        serde_json::from_value(fable_usage::captured()).unwrap()
     }
 
     // 03:12:16 UTC, just after the fixture's 03:12:15.521 observation.
@@ -651,7 +652,7 @@ mod tests {
         for model in ["seven_day_opus", "seven_day_sonnet"] {
             let mut usage = fable_cache();
             let data = usage.data.as_mut().unwrap();
-            data["limits"][2]["percent"] = 40.into();
+            fable_usage::scoped_limit(data)["percent"] = 40.into();
             data[model] = json!({"utilization": 100, "resets_at": "2026-12-15T03:15:00Z"});
             assert_eq!(
                 confirm_cache(&usage),
@@ -686,7 +687,7 @@ mod tests {
         ] {
             let mut usage = fable_cache();
             let data = usage.data.as_mut().unwrap();
-            data["limits"][2]["resets_at"] = json!(reset);
+            fable_usage::scoped_limit(data)["resets_at"] = json!(reset);
             if reset.is_none() {
                 data["seven_day"]["resets_at"] = Value::Null;
             }
@@ -701,7 +702,7 @@ mod tests {
         let mut usage = fable_cache();
         let data = usage.data.as_mut().unwrap();
         data["five_hour"]["utilization"] = 100.into();
-        data["limits"][2]["percent"] = 40.into();
+        fable_usage::scoped_limit(data)["percent"] = 40.into();
         assert_eq!(confirm_cache(&usage), Confirm::NotYet);
         usage.observed_at = Some(FAILED_AT);
         assert_eq!(confirm_cache(&usage), Confirm::Limit { weekly_until: None });

@@ -985,15 +985,14 @@ impl Gate {
             cause == Cause::AuthRecovery || self.leaves_lost_login(idle, cause, held_expires_at);
         // The monitor must be able to read usage during cooldown to establish
         // weekly evidence. Admission requires proof for this same failed turn.
-        if mode != CheckMode::ObserveLimit
-            && !skips_quiet
+        let in_cron_cooldown = !skips_quiet
             && !self.cron_cooldown.is_zero()
             && self.last_cron_fire.is_some_and(|at| {
                 now().saturating_sub(at)
                     < i64::try_from(self.cron_cooldown.as_millis()).unwrap_or(i64::MAX)
             })
-            && !self.weekly_limit_matches(idle, cause)
-        {
+            && !self.weekly_limit_matches(idle, cause);
+        if in_cron_cooldown && mode != CheckMode::ObserveLimit {
             self.quiet = None;
             self.record(Some(Reason::CronCooldown), idle, cause, held_expires_at);
             return false;
@@ -1062,6 +1061,14 @@ impl Gate {
                 },
             }
         };
+        let terminal_quiet = input_at.as_ref().is_ok_and(|input| {
+            input.is_none_or(|at| at.elapsed().unwrap_or_default() >= QUIET_WINDOW)
+        });
+        if in_cron_cooldown {
+            // Only a read-only limit check can reach this point during cooldown.
+            // Preserve the restart's quiet clock and its recorded deferral.
+            return reason.is_none() && terminal_quiet;
+        }
         let reason = if reason.is_some() {
             self.quiet = None;
             reason
@@ -1074,12 +1081,6 @@ impl Gate {
             None
         } else {
             let input_at = input_at.expect("terminal evidence was checked");
-            let terminal_quiet = input_at.is_none_or(|at| {
-                std::time::SystemTime::now()
-                    .duration_since(at)
-                    .unwrap_or_default()
-                    >= QUIET_WINDOW
-            });
             if mode != CheckMode::Restart && terminal_quiet {
                 // Keep the current deferred status until account evidence admits a restart.
                 return true;
@@ -2655,6 +2656,36 @@ mod tests {
     }
 
     #[test]
+    fn blocked_usage_reads_during_cooldown_keep_one_deferral() {
+        let (_fixture, mut gate, mut idle) = setup();
+        let failed_at = now();
+        idle.since = Some(failed_at);
+        idle.limited = Some((idle.session.clone().unwrap(), failed_at));
+        let terminal = gate.directory.join("terminal");
+        File::create(&terminal).unwrap();
+        gate = gate.with_terminal(Some(terminal));
+        gate.cron_cooldown = Duration::from_secs(120);
+        record_cron_fire(&gate, &idle);
+        let journal = gate.home.join(".claudectl/server/restart-decisions.jsonl");
+        assert!(!gate.check(&idle, Cause::Failover, i64::MAX));
+        assert_eq!(status_reason(&gate), "cron_cooldown");
+        let first = std::fs::read(&journal).unwrap();
+        let count = gate.total;
+        for _ in 0..2 {
+            assert!(!gate.check(&idle, Cause::Failover, i64::MAX));
+            assert!(!gate.can_confirm_limit(&idle, failed_at, i64::MAX));
+        }
+        assert_eq!(gate.total, count);
+        assert_eq!(std::fs::read(journal).unwrap(), first);
+        // A delayed monitor tick after cooldown must start the ordinary quiet
+        // wait at that tick, even though it saw the same terminal input earlier.
+        gate.cron_cooldown = Duration::ZERO;
+        let after_cooldown = Instant::now() + QUIET_WINDOW;
+        assert!(!gate.check_at(&idle, Cause::Failover, i64::MAX, after_cooldown));
+        assert_eq!(gate.quiet.as_ref().unwrap().since, after_cooldown);
+    }
+
+    #[test]
     fn confirmed_fable_limit_skips_cron_and_quiet_waits_for_the_failed_turn() {
         use super::super::{Usage, failover};
 
@@ -2673,14 +2704,8 @@ mod tests {
         assert!(gate.can_confirm_limit(&idle, failed_at, i64::MAX));
         assert!(!gate.check(&idle, cause, i64::MAX));
 
-        // Move the captured cache into the gate's wall-clock interval.
-        let mut usage: Usage =
-            serde_json::from_str(include_str!("../tests/fixtures/fable-weekly-usage.json"))
-                .unwrap();
-        usage.observed_at = Some(failed_at - 1);
-        usage.next_retry_at = failed_at + 300_000;
-        usage.data.as_mut().unwrap()["limits"][2]["resets_at"] =
-            (sample + chrono::Duration::hours(1)).to_rfc3339().into();
+        let usage: Usage =
+            serde_json::from_value(crate::fable_usage::before_failure(sample)).unwrap();
         let confirmation = failover::confirm_with_clock(&usage, failed_at, now);
         gate.confirm_weekly_limit(&idle, &confirmation);
         assert!(gate.check(&idle, cause, i64::MAX));

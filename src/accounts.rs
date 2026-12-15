@@ -3,6 +3,11 @@
 //! account to use. One implementation, so the terminal and the web never disagree.
 use anyhow::{Result, bail};
 
+const WEEK: &str = "week";
+const FABLE: &str = "Fable";
+const OPUS: &str = "Opus";
+const SONNET: &str = "Sonnet";
+
 /// One usage window: its label, percent used, and reset time (Unix seconds) when known.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Window {
@@ -13,7 +18,7 @@ pub struct Window {
 
 impl Window {
     pub(crate) fn is_weekly(&self) -> bool {
-        matches!(self.name, "week" | "Fable" | "Opus" | "Sonnet")
+        matches!(self.name, WEEK | FABLE | OPUS | SONNET)
     }
 }
 
@@ -27,7 +32,7 @@ pub fn windows(usage: &crate::api::UsageResponse) -> Vec<Window> {
             .filter(|n| n.is_finite() && *n >= 0.0),
         resets_at: w.and_then(crate::api::UsageWindow::reset_timestamp),
     };
-    let week = window("week", usage.seven_day.as_ref());
+    let week = window(WEEK, usage.seven_day.as_ref());
     let mut five_hour = window("5h", usage.five_hour.as_ref());
     // Interpret an absent five-hour window as unopened when weekly usage is known.
     if usage.five_hour.is_none() && week.used.is_some() {
@@ -37,16 +42,16 @@ pub fn windows(usage: &crate::api::UsageResponse) -> Vec<Window> {
     let mut out = vec![five_hour, week];
     if let Some(fable) = usage.fable_weekly() {
         out.push(Window {
-            name: "Fable",
+            name: FABLE,
             used: fable.percent.filter(|n| n.is_finite() && *n >= 0.0),
             resets_at: fable.reset_timestamp().or(week_reset),
         });
     }
     if usage.seven_day_opus.is_some() {
-        out.push(window("Opus", usage.seven_day_opus.as_ref()));
+        out.push(window(OPUS, usage.seven_day_opus.as_ref()));
     }
     if usage.seven_day_sonnet.is_some() {
-        out.push(window("Sonnet", usage.seven_day_sonnet.as_ref()));
+        out.push(window(SONNET, usage.seven_day_sonnet.as_ref()));
     }
     out
 }
@@ -124,7 +129,7 @@ pub fn state(windows: &[Window]) -> State {
             resets_at: full.resets_at,
         };
     }
-    if ["5h", "week"]
+    if ["5h", WEEK]
         .iter()
         .any(|name| !known.iter().any(|w| w.name == *name))
     {
@@ -170,7 +175,7 @@ pub fn selection_reason(c: &Candidate) -> Option<String> {
     }
     if c.windows
         .iter()
-        .any(|w| w.name == "week" && w.used >= Some(95.0))
+        .any(|w| w.name == WEEK && w.used >= Some(95.0))
     {
         return Some("5% or less weekly headroom remains".into());
     }
@@ -193,7 +198,7 @@ pub fn best(candidates: &[Candidate]) -> Option<usize> {
     let week_reset_hour = |c: &Candidate| {
         c.windows
             .iter()
-            .find(|w| w.name == "week")
+            .find(|w| w.name == WEEK)
             .and_then(|w| w.resets_at)
             .map(|at| at.div_euclid(3_600))
             .unwrap_or(i64::MAX)
@@ -201,7 +206,7 @@ pub fn best(candidates: &[Candidate]) -> Option<usize> {
     let week_used = |c: &Candidate| {
         c.windows
             .iter()
-            .find(|w| w.name == "week")
+            .find(|w| w.name == WEEK)
             .and_then(|w| w.used)
             .unwrap_or(f64::MAX)
     };
@@ -348,13 +353,12 @@ pub fn resolve<'a, S: AsRef<str>>(input: &str, names: &'a [S]) -> Result<&'a str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fable_usage;
     use serde_json::Value;
 
     #[test]
     fn fable_reset_prefers_the_scoped_limit_then_falls_back_to_week() {
-        let mut cache: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/fable-weekly-usage.json"))
-                .unwrap();
+        let mut cache = fable_usage::captured();
         let data = &mut cache["data"];
         let check = |data: &Value, reset| {
             let usage = serde_json::from_value(data.clone()).unwrap();
@@ -378,7 +382,7 @@ mod tests {
         // the next day to distinguish the scoped time from the fallback.
         data["seven_day"]["resets_at"] = "2026-12-16T15:00:00Z".into();
         check(data, 1_797_346_800);
-        data["limits"][2]
+        fable_usage::scoped_limit(data)
             .as_object_mut()
             .unwrap()
             .remove("resets_at");

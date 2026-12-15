@@ -3,6 +3,9 @@ pub mod api;
 pub mod auth_store;
 pub mod config;
 pub mod exec;
+#[cfg(test)]
+#[path = "../tests/common/fable_usage.rs"]
+mod fable_usage;
 pub mod lane;
 pub mod limit_resets;
 pub mod oauth;

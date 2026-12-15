@@ -2,6 +2,9 @@
 //! SAW-12693: `claudectl run` moves the Claude session to another server account when a turn
 //! fails at a usage limit. A scripted account server and a fake Claude; synthetic tokens.
 //! Linux only, debug build (the monitor's fast test clock).
+#[path = "common/fable_usage.rs"]
+mod fable_usage;
+
 use assert_cmd::Command;
 use axum::{
     Json, Router,
@@ -910,13 +913,7 @@ fn a_failed_failover_resume_keeps_the_prompt_only_for_the_fresh_fallback() {
 fn weekly_limited_idle_cron_turns_failover_within_two_minutes() {
     let mut env = Env::new();
     let observed = chrono::Utc::now();
-    let mut usage: Value =
-        serde_json::from_str(include_str!("fixtures/fable-weekly-usage.json")).unwrap();
-    usage["observed_at"] = (observed.timestamp_millis() - 1_000).into();
-    usage["next_retry_at"] = (observed.timestamp_millis() + 300_000).into();
-    usage["data"]["limits"][2]["resets_at"] =
-        (observed + chrono::Duration::hours(1)).to_rfc3339().into();
-    env.fake.lock().unwrap().post_start_usage = Some(usage);
+    env.fake.lock().unwrap().post_start_usage = Some(fable_usage::before_failure(observed));
     let fire = json!({"type":"user","sessionId":"sess-1","wakeupSource":"schedule_wakeup",
         "timestamp":observed.to_rfc3339()});
     private_write(
