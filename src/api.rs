@@ -111,11 +111,14 @@ pub struct UsageWindow {
 impl UsageWindow {
     /// `resets_at` (RFC3339) as a unix timestamp.
     pub fn reset_timestamp(&self) -> Option<i64> {
-        let s = self.resets_at.as_deref()?;
-        chrono::DateTime::parse_from_rfc3339(s)
-            .ok()
-            .map(|dt| dt.timestamp())
+        parse_reset_timestamp(self.resets_at.as_deref())
     }
+}
+
+fn parse_reset_timestamp(resets_at: Option<&str>) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(resets_at?)
+        .ok()
+        .map(|dt| dt.timestamp())
 }
 
 /// Response of GET /api/oauth/usage. The endpoint also returns nullable
@@ -159,7 +162,15 @@ impl UsageResponse {
 pub struct UsageLimit {
     pub kind: Option<String>,
     pub percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
     pub scope: Option<LimitScope>,
+}
+
+impl UsageLimit {
+    pub fn reset_timestamp(&self) -> Option<i64> {
+        parse_reset_timestamp(self.resets_at.as_deref())
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -392,6 +403,24 @@ fn map_profile_to_oauth_account(profile: &serde_json::Value) -> serde_json::Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_limit_parses_optional_reset_timestamp() {
+        use serde_json::json;
+
+        for (fields, expected) in [
+            (
+                json!({"resets_at": "2026-12-15T15:00:00.377554+00:00"}),
+                Some(1_797_346_800),
+            ),
+            (json!({}), None),
+            (json!({"resets_at": null}), None),
+            (json!({"resets_at": "invalid"}), None),
+        ] {
+            let limit: UsageLimit = serde_json::from_value(fields).unwrap();
+            assert_eq!(limit.reset_timestamp(), expected);
+        }
+    }
 
     #[test]
     fn fable_weekly_reads_model_scoped_limit() {

@@ -60,8 +60,9 @@ child or explicit run hold prevents ordinary restart admission. `claudectl statu
 the session's status line show the reason. Five minutes before token expiry the wrapper
 warns. Expiry follows renewal; that session's own authentication failure starts auth
 recovery. Authentication recovery skips the quiet window and post-cron cooldown.
-Renewal and usage-limit failover retain those timing checks. Explicit holds and unknown SessionEnd
-intent block every restart.
+Renewal and ordinary usage-limit failover retain those timing checks. Current evidence of a
+full weekly window with a future reset lets the failed turn skip both waits. Explicit holds
+and unknown SessionEnd intent block every restart.
 See [production holds and deferred restarts](account-server.md#production-holds-and-deferred-restarts).
 
 Most failures name the next command on a last line that starts with `Try:`. Setup

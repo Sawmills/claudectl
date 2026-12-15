@@ -28,13 +28,14 @@ Authentication recovery skips the quiet window and post-cron cooldown.
 Running turns can still delay recovery. Renewal waits for running turns and the quiet window.
 After CLAUDECTL_RESTART_MAX_WAIT_SECS (600 seconds by default), either can force a
 restart if a replacement token is available.
-Renewal and failover honor the post-cron cooldown
+Renewal and ordinary failover honor the post-cron cooldown
 (CLAUDECTL_RESTART_CRON_COOLDOWN_SECS, 120 seconds by default).
 An explicit production hold blocks every restart until hold end, including auth recovery.
 Unknown SessionEnd intent also vetoes restart and records one recovery failure.
 Hold-blocked notices name the hold at most once per ten minutes.
 Ordinary failover requires ten minutes of observed quiet.
-A confirmed full weekly account window skips turn and observed-quiet delays.
+Current usage showing a full weekly account window (overall, Fable, Opus, or Sonnet)
+with a future reset lets the failed turn skip the idle wait, quiet window and cron cooldown.
 Workload, hold and terminal-input quiet checks still apply.
 Forced restarts can discard background work and draft input.
 Claude gets twenty seconds to save after SIGTERM before SIGKILL.

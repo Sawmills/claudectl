@@ -274,7 +274,7 @@ obtained, the server is observed at most thirty seconds apart, including during 
 Entering authentication recovery or detecting expiry revalidates a cached successor. A fresh
 authentication failure cannot use a candidate checked before that failure. Before
 signaling, reobserve any candidate retained through a long workload or hold wait.
-Usage-limit failover retains its ten-minute quiet requirement and has no forced deadline.
+Ordinary usage-limit failover requires ten minutes of quiet. Usage-limit failover has no forced deadline.
 Before their deadline, authentication recovery and renewal respect workload blockers.
 Renewal also waits for quiet. Authentication recovery skips the quiet window and the
 post-cron cooldown. The cooldown still applies to renewal after its deadline. Explicit production holds prevent every restart
@@ -305,7 +305,7 @@ Claude status to the foreground native terminal.
 The monitor checks each session every five seconds. Ordinary deferrals warn five minutes
 before expiry. Expiry follows renewal; only that session's own authentication failure
 starts auth recovery. Both wait for workload admission until their configured maximum
-wait. Renewal and usage-limit failover honor the post-cron cooldown. A failed hook or unreadable event
+wait. Renewal and ordinary usage-limit failover honor the post-cron cooldown. A failed hook or unreadable event
 log keeps ordinary admission closed; monitoring continues so the known session can still
 recover after its deadline. A missing session
 ID emits one failed-recovery notice until evidence changes.
@@ -428,7 +428,7 @@ Set `CLAUDECTL_RESTART_MAX_WAIT_SECS` on the wrapper to change that maximum. Rep
 failures and new prompts do not reset it. After the deadline, ordinary workload checks
 can be overridden; explicit production holds remain a veto until hold end.
 
-Renewal and usage-limit failover, including forced renewal and weekly-limit failover, also wait
+Renewal, including forced renewal, and ordinary usage-limit failover also wait
 at least two minutes after the current session's latest observed cron fire. Set
 `CLAUDECTL_RESTART_CRON_COOLDOWN_SECS` to change this cooldown. A new fire extends it,
 even past the forced-restart deadline. The gate reads `schedule_wakeup`, `loop_wakeup`
@@ -443,16 +443,16 @@ The task check reads live descendants' stdout/stderr: a Claude task
 file under `<tmp>/claude-<uid>/.../tasks/*.output` holds admission. MCP/LSP servers and
 `caffeinate` without task-output descriptors do not add a workload blocker.
 
-A failed `rate_limit` turn can skip the ten-minute turn and observed-quiet delays when
-the server confirms that the account's weekly window is full. A current server cache
-also confirms it before the next provider poll when its known weekly reset is still
-in the future. Stale or failed reads do not qualify. This exception belongs to the
-same session and failed turn; a new prompt, completed turn or session invalidates it.
+A failed `rate_limit` turn can skip the ten-minute idle and observed-quiet waits and
+the post-cron cooldown when current server usage shows a full overall, Fable, Opus, or
+Sonnet weekly window with a future reset. The server can confirm this from its cache
+before the next provider poll. The proof expires at the earliest known future reset
+among the full weekly windows, or at the next poll if it comes first. This exception
+belongs to the same session and failed turn. A new prompt, completed turn, or session invalidates it.
 Foreground work, background tasks, production markers, pending hooks, explicit holds
-and terminal-input quiet checks still block failover. Model-specific weekly limits,
-five-hour limits and ordinary renewal keep their existing quiet delays. Cache expiry
-or the known weekly reset invalidates the exception, including during target-account
-reads and the final signal checks.
+and terminal-input quiet checks still block failover. Five-hour limits require an
+observation at or after the failure and retain the quiet waits. The monitor rechecks weekly
+proof during target-account reads and the final signal checks.
 
 A lost login also moves a session when failover is on. All of these must hold: the held
 token expired or the session reported an authentication failure, the token endpoint

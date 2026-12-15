@@ -76,6 +76,13 @@ pub(super) enum Cause {
     Failover,
 }
 
+#[derive(PartialEq, Eq)]
+enum CheckMode {
+    Restart,
+    ObserveLimit,
+    ObserveLoginLoss,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Forced {
@@ -794,7 +801,13 @@ impl Gate {
         held_expires_at: i64,
         observed_at: std::time::Instant,
     ) -> bool {
-        self.check_at_mode(idle, cause, held_expires_at, observed_at, false)
+        self.check_at_mode(
+            idle,
+            cause,
+            held_expires_at,
+            observed_at,
+            CheckMode::Restart,
+        )
     }
 
     /// Read-only usage observation may cross quiet timing, never a workload veto.
@@ -809,7 +822,13 @@ impl Gate {
         }) {
             return false;
         }
-        self.check_at_mode(idle, Cause::Failover, held_expires_at, Instant::now(), true)
+        self.check_at_mode(
+            idle,
+            Cause::Failover,
+            held_expires_at,
+            Instant::now(),
+            CheckMode::ObserveLimit,
+        )
     }
 
     pub(super) fn confirm_weekly_limit(
@@ -842,8 +861,13 @@ impl Gate {
         held_expires_at: i64,
     ) -> bool {
         let confirmed = std::mem::replace(&mut self.login_lost, true);
-        let clear =
-            self.check_at_mode(idle, Cause::Failover, held_expires_at, Instant::now(), true);
+        let clear = self.check_at_mode(
+            idle,
+            Cause::Failover,
+            held_expires_at,
+            Instant::now(),
+            CheckMode::ObserveLoginLoss,
+        );
         self.login_lost = confirmed;
         clear
     }
@@ -912,7 +936,7 @@ impl Gate {
         cause: Cause,
         held_expires_at: i64,
         observed_at: std::time::Instant,
-        observe: bool,
+        mode: CheckMode,
     ) -> bool {
         if cause == Cause::AuthRecovery {
             if idle.auth_failed.is_none() {
@@ -959,13 +983,16 @@ impl Gate {
             .and_then(|session| self.cron_activity.last_fire(&self.directory, session));
         let skips_quiet =
             cause == Cause::AuthRecovery || self.leaves_lost_login(idle, cause, held_expires_at);
-        if !skips_quiet
+        // The monitor must be able to read usage during cooldown to establish
+        // weekly evidence. Admission requires proof for this same failed turn.
+        let in_cron_cooldown = !skips_quiet
             && !self.cron_cooldown.is_zero()
             && self.last_cron_fire.is_some_and(|at| {
                 now().saturating_sub(at)
                     < i64::try_from(self.cron_cooldown.as_millis()).unwrap_or(i64::MAX)
             })
-        {
+            && !self.weekly_limit_matches(idle, cause);
+        if in_cron_cooldown && mode != CheckMode::ObserveLimit {
             self.quiet = None;
             self.record(Some(Reason::CronCooldown), idle, cause, held_expires_at);
             return false;
@@ -1034,11 +1061,19 @@ impl Gate {
                 },
             }
         };
+        let terminal_quiet = input_at.as_ref().is_ok_and(|input| {
+            input.is_none_or(|at| at.elapsed().unwrap_or_default() >= QUIET_WINDOW)
+        });
+        if in_cron_cooldown {
+            // Only a read-only limit check can reach this point during cooldown.
+            // Preserve the restart's quiet clock and its recorded deferral.
+            return reason.is_none() && terminal_quiet;
+        }
         let reason = if reason.is_some() {
             self.quiet = None;
             reason
         } else if skips_quiet {
-            if observe {
+            if mode != CheckMode::Restart {
                 // Keep the current status until account evidence admits a restart.
                 return true;
             }
@@ -1046,13 +1081,7 @@ impl Gate {
             None
         } else {
             let input_at = input_at.expect("terminal evidence was checked");
-            let terminal_quiet = input_at.is_none_or(|at| {
-                std::time::SystemTime::now()
-                    .duration_since(at)
-                    .unwrap_or_default()
-                    >= QUIET_WINDOW
-            });
-            if observe && terminal_quiet {
+            if mode != CheckMode::Restart && terminal_quiet {
                 // Keep the current deferred status until account evidence admits a restart.
                 return true;
             }
@@ -2614,9 +2643,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_confirmed_login_loss_skips_quiet_and_cron_waits_but_not_workload_vetoes() {
-        let (_home, mut gate, mut idle) = setup();
+    fn record_cron_fire(gate: &Gate, idle: &Idle) {
         let transcript = gate.directory.join("transcript.jsonl");
         atomic(
             &gate.directory.join("model-transcript.json"),
@@ -2626,6 +2653,95 @@ mod tests {
         let fire = json!({"type":"user","sessionId":idle.session,
             "wakeupSource":"schedule_wakeup","timestamp":chrono::Utc::now().to_rfc3339()});
         std::fs::write(transcript, format!("{fire}\n")).unwrap();
+    }
+
+    #[test]
+    fn blocked_usage_reads_during_cooldown_keep_one_deferral() {
+        let (_fixture, mut gate, mut idle) = setup();
+        let failed_at = now();
+        idle.since = Some(failed_at);
+        idle.limited = Some((idle.session.clone().unwrap(), failed_at));
+        let terminal = gate.directory.join("terminal");
+        File::create(&terminal).unwrap();
+        gate = gate.with_terminal(Some(terminal));
+        gate.cron_cooldown = Duration::from_secs(120);
+        record_cron_fire(&gate, &idle);
+        let journal = gate.home.join(".claudectl/server/restart-decisions.jsonl");
+        assert!(!gate.check(&idle, Cause::Failover, i64::MAX));
+        assert_eq!(status_reason(&gate), "cron_cooldown");
+        let first = std::fs::read(&journal).unwrap();
+        let count = gate.total;
+        for _ in 0..2 {
+            assert!(!gate.check(&idle, Cause::Failover, i64::MAX));
+            assert!(!gate.can_confirm_limit(&idle, failed_at, i64::MAX));
+        }
+        assert_eq!(gate.total, count);
+        assert_eq!(std::fs::read(journal).unwrap(), first);
+        // A delayed monitor tick after cooldown must start the ordinary quiet
+        // wait at that tick, even though it saw the same terminal input earlier.
+        gate.cron_cooldown = Duration::ZERO;
+        let after_cooldown = Instant::now() + QUIET_WINDOW;
+        assert!(!gate.check_at(&idle, Cause::Failover, i64::MAX, after_cooldown));
+        assert_eq!(gate.quiet.as_ref().unwrap().since, after_cooldown);
+    }
+
+    #[test]
+    fn confirmed_fable_limit_skips_cron_and_quiet_waits_for_the_failed_turn() {
+        use super::super::{Usage, failover};
+
+        let (_fixture, mut gate, mut idle) = setup();
+        let sample = chrono::Utc::now();
+        let failed_at = sample.timestamp_millis();
+        idle.since = Some(failed_at);
+        idle.limited = Some((idle.session.clone().unwrap(), failed_at));
+        let cause = Cause::Failover;
+        assert!(!gate.check(&idle, cause, i64::MAX));
+        assert_eq!(status_reason(&gate), "quiet_window");
+        gate.cron_cooldown = Duration::from_secs(120);
+        record_cron_fire(&gate, &idle);
+        assert!(!gate.check(&idle, cause, i64::MAX));
+        assert_eq!(status_reason(&gate), "cron_cooldown");
+        assert!(gate.can_confirm_limit(&idle, failed_at, i64::MAX));
+        assert!(!gate.check(&idle, cause, i64::MAX));
+
+        let usage: Usage =
+            serde_json::from_value(crate::fable_usage::before_failure(sample)).unwrap();
+        let confirmation = failover::confirm_with_clock(&usage, failed_at, now);
+        gate.confirm_weekly_limit(&idle, &confirmation);
+        assert!(gate.check(&idle, cause, i64::MAX));
+
+        let hold = hold_path(&gate.home, &gate.directory).unwrap();
+        atomic(
+            &hold,
+            &json!({"run":"run-gate","alias":"work","reason":"step","at":failed_at,
+            "owner_pid":gate.pid,"owner_started":process_start(gate.pid).unwrap()}),
+        )
+        .unwrap();
+        assert!(!gate.check(&idle, cause, i64::MAX));
+        assert_eq!(status_reason(&gate), "explicit_hold");
+        std::fs::remove_file(hold).unwrap();
+        let intent = gate.directory.join("session-end-intent.1");
+        atomic(&intent, &json!({"at":failed_at,"session_id":idle.session})).unwrap();
+        assert!(!gate.check(&idle, cause, i64::MAX));
+        std::fs::remove_file(intent).unwrap();
+        assert!(gate.check(&idle, cause, i64::MAX));
+        let terminal = gate.directory.join("terminal");
+        File::create(&terminal).unwrap();
+        gate = gate.with_terminal(Some(terminal));
+        assert!(!gate.check(&idle, cause, i64::MAX));
+        assert_eq!(status_reason(&gate), "quiet_window");
+        gate = gate.with_terminal(None);
+        idle.since = None;
+        assert!(!gate.can_confirm_limit(&idle, failed_at, i64::MAX));
+        gate.cron_cooldown = Duration::ZERO;
+        assert!(!gate.check(&idle, cause, i64::MAX));
+        assert_eq!(status_reason(&gate), "running_turn");
+    }
+
+    #[test]
+    fn a_confirmed_login_loss_skips_quiet_and_cron_waits_but_not_workload_vetoes() {
+        let (_home, mut gate, mut idle) = setup();
+        record_cron_fire(&gate, &idle);
         idle.since = Some(now());
         idle.auth_failed = idle.since;
         assert!(!gate.check(&idle, Cause::Failover, i64::MAX));

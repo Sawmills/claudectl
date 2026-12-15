@@ -33,22 +33,17 @@ pub(super) fn confirm_with_clock(
         return Confirm::NotYet;
     }
     let windows = crate::accounts::windows(&parsed);
-    let weekly = windows
-        .iter()
-        .find(|window| window.name == "week" && window.used >= Some(100.0));
-    // The server can return a current full weekly cache until its next poll, even
-    // for a live read. Its known reset must still be ahead before trusting older data.
+    // A cached weekly limit remains proof until the next poll or its known
+    // reset. When several windows are full, recheck at the earliest deadline.
     let at = clock();
-    let weekly_until = weekly
-        .map(|window| {
-            window.resets_at.map_or(usage.next_retry_at, |reset| {
-                usage.next_retry_at.min(reset.saturating_mul(1_000))
-            })
-        })
-        .filter(|until| *until > at);
-    let current_weekly =
-        weekly_until.is_some() && weekly.and_then(|window| window.resets_at).is_some();
-    if observed_at < failed_at && !current_weekly {
+    let weekly_until = windows
+        .iter()
+        .filter(|window| window.is_weekly() && window.used >= Some(100.0))
+        .filter_map(|window| window.resets_at)
+        .map(|reset| usage.next_retry_at.min(reset.saturating_mul(1_000)))
+        .filter(|until| *until > at)
+        .min();
+    if observed_at < failed_at && weekly_until.is_none() {
         return Confirm::NotYet;
     }
     match crate::accounts::state(&windows) {
@@ -578,6 +573,7 @@ pub(super) fn reserve<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fable_usage;
 
     fn usage(data: Value, observed_at: i64, stale: bool) -> Usage {
         Usage {
@@ -630,6 +626,88 @@ mod tests {
         assert!(needs_login(&[unread], "work"));
     }
 
+    fn fable_cache() -> Usage {
+        serde_json::from_value(fable_usage::captured()).unwrap()
+    }
+
+    // 03:12:16 UTC, just after the fixture's 03:12:15.521 observation.
+    const FAILED_AT: i64 = 1_797_304_336_000;
+
+    fn confirm_cache(usage: &Usage) -> Confirm {
+        confirm_with_clock(usage, FAILED_AT, || FAILED_AT)
+    }
+
+    #[test]
+    fn cached_fable_limit_confirms_before_the_next_poll() {
+        assert_eq!(
+            confirm_cache(&fable_cache()),
+            Confirm::Limit {
+                weekly_until: Some(1_797_304_635_457)
+            }
+        );
+    }
+
+    #[test]
+    fn cached_opus_and_sonnet_limits_confirm_until_their_reset() {
+        for model in ["seven_day_opus", "seven_day_sonnet"] {
+            let mut usage = fable_cache();
+            let data = usage.data.as_mut().unwrap();
+            fable_usage::scoped_limit(data)["percent"] = 40.into();
+            data[model] = json!({"utilization": 100, "resets_at": "2026-12-15T03:15:00Z"});
+            assert_eq!(
+                confirm_cache(&usage),
+                Confirm::Limit {
+                    weekly_until: Some(1_797_304_500_000)
+                },
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn multiple_full_weekly_windows_use_the_earliest_future_reset_or_poll() {
+        let mut usage = fable_cache();
+        let data = usage.data.as_mut().unwrap();
+        data["seven_day"] = json!({"utilization": 100, "resets_at": "2026-12-14T03:15:00Z"});
+        data["seven_day_sonnet"] = json!({"utilization": 100, "resets_at": "2026-12-15T03:15:00Z"});
+        assert_eq!(
+            confirm_cache(&usage),
+            Confirm::Limit {
+                weekly_until: Some(1_797_304_500_000)
+            }
+        );
+    }
+
+    #[test]
+    fn fable_needs_a_future_reset_to_confirm_an_older_observation() {
+        for reset in [
+            Some("2026-12-15T03:12:15Z"),
+            Some("2026-12-15T03:12:16Z"),
+            None,
+        ] {
+            let mut usage = fable_cache();
+            let data = usage.data.as_mut().unwrap();
+            fable_usage::scoped_limit(data)["resets_at"] = json!(reset);
+            if reset.is_none() {
+                data["seven_day"]["resets_at"] = Value::Null;
+            }
+            assert_eq!(confirm_cache(&usage), Confirm::NotYet, "{reset:?}");
+            usage.observed_at = Some(FAILED_AT);
+            assert_eq!(confirm_cache(&usage), Confirm::Limit { weekly_until: None });
+        }
+    }
+
+    #[test]
+    fn five_hour_limit_requires_a_fresh_observation() {
+        let mut usage = fable_cache();
+        let data = usage.data.as_mut().unwrap();
+        data["five_hour"]["utilization"] = 100.into();
+        fable_usage::scoped_limit(data)["percent"] = 40.into();
+        assert_eq!(confirm_cache(&usage), Confirm::NotYet);
+        usage.observed_at = Some(FAILED_AT);
+        assert_eq!(confirm_cache(&usage), Confirm::Limit { weekly_until: None });
+    }
+
     #[test]
     fn only_a_fresh_full_window_confirms_a_limit() {
         let confirm = |usage: &Usage, at| confirm_with_clock(usage, at, now);
@@ -662,6 +740,14 @@ mod tests {
                 "scope": {"model": {"id": null, "display_name": "Fable"}, "surface": null}}]});
         assert_eq!(
             confirm(&usage(fable, 2_000, false), 1_000),
+            Confirm::Limit { weekly_until: None }
+        );
+        // A fresh full week confirms an ordinary limit. The next poll by
+        // itself is insufficient evidence to skip the restart waits.
+        let mut week = usage(room(3.0, 100.0), 2_000, false);
+        week.next_retry_at = 4_000;
+        assert_eq!(
+            confirm_with_clock(&week, 2_000, || 3_000),
             Confirm::Limit { weekly_until: None }
         );
     }
