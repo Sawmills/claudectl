@@ -3838,7 +3838,8 @@ if os.read(int(sys.argv[3]), 1) == b"G":
                     };
                     Some(json!({
                         "data": {
-                            "five_hour": {"utilization": 10}, "seven_day": {"utilization": used},
+                            "five_hour": {"utilization": 10},
+                            "seven_day": {"utilization": used, "resets_at": "9999-01-01T00:00:00Z"},
                             "extra_usage": {"is_enabled": false},
                         },
                         "observed_at": failed_at, "next_retry_at": i64::MAX, "stale": false, "error": null
