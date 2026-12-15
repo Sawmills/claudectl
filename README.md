@@ -243,7 +243,7 @@ flowchart LR
 - **Plain `claude` still uses your old host login?** Run `claudectl shim status` and ensure `~/.local/claudectl/bin` appears first in `PATH` (or bypass once with `CLAUDECTL_SHIM=off claude`).
 - **Usage table says `Usage check throttled` or stale?** Wait out the recorded HTTP 429 cooldown or read cached figures offline with `claudectl status --cached`. Inspect exact fetch errors with `claudectl status --details`.
 - **Automatic restart did not fire during a deployment or long turn?** Check whether a production hold file exists under `~/.claudectl/server/holds/<run-id>.json` (only run `claudectl hold end` after the protected step and cleanup have finished), or tune wait windows with `CLAUDECTL_RESTART_MAX_WAIT_SECS` and `CLAUDECTL_RESTART_CRON_COOLDOWN_SECS`.
-- **Need to verify a newly updated Claude Code binary?** Check `claudectl shim status` for the real Claude binary path (the PATH shim itself is refused), then run `claudectl server qualify --claude /path/to/real/claude` to run the supervised host-config check and clear any prior qualification failure.
+- **Need to verify a newly updated Claude Code binary?** Run `claudectl server qualify` to check the build and clear any prior qualification failure. Default `PATH` lookup skips claudectl shims and looks behind the dotfiles wrapper for a native build. An explicit `--claude <shim>` or a `PATH` with only shims is refused.
 
 <details>
 <summary>Local paths and environment variables</summary>

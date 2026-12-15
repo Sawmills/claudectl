@@ -229,19 +229,68 @@ fn uninstall_removes_only_a_shim_and_status_reads_path_order() {
 #[test]
 fn server_run_refuses_the_shim_as_its_claude_before_any_server_call() {
     let f = Fixture::new();
+    let shim = shim::install(&f.spec("amir3"), &f.dir).unwrap();
+    let home = f.dir.parent().unwrap();
+    let path = std::env::join_paths([f.dir.as_path(), f.real.parent().unwrap()]).unwrap();
+    let expected = format!(
+        "{} is a claudectl shim, not Claude; pass the real Claude with --claude (see `claudectl shim status`)",
+        shim.canonicalize().unwrap().display()
+    );
+    // No connection exists under this HOME. Refusal must precede even account selection.
+    for args in [
+        &["server", "run", "amir3"][..],
+        &["server", "qualify"],
+        &["run", "amir3"],
+        &["run"],
+    ] {
+        let explicit = cli_error(args, home, &path, Some(&shim));
+        assert!(explicit.contains(&expected), "{args:?}: {explicit}");
+        let only_shim = cli_error(args, home, f.dir.as_os_str(), None);
+        assert!(only_shim.contains(&expected), "{args:?}: {only_shim}");
+    }
+}
+
+#[test]
+fn run_skips_the_shim_and_reaches_connection_loading() {
+    let f = Fixture::new();
     shim::install(&f.spec("amir3"), &f.dir).unwrap();
-    let home = f.dir.parent().unwrap().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    // No connection exists under this HOME: the refusal must come first.
-    let output = common::command(env!("CARGO_BIN_EXE_claudectl"))
-        .args(["server", "run", "amir3", "--claude"])
-        .arg(f.dir.join("claude"))
-        .env("HOME", &home)
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("claudectl shim"), "{stderr}");
+    let home = f.dir.parent().unwrap();
+    let server = home.join(".claudectl/server");
+    std::fs::create_dir_all(&server).unwrap();
+    let connection = server.join("connection.json");
+    std::fs::write(&connection, "invalid").unwrap();
+    std::fs::set_permissions(&connection, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let path = std::env::join_paths([f.dir.as_path(), f.real.parent().unwrap()]).unwrap();
+    for args in [&["server", "run", "amir3"][..], &["run", "amir3"]] {
+        for search in [path.as_os_str(), server.as_os_str()] {
+            let stderr = cli_error(args, home, search, None);
+            assert!(
+                stderr.contains("invalid account-server connection"),
+                "{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn qualification_only_skips_shims_for_the_default_name() {
+    let f = Fixture::new();
+    let home = f.dir.parent().unwrap();
+    let installed = shim::install(&f.spec("amir3"), &f.dir).unwrap();
+    std::os::unix::fs::symlink(installed, f.dir.join("custom-claude")).unwrap();
+    let bin = f.real.parent().unwrap();
+    fake(bin, "custom-claude");
+    let path = std::env::join_paths([f.dir.as_path(), bin]).unwrap();
+    let args = &["server", "qualify"];
+    let custom = cli_error(args, home, &path, Some(Path::new("custom-claude")));
+    assert!(custom.contains("is a claudectl shim"), "{custom}");
+    let missing = cli_error(args, home, home.as_os_str(), None);
+    assert!(
+        missing.contains(
+            "Claude executable not found on PATH\nTry: claudectl run --claude /path/to/claude"
+        ),
+        "{missing}"
+    );
 }
 
 #[test]
@@ -305,32 +354,45 @@ fn a_non_executable_claude_is_never_the_real_claude() {
     assert!(!shim::status(&f.dir, &first).unwrap().real_ok);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn server_qualify_refuses_the_shim_as_its_claude() {
+fn server_qualify_skips_shims_before_the_real_claude() {
     let f = Fixture::new();
+    let home = f.dir.parent().unwrap();
+    let second = home.join("second-shim");
     shim::install(&f.spec("amir3"), &f.dir).unwrap();
-    let home = f.dir.parent().unwrap().join("home-q");
-    std::fs::create_dir_all(&home).unwrap();
-    // The default `claude` resolves through PATH, where the shim comes first.
-    let path =
-        std::env::join_paths([f.dir.clone(), f.real.parent().unwrap().to_path_buf()]).unwrap();
-    let output = common::command(env!("CARGO_BIN_EXE_claudectl"))
-        .args(["server", "qualify"])
-        .env("HOME", &home)
-        .env("PATH", path)
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("claudectl shim"), "{stderr}");
+    shim::install(&f.spec("amir3"), &second).unwrap();
+    let bin = f.real.parent().unwrap();
+    for dirs in [vec![&f.dir, bin], vec![&f.dir, &second, bin]] {
+        let path = std::env::join_paths(dirs).unwrap();
+        let stderr = qualification_error(home, &path, None);
+        assert_qualification_digest(&stderr, &f.real);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_qualification_digest(stderr: &str, expected: &Path) {
+    // With no harness tools on PATH, the error identifies the attempted snapshot.
+    let digest = claudectl::exec::sha256_file(expected).unwrap();
+    assert!(
+        stderr.contains(&format!("Claude build {digest} failed the launcher check")),
+        "{stderr}"
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn qualification_error(home: &Path, path: &std::ffi::OsStr, explicit: Option<&Path>) -> String {
-    // Without the harness tools on PATH the CLI reports the digest of the
-    // snapshot it attempted to qualify.
+    cli_error(&["server", "qualify"], home, path, explicit)
+}
+
+fn cli_error(
+    args: &[&str],
+    home: &Path,
+    path: &std::ffi::OsStr,
+    explicit: Option<&Path>,
+) -> String {
     let mut command = Command::new(env!("CARGO_BIN_EXE_claudectl"));
-    command.args(["server", "qualify"]);
+    command.args(args);
     if let Some(program) = explicit {
         command.arg("--claude").arg(program);
     }
@@ -369,13 +431,14 @@ exec "$HOME/.local/share/dotfiles/bin/dotfiles-op" run --no-masking -- \
     .unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let path = std::env::join_paths([&wrappers, &bin]).unwrap();
-    let digest = claudectl::exec::sha256_file(&installed).unwrap();
+    let f = Fixture::new();
+    let shims = home.path().join(".local/claudectl/bin");
+    shim::install(&f.spec("amir3"), &shims).unwrap();
+    let path = std::env::join_paths([&shims, &wrappers, &bin]).unwrap();
     let stderr = qualification_error(home.path(), &path, None);
-    assert!(
-        stderr.contains(&format!("Claude build {digest} failed the launcher check")),
-        "{stderr}"
-    );
+    assert_qualification_digest(&stderr, &installed);
+    let explicit = qualification_error(home.path(), &path, Some(&wrapper));
+    assert!(explicit.contains("is a dotfiles wrapper"), "{explicit}");
 
     // A second launcher under the installer symlink cannot supply native bytes.
     std::fs::remove_file(&build).unwrap();
@@ -392,13 +455,9 @@ fn server_qualify_honors_other_scripts_in_the_dotfiles_directory() {
     let wrappers = home.path().join(".local/share/dotfiles/bin");
     std::fs::create_dir_all(&wrappers).unwrap();
     let script = fake(&wrappers, "claude");
-    let digest = claudectl::exec::sha256_file(&script).unwrap();
     for explicit in [None, Some(script.as_path())] {
         let stderr = qualification_error(home.path(), wrappers.as_os_str(), explicit);
-        assert!(
-            stderr.contains(&format!("Claude build {digest} failed the launcher check")),
-            "{stderr}"
-        );
+        assert_qualification_digest(&stderr, &script);
     }
 }
 

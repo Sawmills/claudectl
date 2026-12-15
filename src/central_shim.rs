@@ -346,11 +346,16 @@ pub fn status(dir: &Path, path: &OsStr) -> Result<Status> {
     })
 }
 
-/// Refuse a `server run --claude` program that is a launcher: it would run itself.
+/// Only shim refusal takes precedence over connection errors.
 pub fn refuse_shim_program(claude: &Path) -> Result<()> {
-    if let Ok(program) = super::session::program(claude)
-        && is_shim(&program)
-    {
+    if let Ok(program) = super::session::resolve_program_candidate(claude) {
+        refuse_resolved_shim(&program)?;
+    }
+    Ok(())
+}
+
+pub(super) fn refuse_resolved_shim(program: &Path) -> Result<()> {
+    if is_shim(program) {
         bail!(
             "{} is a claudectl shim, not Claude; pass the real Claude with --claude (see `claudectl shim status`)",
             program.display()

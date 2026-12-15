@@ -1314,7 +1314,12 @@ pub fn run(
     let paths = crate::config::default_paths()?;
     let alias = match account {
         Some(name) => name.to_owned(),
-        None => pick_account_inner(&paths, true)?,
+        None => {
+            // Automatic selection contacts the server before dispatch.
+            #[cfg(unix)]
+            shim::refuse_shim_program(&claude)?;
+            pick_account_inner(&paths, true)?
+        }
     };
     dispatch(Command::Run {
         alias,
