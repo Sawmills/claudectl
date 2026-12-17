@@ -5,6 +5,8 @@
 //! Renewal waits for quiet up to its deadline. Explicit holds and unknown SessionEnd intent
 //! veto every automatic restart.
 //! `session.json` records its expiry.
+#[cfg(unix)]
+use super::build_snapshot::{BuildSnapshot, copy_executable, make_bundle_removable};
 use super::*;
 use crate::exec;
 use std::{ffi::OsString, process::Command};
@@ -31,7 +33,7 @@ impl Drop for Session {
         // interrupts recursive removal.
         let _ = std::fs::remove_file(dir.join("restart-status.json"));
         for _ in 0..3 {
-            match std::fs::remove_dir_all(dir) {
+            match remove_session_directory(dir) {
                 Err(e) if matches!(e.kind(), NotFound | DirectoryNotEmpty) && dir.exists() => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -39,6 +41,22 @@ impl Drop for Session {
             }
         }
     }
+}
+
+fn remove_session_directory(directory: &Path) -> std::io::Result<()> {
+    let removed = std::fs::remove_dir_all(directory);
+    #[cfg(unix)]
+    if removed
+        .as_ref()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+        && std::fs::symlink_metadata(directory)?.is_dir()
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
+        make_bundle_removable(directory)?;
+        return std::fs::remove_dir_all(directory);
+    }
+    removed
 }
 
 /// The Claude settings file for `dir`: every hook event the renewal monitor reads runs
@@ -238,7 +256,7 @@ impl Session {
     #[cfg(unix)]
     pub(super) fn hook_settings(&self) -> Result<PathBuf> {
         let hook = self.directory().join("claudectl-hook");
-        snapshot_binary(&std::env::current_exe()?, &hook)?;
+        copy_executable(&std::env::current_exe()?, &hook)?;
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o500))?;
@@ -297,7 +315,7 @@ fn retire_expired_sessions(sessions: &Path) -> Result<()> {
             .and_then(Value::as_i64)
             .is_some_and(|expiry| expiry <= now())
         {
-            std::fs::remove_dir_all(path)?;
+            remove_session_directory(&path)?;
         }
     }
     Ok(())
@@ -421,6 +439,12 @@ pub(super) fn program(path: &Path) -> Result<PathBuf> {
 pub(super) fn resolve_program_candidate(path: &Path) -> Result<PathBuf> {
     if path.components().count() > 1 {
         let program = path.canonicalize()?;
+        if !std::fs::metadata(&program)?.is_file() {
+            bail!(
+                "Claude executable must be a regular file: {}",
+                path.display()
+            );
+        }
         #[cfg(unix)]
         if shim::is_dotfiles_wrapper(&program) {
             bail!(
@@ -472,7 +496,7 @@ pub(super) fn resolve_program_candidate(path: &Path) -> Result<PathBuf> {
 /// checked, recorded and run, whatever happens to the source afterwards.
 struct Build {
     _directory: tempfile::TempDir,
-    file: PathBuf,
+    snapshot: BuildSnapshot,
     digest: String,
 }
 #[cfg(unix)]
@@ -500,16 +524,11 @@ fn snapshot_build(paths: &Paths, binary: &Path) -> Result<Build> {
     let directory = tempfile::Builder::new()
         .prefix(&format!("build-{}-", std::process::id()))
         .tempdir_in(&builds)?;
-    let file = directory.path().join("claude");
-    snapshot_binary(binary, &file)?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o500))?;
-    }
-    let digest = exec::sha256_file(&file).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let snapshot = BuildSnapshot::for_session(binary, directory.path())?;
+    let digest = snapshot.digest()?;
     Ok(Build {
         _directory: directory,
-        file,
+        snapshot,
         digest,
     })
 }
@@ -525,24 +544,8 @@ fn qualified_build(
         bail!("server-account sessions support Linux and macOS");
     }
     let build = snapshot_build(paths, binary)?;
-    super::qualify::ensure(paths, &build.file, &build.digest, harness)?;
+    super::qualify::ensure(paths, &build.snapshot.executable(), &build.digest, harness)?;
     Ok(build)
-}
-
-#[cfg(unix)]
-fn snapshot_binary(source: &Path, destination: &Path) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::{ffi::CString, os::unix::ffi::OsStrExt};
-        let src = CString::new(source.as_os_str().as_bytes())?;
-        let dst = CString::new(destination.as_os_str().as_bytes())?;
-        // APFS clones preserve a private executable snapshot without duplicating all blocks.
-        if unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
-            return Ok(());
-        }
-    }
-    std::fs::copy(source, destination)?;
-    Ok(())
 }
 
 /// The saved terminal modes of a session with a terminal, restored before a relaunch.
@@ -1683,9 +1686,9 @@ pub fn run(
     // follow the Engine's rotation path.
     let access = client.observe(&account.account_id)?;
     let mut session = Session::new(paths, &account, access)?;
-    // The checked copy itself runs (same filesystem, so the rename keeps the file).
-    let mut snapshot = session.directory().join("claude");
-    std::fs::rename(&build.file, &snapshot)?;
+    // The checked copy itself runs (the rename stays on the same filesystem).
+    let mut snapshot = build.snapshot;
+    snapshot.move_to(session.directory())?;
     // A one-shot `-p` run is never restarted; an interactive session follows the account's
     // token revision (SAW-12610).
     let renewable = !super::renew::is_one_shot(args);
@@ -1724,7 +1727,7 @@ pub fn run(
         if let Some(attempt) = relaunch.as_mut() {
             attempt.at(super::restart_gate::RecoveryFailure::Spawn);
         }
-        let (mut command, launch_gate) = super::resume_launch::prepare(&session, &snapshot, first)?;
+        let (mut command, launch_gate) = super::resume_launch::prepare(&session, first)?;
         if let Some(settings) = &settings {
             command.arg("--settings").arg(settings);
         }
@@ -1953,7 +1956,7 @@ pub fn run(
                 interrupted,
             } => {
                 // A new session for the new account: its session.json names the new alias
-                // before Claude starts again. The checked binary moves with it.
+                // before Claude starts again. The checked snapshot moves with it.
                 // The switch was recorded when the account was reserved (`failover::reserve`).
                 launch_args = if interrupted {
                     super::failover::resume_args(args, &session_id)
@@ -1963,9 +1966,7 @@ pub fn run(
                 .context("building failover arguments")?;
                 let from = session.account().alias.clone();
                 let next = Session::new(paths, &account, access)?;
-                let moved = next.directory().join("claude");
-                std::fs::rename(&snapshot, &moved)?;
-                snapshot = moved;
+                snapshot.move_to(next.directory())?;
                 hooks = Some(next.adopt_hook(&session)?);
                 settings = user_settings.write(next.directory(), hooks.as_deref())?;
                 session = next;
@@ -2637,8 +2638,7 @@ if os.read(int(sys.argv[3]), 1) == b"G":
         )
         .unwrap();
         std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let (mut command, gate) =
-            super::super::resume_launch::prepare(&session, &snapshot, false).unwrap();
+        let (mut command, gate) = super::super::resume_launch::prepare(&session, false).unwrap();
         command.arg(&launched).process_group(0);
         let (mut sender, receiver) = UnixStream::pair().unwrap();
         exec::signals::install();
@@ -4380,7 +4380,10 @@ if os.read(int(sys.argv[3]), 1) == b"G":
         })
         .unwrap();
         assert_eq!(build.digest, original);
-        assert_eq!(std::fs::read(&build.file).unwrap(), b"checked build");
+        assert_eq!(
+            std::fs::read(build.snapshot.executable()).unwrap(),
+            b"checked build"
+        );
         // The swapped source is not qualified by that check.
         let swapped = exec::sha256_file(&source).unwrap();
         assert!(!super::super::qualify::known(&paths, &swapped).unwrap());
@@ -4406,7 +4409,7 @@ if os.read(int(sys.argv[3]), 1) == b"G":
         let build = snapshot_build(&paths, &source).unwrap();
         assert!(!stale.exists(), "a dead launch's copy stays");
         assert!(live.exists(), "a live launch's copy was removed");
-        assert!(build.file.exists());
+        assert!(build.snapshot.executable().exists());
     }
 
     #[cfg(unix)]

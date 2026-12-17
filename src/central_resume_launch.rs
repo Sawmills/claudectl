@@ -1,5 +1,6 @@
 //! On relaunch the private hook binary waits until the wrapper has registered its process
 //! group. Only then may it exec the qualified Claude snapshot, retaining the same PID.
+use super::build_snapshot::BuildSnapshot;
 use super::session::{SERVER_RUN_ENV, Session};
 use anyhow::{Context, Result, bail, ensure};
 use std::ffi::OsString;
@@ -7,16 +8,13 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::{net::UnixStream, process::CommandExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
-pub(super) fn prepare(
-    session: &Session,
-    snapshot: &Path,
-    first: bool,
-) -> Result<(Command, Option<UnixStream>)> {
+pub(super) fn prepare(session: &Session, first: bool) -> Result<(Command, Option<UnixStream>)> {
     if first {
-        return Ok((session.command(snapshot, &[])?, None));
+        let executable = BuildSnapshot::executable_in(session.directory())?;
+        return Ok((session.command(&executable, &[])?, None));
     }
     let (parent, child) = UnixStream::pair()?;
     let mut command = session.command(&session.directory().join("claudectl-hook"), &[])?;
@@ -80,10 +78,9 @@ impl Launch {
 
 pub(super) fn exec_child(fd: RawFd, args: Vec<OsString>) -> Result<()> {
     let executable = std::env::current_exe()?.canonicalize()?;
-    let run = PathBuf::from(std::env::var_os(SERVER_RUN_ENV).context("missing server run")?)
-        .canonicalize()?;
+    let run = PathBuf::from(std::env::var_os(SERVER_RUN_ENV).context("missing server run")?);
     ensure!(
-        run.join("claudectl-hook") == executable && fd >= 3,
+        run.canonicalize()?.join("claudectl-hook") == executable && fd >= 3,
         "invalid replacement launcher"
     );
     // SAFETY: duplicate the inherited descriptor into an owned one and keep both out
@@ -104,8 +101,9 @@ pub(super) fn exec_child(fd: RawFd, args: Vec<OsString>) -> Result<()> {
         std::process::exit(128 + libc::SIGTERM);
     }
     ensure!(&permit == b"G", "invalid replacement launch permit");
+    let snapshot = BuildSnapshot::executable_in(&run)?;
     channel.write_all(b"R")?;
-    let error = Command::new(run.join("claude")).args(args).exec();
+    let error = Command::new(snapshot).args(args).exec();
     channel.write_all(&error.raw_os_error().unwrap_or(libc::EIO).to_ne_bytes())?;
     Err(error).context("could not exec the qualified Claude snapshot")
 }
