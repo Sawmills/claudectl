@@ -412,6 +412,7 @@ dependencies = [
  "openidconnect",
  "rand 0.9.4",
  "reqwest",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

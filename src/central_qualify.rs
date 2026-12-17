@@ -1,8 +1,8 @@
 //! Claude build qualification. `server run` accepts a build only when its hash is built in or
 //! passed the launcher check on this machine; an unknown build is checked on first use. An
 //! unknown or unreadable list refuses.
+use super::build_snapshot::BuildSnapshot;
 use super::*;
-use crate::exec;
 use std::time::{Duration, Instant};
 
 /// How long a launch waits for another process's check of the same build.
@@ -256,6 +256,16 @@ pub(super) fn is_qualified(paths: &Paths, digest: &str) -> Result<bool> {
     Ok(load(paths)?.iter().any(|q| q.covers(digest)))
 }
 
+fn qualification_directory() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.prefix("claudectl-qualify-").tempdir()
+}
+
 /// Run `harness` on a private snapshot of `binary`; record the hash only when it returns true.
 pub(super) fn qualify_with(
     paths: &Paths,
@@ -263,12 +273,11 @@ pub(super) fn qualify_with(
     harness: impl FnOnce(&Path, &str) -> Result<bool>,
 ) -> Result<String> {
     // One copy: its hash is what is checked and recorded, whatever happens to `binary`.
-    let directory = tempfile::tempdir()?;
-    let snapshot = directory.path().join("claude");
-    std::fs::copy(binary, &snapshot).context("could not copy the Claude build")?;
-    let digest = exec::sha256_file(&snapshot).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let directory = qualification_directory()?;
+    let snapshot = BuildSnapshot::copy(binary, directory.path())?;
+    let digest = snapshot.digest()?;
     let _qualifying = qualify_lock(paths, LOCK_WAIT)?;
-    check(paths, &snapshot, &digest, harness)?;
+    check(paths, &snapshot.executable(), &digest, harness)?;
     Ok(digest)
 }
 
@@ -277,15 +286,13 @@ pub(super) fn qualify_with(
 /// server token. The host token must never be sent and the host files must not change. The
 /// harness blocks network access and the real credential store.
 pub(super) fn harness(snapshot: &Path, digest: &str) -> Result<bool> {
-    let directory = tempfile::tempdir()?;
+    let directory = qualification_directory()?;
     for (name, source) in HARNESS {
         std::fs::write(directory.path().join(name), source)?;
     }
     // The macOS harness sandbox reads builds only under the temp dir. The harness seeds this
     // digest as the only qualified build, so its launcher refuses a copy that differs.
-    let copy = directory.path().join("claude");
-    std::fs::copy(snapshot, &copy).context("could not copy the Claude build")?;
-    let snapshot = copy.as_path();
+    let copy = BuildSnapshot::copy(snapshot, directory.path())?;
     let launcher = std::env::current_exe()?;
     let script = directory.path().join("supervised.py");
     let mut command = if cfg!(target_os = "linux") {
@@ -307,7 +314,7 @@ pub(super) fn harness(snapshot: &Path, digest: &str) -> Result<bool> {
         bail!("Claude build qualification supports Linux and macOS");
     };
     command
-        .env("CLAUDECTL_PROBE_BINARY", snapshot)
+        .env("CLAUDECTL_PROBE_BINARY", copy.executable())
         .env("CLAUDECTL_PROBE_LAUNCHER", launcher)
         .env("CLAUDECTL_PROBE_QUALIFY_SHA256", digest)
         .current_dir(directory.path());
@@ -402,6 +409,7 @@ pub fn qualify(paths: &Paths, claude: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec;
 
     fn fixture() -> (tempfile::TempDir, Paths, PathBuf) {
         let home = tempfile::tempdir().unwrap();
@@ -608,6 +616,134 @@ mod tests {
         .unwrap();
         assert_eq!(digest, original);
         assert!(!is_qualified(&paths, &exec::sha256_file(&binary).unwrap()).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_manual_check_preserves_the_bundle_and_hashes_its_private_executable() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let (home, paths, version) = fixture();
+        std::fs::remove_file(&version).unwrap();
+        let contents = home.path().join("Vendor.app/Contents");
+        let executable = contents.join("MacOS/claude");
+        std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+        std::fs::create_dir(contents.join("_CodeSignature")).unwrap();
+        std::fs::write(contents.join("Info.plist"), b"synthetic plist").unwrap();
+        std::fs::write(contents.join("_CodeSignature/CodeResources"), b"sealed").unwrap();
+        symlink(
+            "_CodeSignature/CodeResources",
+            contents.join("CodeResources"),
+        )
+        .unwrap();
+        std::fs::write(&executable, b"synthetic claude build").unwrap();
+        symlink("Vendor.app/Contents/MacOS/claude", &version).unwrap();
+        let original = exec::sha256_file(&version).unwrap();
+
+        let digest = qualify_with(&paths, &version, |snapshot, hash| {
+            std::fs::write(&executable, b"swapped mid-check").unwrap();
+            assert!(snapshot.ends_with("claude.app/Contents/MacOS/claude"));
+            let contents = snapshot.parent().unwrap().parent().unwrap();
+            let private_root = contents.parent().unwrap().parent().unwrap();
+            assert_eq!(
+                std::fs::metadata(private_root)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o077,
+                0
+            );
+            assert_eq!(
+                std::fs::read(contents.join("Info.plist")).unwrap(),
+                b"synthetic plist"
+            );
+            assert_eq!(
+                std::fs::read(contents.join("CodeResources")).unwrap(),
+                b"sealed"
+            );
+            assert_eq!(
+                std::fs::read_link(contents.join("CodeResources")).unwrap(),
+                Path::new("_CodeSignature/CodeResources")
+            );
+            assert_eq!(exec::sha256_file(snapshot).unwrap(), hash);
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(digest, original);
+        assert!(is_qualified(&paths, &original).unwrap());
+        assert!(!is_qualified(&paths, &exec::sha256_file(&version).unwrap()).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_bundle_contents_refuse_qualification_without_a_flat_copy() {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+
+        let (home, paths, outside) = fixture();
+        let contents = home.path().join("claude.app/Contents");
+        let executable = contents.join("MacOS/claude");
+        let plist = contents.join("Info.plist");
+        let resource = contents.join("CodeResources");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, b"synthetic claude build").unwrap();
+        std::fs::write(&plist, b"synthetic plist").unwrap();
+        let refused = |reason: &str| {
+            let error = qualify_with(&paths, &executable, |_, _| {
+                panic!("the harness received an invalid bundle")
+            })
+            .unwrap_err();
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+        };
+
+        symlink("../../claude-build", &resource).unwrap();
+        refused("symlink escapes the Claude app bundle");
+        std::fs::remove_file(&resource).unwrap();
+        symlink(&executable, &resource).unwrap();
+        refused("symlink escapes the Claude app bundle");
+        std::fs::remove_file(&resource).unwrap();
+        let _socket = UnixListener::bind(&resource).unwrap();
+        refused("special file in the Claude app bundle");
+        std::fs::remove_file(&resource).unwrap();
+        std::fs::remove_file(&plist).unwrap();
+        symlink(outside, &plist).unwrap();
+        refused("invalid Claude app bundle file");
+        assert!(!path(&paths).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_supervised_harness_reports_a_child_killed_before_its_result() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        for (name, source) in HARNESS {
+            std::fs::write(fixture.path().join(name), source).unwrap();
+        }
+        let launcher = fixture.path().join("killed-launcher");
+        std::fs::write(
+            &launcher,
+            "#!/bin/sh\nread -r prompt\necho synthetic-crash >&2\nkill -KILL \"$$\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = std::process::Command::new("python3");
+        command
+            .args(["-I", "-c"])
+            .arg(
+                "from pathlib import Path\n\
+                 import runpy, types\n\
+                 probe = runpy.run_path('supervised.py')\n\
+                 probe['run_case'](Path.cwd(), 'supervised', types.SimpleNamespace())\n",
+            )
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("CLAUDECTL_PROBE_LAUNCHER", launcher)
+            .current_dir(fixture.path());
+        let output = output_within(&mut command, Duration::from_secs(4)).unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("returncode=-9"), "{stderr}");
+        assert!(stderr.contains("synthetic-crash"), "{stderr}");
     }
 
     #[cfg(unix)]

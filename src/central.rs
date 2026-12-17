@@ -42,6 +42,8 @@ Claude gets twenty seconds to save after SIGTERM before SIGKILL.
 Idle and quiet do not close all inputs: a late prompt can be cut off at SIGTERM.
 No prompt collection or replay.";
 
+#[path = "central_build_snapshot.rs"]
+mod build_snapshot;
 #[cfg(unix)]
 #[path = "central_crons.rs"]
 mod crons;

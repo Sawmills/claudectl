@@ -36,11 +36,7 @@ fn account_for(access: &Access) -> Account {
 #[cfg(unix)]
 #[test]
 fn private_launcher_requires_a_permit_and_reports_exec_failure() {
-    use std::io::{Read, Write};
-    use std::net::Shutdown;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::{fs::PermissionsExt, net::UnixStream, process::CommandExt};
-    use std::process::Command;
+    use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().unwrap();
     let access = grant("fixture", 1);
     let session = Session::new(
@@ -61,35 +57,8 @@ fn private_launcher_requires_a_permit_and_reports_exec_failure() {
             std::fs::Permissions::from_mode(if executable { 0o700 } else { 0o600 }),
         )
         .unwrap();
-        let (mut parent, child_socket) = UnixStream::pair().unwrap();
-        let fd = child_socket.as_raw_fd();
-        let mut command = Command::new(&hook);
-        command
-            .env_clear()
-            .env("HOME", home.path())
-            .env("CLAUDECTL_SERVER_RUN", dir)
-            .args(["server", "resume-child"])
-            .arg(fd.to_string())
-            .args(["--", "--literal"])
-            .arg(&output);
-        // SAFETY: child_socket is a fixture-owned descriptor. Only the forked copy changes.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::fcntl(child_socket.as_raw_fd(), libc::F_SETFD, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut child = command.spawn().unwrap();
-        drop(command);
-        if permit {
-            parent.write_all(b"G").unwrap();
-        }
-        parent.shutdown(Shutdown::Write).unwrap();
-        assert_eq!(child.wait().unwrap().code(), Some(code));
-        let mut report = Vec::new();
-        parent.read_to_end(&mut report).unwrap();
+        let (child, report) = private_launch(home.path(), dir, &output, permit);
+        assert_eq!(child.status.code(), Some(code), "{:?}", child);
         match (permit, executable) {
             (false, _) => assert!(report.is_empty()),
             (true, false) => {
@@ -106,6 +75,138 @@ fn private_launcher_requires_a_permit_and_reports_exec_failure() {
         }
         assert_eq!(output.exists(), permit && executable);
     }
+}
+
+#[cfg(unix)]
+fn private_launch(
+    home: &std::path::Path,
+    run: &std::path::Path,
+    output: &std::path::Path,
+    permit: bool,
+) -> (std::process::Output, Vec<u8>) {
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::{net::UnixStream, process::CommandExt};
+    use std::process::{Command, Stdio};
+
+    let (mut parent, child_socket) = UnixStream::pair().unwrap();
+    let fd = child_socket.as_raw_fd();
+    let mut command = Command::new(run.join("claudectl-hook"));
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("CLAUDECTL_SERVER_RUN", run)
+        .args(["server", "resume-child"])
+        .arg(fd.to_string())
+        .args(["--", "--literal"])
+        .arg(output)
+        .stderr(Stdio::piped());
+    // SAFETY: child_socket is a fixture-owned descriptor. Only the forked copy changes.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(child_socket.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().unwrap();
+    drop(command);
+    if permit {
+        parent.write_all(b"G").unwrap();
+    }
+    parent.shutdown(Shutdown::Write).unwrap();
+    let child = child.wait_with_output().unwrap();
+    let mut report = Vec::new();
+    parent.read_to_end(&mut report).unwrap();
+    (child, report)
+}
+
+#[cfg(unix)]
+#[test]
+fn private_launcher_refuses_ambiguous_missing_or_escaping_bundle_layouts() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let home = tempfile::tempdir().unwrap();
+    let run = tempfile::tempdir_in(home.path()).unwrap();
+    let run = run.path();
+    std::fs::copy(env!("CARGO_BIN_EXE_claudectl"), run.join("claudectl-hook")).unwrap();
+    let outside = home.path().join("outside.app/Contents");
+    let outside_exe = outside.join("MacOS/claude");
+    std::fs::create_dir_all(outside_exe.parent().unwrap()).unwrap();
+    std::fs::write(outside.join("Info.plist"), b"synthetic plist").unwrap();
+    std::fs::write(&outside_exe, "#!/bin/sh\nprintf launched > \"$2\"\n").unwrap();
+    std::fs::set_permissions(&outside_exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let flat = run.join("claude");
+    let bundle = run.join("claude.app");
+    let contents = bundle.join("Contents");
+    let marker = run.join("launched");
+    let refused = |reason: &str| {
+        let (child, report) = private_launch(home.path(), run, &marker, true);
+        assert!(!child.status.success(), "{reason}");
+        assert!(!marker.exists(), "{reason}");
+        assert!(report.is_empty(), "{reason}: {report:?}");
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(stderr.contains(reason), "{stderr}");
+    };
+
+    std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+    std::fs::copy(outside.join("Info.plist"), contents.join("Info.plist")).unwrap();
+    std::fs::copy(&outside_exe, contents.join("MacOS/claude")).unwrap();
+    std::fs::copy(&outside_exe, &flat).unwrap();
+    refused("both flat and app Claude snapshots");
+    std::fs::remove_file(&flat).unwrap();
+    std::fs::remove_dir_all(&bundle).unwrap();
+    refused("missing or invalid Claude snapshot");
+
+    symlink(&outside_exe, &flat).unwrap();
+    refused("missing or invalid Claude snapshot");
+    std::fs::remove_file(&flat).unwrap();
+    symlink(outside.parent().unwrap(), &bundle).unwrap();
+    refused("invalid Claude app bundle directory");
+    std::fs::remove_file(&bundle).unwrap();
+    std::fs::create_dir_all(&contents).unwrap();
+    std::fs::copy(outside.join("Info.plist"), contents.join("Info.plist")).unwrap();
+    symlink(outside.join("MacOS"), contents.join("MacOS")).unwrap();
+    refused("invalid Claude app bundle directory");
+    std::fs::remove_file(contents.join("MacOS")).unwrap();
+    std::fs::create_dir(contents.join("MacOS")).unwrap();
+    symlink(&outside_exe, contents.join("MacOS/claude")).unwrap();
+    refused("invalid Claude app bundle file");
+}
+
+#[cfg(unix)]
+#[test]
+fn qualify_refuses_a_non_regular_bundle_executable_without_opening_it() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::Duration;
+
+    let home = tempfile::tempdir().unwrap();
+    let contents = home.path().join("claude.app/Contents");
+    let executable = contents.join("MacOS/claude");
+    std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    std::fs::write(contents.join("Info.plist"), b"synthetic plist").unwrap();
+    let fifo = CString::new(executable.as_os_str().as_bytes()).unwrap();
+    // SAFETY: fifo is a NUL-terminated path inside the test's private directory.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+    let output = assert_cmd::Command::new(env!("CARGO_BIN_EXE_claudectl"))
+        .env_clear()
+        .env("HOME", home.path())
+        .args(["server", "qualify", "--claude"])
+        .arg(&executable)
+        .timeout(Duration::from_secs(4))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Claude executable must be a regular file"),
+        "{stderr}"
+    );
 }
 
 #[cfg(unix)]

@@ -816,6 +816,88 @@ fn a_failed_failover_resume_keeps_the_live_model_when_starting_fresh() {
 }
 
 #[test]
+fn a_bundle_moves_into_the_session_and_across_failover() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let mut env = Env::new();
+    env.fake.lock().unwrap().weekly_limit = true;
+    env.limit_crons = true;
+    let contents = env.home.path().join("Vendor.app/Contents");
+    let executable = contents.join("MacOS/claude");
+    std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    std::fs::create_dir(contents.join("_CodeSignature")).unwrap();
+    std::fs::write(contents.join("Info.plist"), "synthetic plist").unwrap();
+    std::fs::write(contents.join("_CodeSignature/CodeResources"), "sealed").unwrap();
+    symlink(
+        "_CodeSignature/CodeResources",
+        contents.join("CodeResources"),
+    )
+    .unwrap();
+    let (shebang, body) = FAKE_CLAUDE.split_once('\n').unwrap();
+    let check_bundle = r#"
+import os, sys
+from pathlib import Path
+run = Path(os.environ['CLAUDECTL_SERVER_RUN'])
+bundle = run / 'claude.app'
+contents = bundle / 'Contents'
+assert Path(sys.argv[0]) == contents / 'MacOS/claude', sys.argv[0]
+assert not (run / 'claude').exists()
+assert (contents / 'Info.plist').read_text() == 'synthetic plist'
+assert (contents / 'CodeResources').read_text() == 'sealed'
+(contents / '_CodeSignature').chmod(0o500)
+with Path(os.environ['FAKE_LOG']).with_suffix('.bundles').open('a') as log:
+    log.write(f'{bundle.stat().st_ino}\n')
+"#;
+    std::fs::write(&executable, format!("{shebang}\n{check_bundle}{body}")).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_file(&env.claude).unwrap();
+    symlink("Vendor.app/Contents/MacOS/claude", &env.claude).unwrap();
+    let digest = claudectl::exec::sha256_file(&env.claude).unwrap();
+    let server = env.home.path().join(".claudectl/server");
+    private_write(
+        &server.join("qualified-host-config-builds.json"),
+        &json!([{"sha256": digest, "platform": "linux", "qualified_at": "test",
+            "check": "supervised_host_config"}])
+        .to_string(),
+    );
+
+    let output = env.run(&["server", "run", "work", "--failover"], "3");
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let runs = env.runs();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0]["token"], "token-work");
+    assert_eq!(runs[1]["token"], "token-spare");
+    assert_ne!(runs[0]["run"], runs[1]["run"]);
+    assert!(
+        runs[1]["args"]
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|args| args == ["--resume", "sess-1"])
+    );
+    let bundles = std::fs::read_to_string(env.log.with_extension("bundles")).unwrap();
+    let inodes: Vec<_> = bundles.lines().collect();
+    assert_eq!(inodes.len(), 2);
+    assert_eq!(
+        inodes[0], inodes[1],
+        "failover should move the checked bundle"
+    );
+    for directory in ["builds", "sessions"] {
+        assert!(
+            std::fs::read_dir(server.join(directory))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn a_failover_resumes_without_resending_the_launch_prompt() {
     const PROMPT: &str = "Synthetic first request that was already submitted";
     let mut env = Env::new();

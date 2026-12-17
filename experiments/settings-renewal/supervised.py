@@ -6,6 +6,7 @@ real Claude process runs one Bash tool on server token A while the HOME holds a 
 moved to token B. Checks: the host token is never sent, the host credentials file and identity
 are unchanged, the tool ran once, and no private session state survives exit.
 """
+from contextlib import suppress
 import importlib.util
 import http.server
 import json
@@ -17,6 +18,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -168,33 +170,76 @@ def run_case(root, case, inference):
         env['HTTP_PROXY'] = base.PROXY_URL
         command = ['/usr/bin/sandbox-exec', '-f', str(root / 'sandbox.sb')] + command
     def launch(extra, prompt):
-        child = subprocess.Popen(command + extra, env=env, cwd=run, stdin=subprocess.PIPE,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                 start_new_session=True)
-        output = queue.Queue()
-        threading.Thread(target=lambda: [output.put(line) for line in child.stdout], daemon=True).start()
-        child.stdin.write(json.dumps({'type': 'user', 'message': {'role': 'user', 'content': prompt}}) + '\n')
-        child.stdin.flush()
-        result = None
-        events_seen = []
-        deadline = time.monotonic() + 120
-        try:
-            while time.monotonic() < deadline:
-                event = json.loads(output.get(timeout=max(0.1, deadline - time.monotonic())))
-                events_seen.append(event)
-                if event.get('type') == 'result':
-                    result = event
-                    break
-            assert result and not result.get('is_error'), result
-            assert child.poll() is None
-        finally:
-            os.killpg(child.pid, signal.SIGTERM)
-            child.wait(timeout=15)
-            if not result:
-                print(json.dumps({'failed_state': state, 'child_errors': child.stderr.read(),
-                                  'events': events_seen, 'tool_marker_exists': marker.exists()}), flush=True)
-        assert not child.stderr.read().strip(), 'launcher wrote errors'
-        return result
+        # A child can write more stderr than fits in a pipe before producing any stdout.
+        with tempfile.TemporaryFile(dir=run) as errors:
+            child = subprocess.Popen(
+                command + extra, env=env, cwd=run, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=errors, text=True, start_new_session=True,
+            )
+            output = queue.Queue()
+
+            def read_stdout():
+                try:
+                    with child.stdout:
+                        for line in child.stdout:
+                            output.put(line)
+                except Exception as error:
+                    output.put(error)
+                else:
+                    output.put(None)
+
+            threading.Thread(target=read_stdout, daemon=True).start()
+            result = None
+            eof = False
+            events_seen = []
+            deadline = time.monotonic() + 120
+            try:
+                message = {'type': 'user', 'message': {'role': 'user', 'content': prompt}}
+                with suppress(BrokenPipeError):
+                    child.stdin.write(json.dumps(message) + '\n')
+                    child.stdin.flush()
+                while time.monotonic() < deadline:
+                    line = output.get(timeout=max(0.1, deadline - time.monotonic()))
+                    if line is None:
+                        eof = True
+                        break
+                    if isinstance(line, Exception):
+                        raise line
+                    event = json.loads(line)
+                    events_seen.append(event)
+                    if event.get('type') == 'result':
+                        result = event
+                        break
+                assert result and not result.get('is_error'), result
+                assert child.poll() is None
+            finally:
+                if eof:
+                    # Give an exiting child a chance to report its own status after EOF.
+                    with suppress(subprocess.TimeoutExpired):
+                        child.wait(timeout=0.2)
+                with suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGTERM)
+                try:
+                    child.wait(timeout=2 if eof else 15)
+                except subprocess.TimeoutExpired:
+                    if not eof:
+                        raise
+                    # The supervisor holds stdout open while it owns a live session.
+                    # A launcher that closes stdout early may still need termination.
+                    with suppress(ProcessLookupError):
+                        os.killpg(child.pid, signal.SIGKILL)
+                    child.wait()
+                finally:
+                    with suppress(BrokenPipeError):
+                        child.stdin.close()
+                errors.seek(0)
+                child_errors = errors.read().decode(errors='replace')
+                if result is None:
+                    print(json.dumps({'failed_state': state, 'child_errors': child_errors,
+                                      'events': events_seen, 'tool_marker_exists': marker.exists()}), file=sys.stderr)
+                    print(f'launcher exited before a result: returncode={child.returncode}', file=sys.stderr, flush=True)
+            assert not child_errors.strip(), child_errors
+            return result
 
     try:
         first = launch([], 'Run the synthetic Bash check once, then say OK.')
