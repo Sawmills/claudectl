@@ -594,7 +594,7 @@ rmdir "$DIR/restart-status.json" && rm "$DIR/restart-status.json.drill"
 sleep 10
 claudectl status --cached --json | jq --arg r "$RUN" '.sessions[] | select(.run == $r) | {reason, stage, attention_required}'
 # expect the live reason with attention_required false, without restarting the wrapper
-jq -c --arg r "$RUN" 'select(.run == $r and .event == "restart_journal_recovered")' ~/.claudectl/server/restart-decisions.jsonl
+jq -cR --arg r "$RUN" 'fromjson? | select(.run == $r and .event == "restart_journal_recovered")' ~/.claudectl/server/restart-decisions.jsonl
 # expect exactly one row with uncertain_event null
 ```
 
