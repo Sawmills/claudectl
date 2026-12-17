@@ -196,7 +196,9 @@ pub(super) fn recovery_succeeded(directory: &Path, session: Option<&str>) {
 
 fn append_restart_record(home: &Path, record: &Value) -> Result<()> {
     let mut file = open_restart_journal(home)?;
-    write_restart_line(&mut file, record, false)?;
+    if write_restart_line(&mut file, record)? != 0 {
+        bail!("incomplete restart event append");
+    }
     file.sync_data()?;
     Ok(())
 }
@@ -217,19 +219,17 @@ fn open_restart_journal(home: &Path) -> Result<File> {
 }
 
 /// A single O_APPEND write keeps concurrent records together without waiting
-/// behind another session's advisory lock. Do not retry a partial append. With
-/// `fresh_line`, a record that follows a torn append starts on its own line.
-fn write_restart_line(file: &mut File, record: &Value, fresh_line: bool) -> Result<()> {
+/// behind another session's advisory lock. Do not retry a partial append. A
+/// record that follows a torn append starts on its own line. Returns the number
+/// of bytes a short write left out.
+fn write_restart_line(file: &mut File, record: &Value) -> Result<usize> {
     let mut line = Vec::new();
-    if fresh_line && ends_without_newline(file)? {
+    if ends_without_newline(file)? {
         line.push(b'\n');
     }
     line.extend(serde_json::to_vec(record)?);
     line.push(b'\n');
-    if file.write(&line)? != line.len() {
-        bail!("incomplete restart event append");
-    }
-    Ok(())
+    Ok(line.len() - file.write(&line)?)
 }
 
 fn ends_without_newline(file: &File) -> Result<bool> {
@@ -548,9 +548,6 @@ enum Unpersisted {
 struct LogFailure {
     at: i64,
     uncertain_event: Option<&'static str>,
-    /// The recovery marker reached the journal, but its sync failed. Later
-    /// probes only sync, so the recovery is never counted twice.
-    marker_written: bool,
 }
 
 /// One gate per live Claude child. All automatic restart callers cross `check`.
@@ -568,6 +565,8 @@ pub(super) struct Gate {
     /// Set when a decision was not fully persisted; admission stays closed until
     /// both the status file and the journal accept writes again.
     log_error: Option<LogFailure>,
+    /// The journal handle whose recovery marker is written but not yet synced.
+    unsynced_marker: Option<File>,
     /// The journal side of `last` is committed but its status write is not.
     status_stale: bool,
     unknown_evidence: bool,
@@ -619,6 +618,7 @@ impl Gate {
             recorded_session: None,
             recorded_failover: None,
             log_error: None,
+            unsynced_marker: None,
             status_stale: false,
             unknown_evidence: false,
             quiet: None,
@@ -1066,9 +1066,6 @@ impl Gate {
             return true;
         }
         if !self.recover_log(idle, held_expires_at) {
-            // Workload is not sampled while persistence is broken, so the gap
-            // cannot count toward a quiet window.
-            self.quiet = None;
             return false;
         }
         let input_at = self
@@ -1220,6 +1217,9 @@ impl Gate {
     /// Recovery leaves the error status on disk until a decision is published.
     /// Observation-only checks publish none, so restore the last journaled one.
     fn refresh_status(&mut self, idle: &super::renew::Idle, expires_at: i64) -> bool {
+        // After a session change the last decision does not describe this session.
+        // The next restart check publishes one; failing closed here could stall
+        // the account reads that lead to it.
         if !self.status_stale || self.last_session.as_deref() != idle.session.as_deref() {
             return true;
         }
@@ -1240,8 +1240,10 @@ impl Gate {
                     Unpersisted::Journal(event) => Some(event),
                     Unpersisted::Status => None,
                 },
-                marker_written: false,
             });
+            // Workload is not sampled while persistence is broken, so the gap
+            // cannot count toward a quiet window.
+            self.quiet = None;
             // An uncertain journal write must not be retried and counted twice.
             let _ = self.retry_error_status(idle, held_expires_at);
             return false;
@@ -1265,10 +1267,10 @@ impl Gate {
         let Ok(run) = run_id(&self.directory) else {
             return false;
         };
-        let Ok(mut journal) = open_restart_journal(&self.home) else {
-            return false;
-        };
-        if !failure.marker_written {
+        if self.unsynced_marker.is_none() {
+            let Ok(mut journal) = open_restart_journal(&self.home) else {
+                return false;
+            };
             let uncertain = failure.uncertain_event.unwrap_or("none");
             let marker = json!({
                 "at":now(),"event":"restart_journal_recovered",
@@ -1278,18 +1280,22 @@ impl Gate {
                 "metric":{"name":"claudectl_restart_journal_recovered_total","value":1,
                     "labels":{"uncertain_event":uncertain}},
             });
-            // An earlier short append may have left a fragment without a newline.
-            if write_restart_line(&mut journal, &marker, true).is_err() {
-                return false;
+            match write_restart_line(&mut journal, &marker) {
+                // Missing only its newline, the row is complete. The next record
+                // starts on a fresh line, so writing it again would count it twice.
+                Ok(0 | 1) => self.unsynced_marker = Some(journal),
+                _ => return false,
             }
-            self.log_error = Some(LogFailure {
-                marker_written: true,
-                ..failure
-            });
         }
-        if journal.sync_data().is_err() {
+        // Sync the handle that holds the marker; a replaced journal cannot stand in.
+        if self
+            .unsynced_marker
+            .as_ref()
+            .is_some_and(|journal| journal.sync_data().is_err())
+        {
             return false;
         }
+        self.unsynced_marker = None;
         self.log_error = None;
         self.status_stale = true;
         true
@@ -4410,6 +4416,20 @@ mod tests {
             "an unobserved gap must not count as quiet"
         );
         assert_eq!(written_status(&gate)["reason"], "quiet_window");
+        assert!(gate.check_at(&idle, Cause::Failover, i64::MAX, recovered + QUIET_WINDOW));
+    }
+
+    #[test]
+    fn a_failed_write_restarts_the_quiet_window_even_if_storage_recovers_at_once() {
+        let (_home, mut gate, idle) = setup();
+        let status = gate.directory.join("restart-status.json");
+        let _ = std::fs::remove_file(&status);
+        std::fs::create_dir(&status).unwrap();
+        let start = Instant::now();
+        assert!(!gate.check_at(&idle, Cause::Failover, i64::MAX, start));
+        std::fs::remove_dir(&status).unwrap();
+        let recovered = start + QUIET_WINDOW + Duration::from_secs(1);
+        assert!(!gate.check_at(&idle, Cause::Failover, i64::MAX, recovered));
         assert!(gate.check_at(&idle, Cause::Failover, i64::MAX, recovered + QUIET_WINDOW));
     }
 

@@ -564,12 +564,12 @@ it is never retried and never counted: its transition counts as recorded and
 the error status. Only when that write succeeds does it append one
 `restart_journal_recovered` row (counter `claudectl_restart_journal_recovered_total`, label
 `uncertain_event`: `restart_deferred`, `restart_skipped` or `none`). The row records
-`failed_at` and `uncertain_event`. If a short append left a partial line, the row starts on a
-new line. If the row was written but its sync failed, later checks retry only the sync and
-never write a second row. A successful row reopens the gate, and the same check publishes the
+`failed_at` and `uncertain_event`. Every journal row starts on a new line, also after a short
+append left a partial line. If the marker row was written but its sync failed, later checks
+retry the sync on the same file and never write a second row. A successful row reopens the gate, and the same check publishes the
 live decision. A check that only observes account evidence restores the last decision's
-status. While storage stays full, the check adds no journal rows. The workload is not sampled
-while the gate is closed, so after recovery a failover needs a new full quiet window. The gate
+status. While storage stays full, the check adds no journal rows. A failed write restarts the
+quiet window, so after recovery a failover needs a new full quiet window. The gate
 stays closed while the session directory has no valid run identity.
 
 Release drill. The deterministic drill runs the real binary against a synthetic server
