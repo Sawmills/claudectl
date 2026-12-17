@@ -553,6 +553,51 @@ After ten consecutive failures, only every tenth failure is routed. Intervening
 resets the consecutive failure count. The fleet owns journal collection and Voice routing;
 these host metrics are separate from the remote account server's `/metrics` endpoint.
 
+#### Restart Persistence Recovery
+
+Each decision writes its journal row first and then `restart-status.json`. If either write
+fails (for example `ENOSPC`), the gate fails closed: ordinary admission stays closed and the
+status reports `blocked`, `evidence_unknown` and `attention_required: true` when it can be
+written. Forced restarts keep their precedence. A journal append that failed is uncertain, so
+it is never retried and never counted: its transition counts as recorded and
+`restart_deferred_total` does not grow. While the gate is closed, each check first rewrites
+the error status. Only when that write succeeds does it append one
+`restart_journal_recovered` row (counter `claudectl_restart_journal_recovered_total`, label
+`uncertain_event`: `restart_deferred`, `restart_skipped` or `none`). The row records
+`failed_at` and `uncertain_event`. Every journal row starts on a new line, also after a short
+append left a partial line. If the marker row was written but its sync failed, later checks
+retry the sync on the same file and never write a second row. A successful row reopens the gate, and the same check publishes the
+live decision. A check that only observes account evidence restores the last decision's
+status. While storage stays full, the check adds no journal rows. A failed write restarts the
+quiet window, so after recovery a failover needs a new full quiet window. The gate
+stays closed while the session directory has no valid run identity.
+
+Release drill. The deterministic drill runs the real binary against a synthetic server
+and Claude on Linux, from the release tag:
+
+```sh
+cargo test --release --locked --features server --test central_renew_test restart_gate_recovers
+```
+
+Live drill on an installed wrapper (macOS or Linux). Pick a run that you can leave idle.
+Making `restart-status.json` a directory makes the status write fail; `chmod` alone does not,
+because claudectl restores the session directory mode to `0700`:
+
+```sh
+RUN=run-XXXXXX   # from: claudectl status --cached --json | jq -r '.sessions[].run'
+DIR=~/.claudectl/server/sessions/$RUN
+mv "$DIR/restart-status.json" "$DIR/restart-status.json.drill" && mkdir "$DIR/restart-status.json"
+# Send one prompt to that session so the gate makes a new decision, then:
+claudectl status --cached --json | jq --arg r "$RUN" '.sessions[] | select(.run == $r) | {reason, stage, attention_required}'
+# expect evidence_unknown / blocked / true
+rmdir "$DIR/restart-status.json" && rm "$DIR/restart-status.json.drill"
+sleep 10
+claudectl status --cached --json | jq --arg r "$RUN" '.sessions[] | select(.run == $r) | {reason, stage, attention_required}'
+# expect the live reason with attention_required false, without restarting the wrapper
+jq -cR --arg r "$RUN" 'fromjson? | select(.run == $r and .event == "restart_journal_recovered")' ~/.claudectl/server/restart-decisions.jsonl
+# expect exactly one row with uncertain_event null
+```
+
 Pending failovers retain a durable `restart_deferred` row when their failure time,
 reason or stage changes, even if an earlier renewal already recorded the same stage.
 Repeated polls of the same decision add no row. The row and current status include an

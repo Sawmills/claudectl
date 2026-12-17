@@ -2563,6 +2563,134 @@ fn quiet_window_preserves_child_token_settings_and_accounting() {
     f.finish();
 }
 
+fn wait_for_journal(f: &Fixture, what: &str, found: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+    let end = Instant::now() + Duration::from_secs(7);
+    while Instant::now() < end {
+        let rows = std::fs::read_to_string(
+            f.home
+                .path()
+                .join(".claudectl/server/restart-decisions.jsonl"),
+        )
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect::<Vec<Value>>();
+        if found(&rows) {
+            return rows;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("journal never showed {what}");
+}
+
+fn rows_with<'a>(rows: &'a [Value], event: &str, reason: &str) -> Vec<&'a Value> {
+    rows.iter()
+        .filter(|row| row["event"] == event && row["reason"] == reason)
+        .collect()
+}
+
+fn recovered_markers(rows: &[Value]) -> Vec<&Value> {
+    rows.iter()
+        .filter(|row| row["event"] == "restart_journal_recovered")
+        .collect()
+}
+
+/// FLT-2609 release drill: the status write fails after its journal row landed.
+#[test]
+fn restart_gate_recovers_after_a_transient_status_write_failure() {
+    let mut f = Fixture::start("idle", 600_000, false);
+    let total = f.wait("quiet_window", "deferred")["restart_deferred_total"].clone();
+    let status = f.directory().join("restart-status.json");
+    std::fs::remove_file(&status).unwrap();
+    std::fs::create_dir(&status).unwrap();
+    std::fs::write(f.home.path().join("submit"), "").unwrap();
+    wait_for_journal(&f, "the running_turn transition", |rows| {
+        rows_with(rows, "restart_skipped", "running_turn").len() == 1
+    });
+    let rows = f.journal().len();
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        f.journal().len(),
+        rows,
+        "a broken status file spammed the journal"
+    );
+    assert!(
+        status.is_dir(),
+        "the wrapper must not replace the broken status path"
+    );
+
+    std::fs::remove_dir(&status).unwrap();
+    let live = f.wait("running_turn", "deferred");
+    assert_eq!(live["attention_required"], false);
+    assert_eq!(live["restart_deferred_total"], total);
+    let rows = f.journal();
+    assert_eq!(rows_with(&rows, "restart_skipped", "running_turn").len(), 1);
+    let markers = recovered_markers(&rows);
+    assert_eq!(markers.len(), 1);
+    assert!(markers[0]["uncertain_event"].is_null());
+
+    // Journal recording resumes on the same child.
+    std::fs::write(f.home.path().join("turn-done"), "").unwrap();
+    f.wait("quiet_window", "deferred");
+    let rows = wait_for_journal(&f, "a post-recovery row", |rows| {
+        rows.iter()
+            .rev()
+            .take_while(|row| row["event"] != "restart_journal_recovered")
+            .any(|row| row["reason"] == "quiet_window")
+    });
+    assert_eq!(recovered_markers(&rows).len(), 1);
+    f.finish();
+}
+
+/// FLT-2609 release drill: the journal append fails; status alone is not recovery.
+#[test]
+fn restart_gate_recovers_after_a_transient_journal_write_failure() {
+    let mut f = Fixture::start("idle", 600_000, false);
+    let total = f.wait("quiet_window", "deferred")["restart_deferred_total"].clone();
+    let journal = f
+        .home
+        .path()
+        .join(".claudectl/server/restart-decisions.jsonl");
+    let saved = journal.with_extension("jsonl.drill");
+    std::fs::rename(&journal, &saved).unwrap();
+    // The journal refuses symlinks. Renaming the saved file over this obstruction
+    // restores it in one step, so the monitor cannot recreate the journal first.
+    std::os::unix::fs::symlink(journal.with_extension("jsonl.absent"), &journal).unwrap();
+    std::fs::write(f.home.path().join("submit"), "").unwrap();
+    let blocked = f.wait("evidence_unknown", "blocked");
+    assert_eq!(blocked["attention_required"], true);
+    assert_eq!(blocked["restart_deferred_total"], total);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        f.wait("evidence_unknown", "blocked")["restart_deferred_total"],
+        total
+    );
+
+    std::fs::rename(&saved, &journal).unwrap();
+    let live = f.wait("running_turn", "deferred");
+    assert_eq!(live["attention_required"], false);
+    assert_eq!(live["restart_deferred_total"], total);
+    let rows = f.journal();
+    let markers = recovered_markers(&rows);
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0]["uncertain_event"], "restart_skipped");
+    assert!(
+        rows_with(&rows, "restart_skipped", "running_turn").is_empty(),
+        "the uncertain append must not be retried"
+    );
+
+    std::fs::write(f.home.path().join("turn-done"), "").unwrap();
+    f.wait("quiet_window", "deferred");
+    wait_for_journal(&f, "a post-recovery row", |rows| {
+        rows.iter()
+            .rev()
+            .take_while(|row| row["event"] != "restart_journal_recovered")
+            .any(|row| row["reason"] == "quiet_window")
+    });
+    assert_eq!(recovered_markers(&f.journal()).len(), 1);
+    f.finish();
+}
+
 #[test]
 fn a_pending_replacement_does_not_wait_on_further_server_reads() {
     let mut f = Fixture::start("busy", 3_600_000, false);
