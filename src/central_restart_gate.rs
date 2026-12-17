@@ -1267,10 +1267,12 @@ impl Gate {
         let Ok(run) = run_id(&self.directory) else {
             return false;
         };
+        // The named journal must accept appends again, even when only the sync
+        // of an earlier marker is pending on its old handle.
+        let Ok(mut journal) = open_restart_journal(&self.home) else {
+            return false;
+        };
         if self.unsynced_marker.is_none() {
-            let Ok(mut journal) = open_restart_journal(&self.home) else {
-                return false;
-            };
             let uncertain = failure.uncertain_event.unwrap_or("none");
             let marker = json!({
                 "at":now(),"event":"restart_journal_recovered",
