@@ -2653,7 +2653,9 @@ fn restart_gate_recovers_after_a_transient_journal_write_failure() {
         .join(".claudectl/server/restart-decisions.jsonl");
     let saved = journal.with_extension("jsonl.drill");
     std::fs::rename(&journal, &saved).unwrap();
-    std::fs::create_dir(&journal).unwrap();
+    // The journal refuses symlinks. Renaming the saved file over this obstruction
+    // restores it in one step, so the monitor cannot recreate the journal first.
+    std::os::unix::fs::symlink(journal.with_extension("jsonl.absent"), &journal).unwrap();
     std::fs::write(f.home.path().join("submit"), "").unwrap();
     let blocked = f.wait("evidence_unknown", "blocked");
     assert_eq!(blocked["attention_required"], true);
@@ -2664,7 +2666,6 @@ fn restart_gate_recovers_after_a_transient_journal_write_failure() {
         total
     );
 
-    std::fs::remove_dir(&journal).unwrap();
     std::fs::rename(&saved, &journal).unwrap();
     let live = f.wait("running_turn", "deferred");
     assert_eq!(live["attention_required"], false);

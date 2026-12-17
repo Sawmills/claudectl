@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::os::unix::{
     ffi::OsStrExt,
-    fs::{OpenOptionsExt, PermissionsExt},
+    fs::{FileExt, OpenOptionsExt, PermissionsExt},
 };
 use std::process::Command;
 use std::sync::Mutex;
@@ -195,8 +195,16 @@ pub(super) fn recovery_succeeded(directory: &Path, session: Option<&str>) {
 }
 
 fn append_restart_record(home: &Path, record: &Value) -> Result<()> {
-    let mut file = OpenOptions::new()
+    let mut file = open_restart_journal(home)?;
+    write_restart_line(&mut file, record, false)?;
+    file.sync_data()?;
+    Ok(())
+}
+
+fn open_restart_journal(home: &Path) -> Result<File> {
+    let file = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -205,15 +213,32 @@ fn append_restart_record(home: &Path, record: &Value) -> Result<()> {
         bail!("restart journal is not a regular file");
     }
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    let mut line = serde_json::to_vec(record)?;
+    Ok(file)
+}
+
+/// A single O_APPEND write keeps concurrent records together without waiting
+/// behind another session's advisory lock. Do not retry a partial append. With
+/// `fresh_line`, a record that follows a torn append starts on its own line.
+fn write_restart_line(file: &mut File, record: &Value, fresh_line: bool) -> Result<()> {
+    let mut line = Vec::new();
+    if fresh_line && ends_without_newline(file)? {
+        line.push(b'\n');
+    }
+    line.extend(serde_json::to_vec(record)?);
     line.push(b'\n');
-    // A single O_APPEND write keeps concurrent records together without waiting
-    // behind another session's advisory lock. Do not retry a partial append.
     if file.write(&line)? != line.len() {
         bail!("incomplete restart event append");
     }
-    file.sync_data()?;
     Ok(())
+}
+
+fn ends_without_newline(file: &File) -> Result<bool> {
+    let Some(last) = file.metadata()?.len().checked_sub(1) else {
+        return Ok(false);
+    };
+    let mut byte = [0];
+    file.read_exact_at(&mut byte, last)?;
+    Ok(byte[0] != b'\n')
 }
 
 fn recovery_event(
@@ -523,6 +548,9 @@ enum Unpersisted {
 struct LogFailure {
     at: i64,
     uncertain_event: Option<&'static str>,
+    /// The recovery marker reached the journal, but its sync failed. Later
+    /// probes only sync, so the recovery is never counted twice.
+    marker_written: bool,
 }
 
 /// One gate per live Claude child. All automatic restart callers cross `check`.
@@ -1038,6 +1066,9 @@ impl Gate {
             return true;
         }
         if !self.recover_log(idle, held_expires_at) {
+            // Workload is not sampled while persistence is broken, so the gap
+            // cannot count toward a quiet window.
+            self.quiet = None;
             return false;
         }
         let input_at = self
@@ -1093,7 +1124,7 @@ impl Gate {
         } else if skips_quiet {
             if mode != CheckMode::Restart {
                 // Keep the current status until account evidence admits a restart.
-                return true;
+                return self.refresh_status(idle, held_expires_at);
             }
             // The held credential was rejected, or it expired and needs a new login.
             None
@@ -1101,7 +1132,7 @@ impl Gate {
             let input_at = input_at.expect("terminal evidence was checked");
             if mode != CheckMode::Restart && terminal_quiet {
                 // Keep the current deferred status until account evidence admits a restart.
-                return true;
+                return self.refresh_status(idle, held_expires_at);
             }
             let changed = self
                 .quiet
@@ -1183,6 +1214,25 @@ impl Gate {
                 Stage::Deferred
             },
         });
+        self.persist(decision, idle, held_expires_at, at)
+    }
+
+    /// Recovery leaves the error status on disk until a decision is published.
+    /// Observation-only checks publish none, so restore the last journaled one.
+    fn refresh_status(&mut self, idle: &super::renew::Idle, expires_at: i64) -> bool {
+        if !self.status_stale || self.last_session.as_deref() != idle.session.as_deref() {
+            return true;
+        }
+        self.persist(self.last, idle, expires_at, now())
+    }
+
+    fn persist(
+        &mut self,
+        decision: Option<Deferred>,
+        idle: &super::renew::Idle,
+        held_expires_at: i64,
+        at: i64,
+    ) -> bool {
         if let Err(failure) = self.publish(decision, idle, held_expires_at, at) {
             self.log_error = Some(LogFailure {
                 at,
@@ -1190,6 +1240,7 @@ impl Gate {
                     Unpersisted::Journal(event) => Some(event),
                     Unpersisted::Status => None,
                 },
+                marker_written: false,
             });
             // An uncertain journal write must not be retried and counted twice.
             let _ = self.retry_error_status(idle, held_expires_at);
@@ -1209,16 +1260,34 @@ impl Gate {
         if self.retry_error_status(idle, expires_at).is_err() {
             return false;
         }
-        let uncertain = failure.uncertain_event.unwrap_or("none");
-        let marker = json!({
-            "at":now(),"event":"restart_journal_recovered",
-            "run":run_id(&self.directory).unwrap_or("unknown"),"session_id":idle.session,
-            "failed_at":failure.at,"uncertain_event":failure.uncertain_event,
-            "restart_deferred_total":self.total,"child_pid":self.pid,
-            "metric":{"name":"claudectl_restart_journal_recovered_total","value":1,
-                "labels":{"uncertain_event":uncertain}},
-        });
-        if append_restart_record(&self.home, &marker).is_err() {
+        // publish cannot succeed without a run identity, so recovering here
+        // would only re-latch and append another marker on every check.
+        let Ok(run) = run_id(&self.directory) else {
+            return false;
+        };
+        let Ok(mut journal) = open_restart_journal(&self.home) else {
+            return false;
+        };
+        if !failure.marker_written {
+            let uncertain = failure.uncertain_event.unwrap_or("none");
+            let marker = json!({
+                "at":now(),"event":"restart_journal_recovered",
+                "run":run,"session_id":idle.session,
+                "failed_at":failure.at,"uncertain_event":failure.uncertain_event,
+                "restart_deferred_total":self.total,"child_pid":self.pid,
+                "metric":{"name":"claudectl_restart_journal_recovered_total","value":1,
+                    "labels":{"uncertain_event":uncertain}},
+            });
+            // An earlier short append may have left a fragment without a newline.
+            if write_restart_line(&mut journal, &marker, true).is_err() {
+                return false;
+            }
+            self.log_error = Some(LogFailure {
+                marker_written: true,
+                ..failure
+            });
+        }
+        if journal.sync_data().is_err() {
             return false;
         }
         self.log_error = None;
@@ -4321,6 +4390,83 @@ mod tests {
             start + Duration::from_secs(600)
         ));
         assert_no_stray_tempfiles(&gate);
+    }
+
+    #[test]
+    fn a_persistence_gap_restarts_the_quiet_window() {
+        let (_home, mut gate, idle) = setup();
+        let status = gate.directory.join("restart-status.json");
+        let _ = std::fs::remove_file(&status);
+        std::fs::create_dir(&status).unwrap();
+        let start = Instant::now();
+        assert!(!gate.check_at(&idle, Cause::Failover, i64::MAX, start));
+        assert!(!gate.check_at(&idle, Cause::Failover, i64::MAX, start + QUIET_WINDOW));
+
+        // Workload was not sampled while persistence was broken.
+        std::fs::remove_dir(&status).unwrap();
+        let recovered = start + QUIET_WINDOW + Duration::from_secs(1);
+        assert!(
+            !gate.check_at(&idle, Cause::Failover, i64::MAX, recovered),
+            "an unobserved gap must not count as quiet"
+        );
+        assert_eq!(written_status(&gate)["reason"], "quiet_window");
+        assert!(gate.check_at(&idle, Cause::Failover, i64::MAX, recovered + QUIET_WINDOW));
+    }
+
+    #[test]
+    fn the_recovery_marker_starts_on_a_fresh_line_after_a_torn_append() {
+        let (_home, mut gate, mut idle) = setup();
+        idle.since = None;
+        let journal = gate.home.join(".claudectl/server/restart-decisions.jsonl");
+        std::fs::create_dir(&journal).unwrap();
+        assert!(!gate.check(&idle, Cause::Renewal, i64::MAX));
+
+        // A short append can leave an unterminated fragment behind.
+        std::fs::remove_dir(&journal).unwrap();
+        std::fs::write(&journal, br#"{"event":"restart_sk"#).unwrap();
+        assert!(!gate.check(&idle, Cause::Renewal, i64::MAX));
+        let text = std::fs::read_to_string(&journal).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], r#"{"event":"restart_sk"#);
+        let marker: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(marker["event"], "restart_journal_recovered");
+        assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn an_observation_after_recovery_restores_the_live_status() {
+        let (_home, mut gate, mut idle) = setup();
+        idle.limited = Some(("same-session".into(), 0));
+        let status = gate.directory.join("restart-status.json");
+        let _ = std::fs::remove_file(&status);
+        std::fs::create_dir(&status).unwrap();
+        assert!(!gate.check(&idle, Cause::Failover, i64::MAX));
+
+        std::fs::remove_dir(&status).unwrap();
+        assert!(gate.can_confirm_limit(&idle, 0, i64::MAX));
+        let live = written_status(&gate);
+        assert_eq!(live["reason"], "quiet_window");
+        assert_eq!(live["attention_required"], false);
+        assert_eq!(
+            events(&journal_rows(&gate), "restart_journal_recovered").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_invalid_run_identity_never_adds_recovery_markers() {
+        let (fixture, _gate, mut idle) = setup();
+        let directory = fixture
+            ._home
+            .path()
+            .join(".claudectl/server/sessions/not_a_run");
+        private_dir(&directory).unwrap();
+        let mut gate = Gate::new(fixture._home.path(), &directory, fixture.child.id(), "work");
+        idle.since = None;
+        for _ in 0..3 {
+            assert!(!gate.check(&idle, Cause::Renewal, i64::MAX));
+        }
+        assert!(events(&journal_rows(&gate), "restart_journal_recovered").is_empty());
     }
 
     #[test]
