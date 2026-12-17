@@ -511,6 +511,20 @@ fn unfinished_hook(directory: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Which part of a decision did not persist.
+enum Unpersisted {
+    /// This journal append failed and its outcome is uncertain.
+    Journal(&'static str),
+    /// Journal effects are settled; the status file (or run identity) failed.
+    Status,
+}
+
+#[derive(Clone, Copy)]
+struct LogFailure {
+    at: i64,
+    uncertain_event: Option<&'static str>,
+}
+
 /// One gate per live Claude child. All automatic restart callers cross `check`.
 pub(super) struct Gate {
     directory: PathBuf,
@@ -523,7 +537,11 @@ pub(super) struct Gate {
     last_session: Option<String>,
     recorded_session: Option<String>,
     recorded_failover: Option<RecordedFailover>,
-    log_error: bool,
+    /// Set when a decision was not fully persisted; admission stays closed until
+    /// both the status file and the journal accept writes again.
+    log_error: Option<LogFailure>,
+    /// The journal side of `last` is committed but its status write is not.
+    status_stale: bool,
     unknown_evidence: bool,
     quiet: Option<ObservedQuiet>,
     weekly_limit: Option<WeeklyLimit>,
@@ -572,7 +590,8 @@ impl Gate {
             last_session: None,
             recorded_session: None,
             recorded_failover: None,
-            log_error: false,
+            log_error: None,
+            status_stale: false,
             unknown_evidence: false,
             quiet: None,
             weekly_limit: None,
@@ -1018,8 +1037,7 @@ impl Gate {
             self.record(None, idle, cause, held_expires_at);
             return true;
         }
-        if self.log_error {
-            self.retry_error_status(idle, held_expires_at);
+        if !self.recover_log(idle, held_expires_at) {
             return false;
         }
         let input_at = self
@@ -1147,8 +1165,7 @@ impl Gate {
         cause: Cause,
         held_expires_at: i64,
     ) -> bool {
-        if self.log_error {
-            self.retry_error_status(idle, held_expires_at);
+        if !self.recover_log(idle, held_expires_at) {
             return false;
         }
         let at = now();
@@ -1166,20 +1183,53 @@ impl Gate {
                 Stage::Deferred
             },
         });
-        if self.publish(decision, idle, held_expires_at, at).is_err() {
-            self.log_error = true;
+        if let Err(failure) = self.publish(decision, idle, held_expires_at, at) {
+            self.log_error = Some(LogFailure {
+                at,
+                uncertain_event: match failure {
+                    Unpersisted::Journal(event) => Some(event),
+                    Unpersisted::Status => None,
+                },
+            });
             // An uncertain journal write must not be retried and counted twice.
-            self.retry_error_status(idle, held_expires_at);
+            let _ = self.retry_error_status(idle, held_expires_at);
             return false;
         }
-        self.log_error = false;
         true
     }
 
-    fn retry_error_status(&self, idle: &super::renew::Idle, expires_at: i64) {
+    /// Fail closed until both stores accept writes again. The error status goes
+    /// first; only then does one marker append probe the journal, so storage that
+    /// is still full adds no journal rows. The marker clears the latch, and the
+    /// caller's live decision then replaces the error status.
+    fn recover_log(&mut self, idle: &super::renew::Idle, expires_at: i64) -> bool {
+        let Some(failure) = self.log_error else {
+            return true;
+        };
+        if self.retry_error_status(idle, expires_at).is_err() {
+            return false;
+        }
+        let uncertain = failure.uncertain_event.unwrap_or("none");
+        let marker = json!({
+            "at":now(),"event":"restart_journal_recovered",
+            "run":run_id(&self.directory).unwrap_or("unknown"),"session_id":idle.session,
+            "failed_at":failure.at,"uncertain_event":failure.uncertain_event,
+            "restart_deferred_total":self.total,"child_pid":self.pid,
+            "metric":{"name":"claudectl_restart_journal_recovered_total","value":1,
+                "labels":{"uncertain_event":uncertain}},
+        });
+        if append_restart_record(&self.home, &marker).is_err() {
+            return false;
+        }
+        self.log_error = None;
+        self.status_stale = true;
+        true
+    }
+
+    fn retry_error_status(&self, idle: &super::renew::Idle, expires_at: i64) -> Result<()> {
         // The journal append and counter are intentionally never retried after
         // uncertain persistence. Status is independent and may recover later.
-        let _ = atomic(
+        atomic(
             &self.directory.join("restart-status.json"),
             &json!({
                 "at":now(),"session_id":idle.session.as_deref(),"run":run_id(&self.directory).unwrap_or("unknown"),
@@ -1187,7 +1237,7 @@ impl Gate {
                 "reason":"evidence_unknown","stage":"blocked","attention_required":true,
                 "restart_deferred_total":self.total,
             }),
-        );
+        )
     }
 
     fn publish(
@@ -1196,7 +1246,7 @@ impl Gate {
         idle: &super::renew::Idle,
         expires_at: i64,
         at: i64,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), Unpersisted> {
         let session = idle.session.as_deref();
         let failover_changed = decision.is_some_and(|decision| {
             decision.cause == Cause::Failover
@@ -1208,10 +1258,14 @@ impl Gate {
                     })
                 })
         });
-        if self.last == decision && self.last_session.as_deref() == session && !failover_changed {
+        let journaled =
+            self.last == decision && self.last_session.as_deref() == session && !failover_changed;
+        if journaled && !self.status_stale {
             return Ok(());
         }
-        let run = run_id(&self.directory)?;
+        let run = run_id(&self.directory)
+            .map_err(|_| Unpersisted::Status)?
+            .to_owned();
         let activity = json!({
             "idle_since":idle.since,
             "last_cron_fire_at":self.last_cron_fire,
@@ -1221,73 +1275,107 @@ impl Gate {
                 .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
                 .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok()),
         });
+        if !journaled {
+            // The journal side commits before status. It advances even when the append
+            // is uncertain, so a status retry or a later recovery never repeats it.
+            self.status_stale = true;
+            let appended = self.journal_transition(
+                decision,
+                idle,
+                &run,
+                &activity,
+                expires_at,
+                at,
+                failover_changed,
+            );
+            self.last = decision;
+            self.last_session = session.map(str::to_owned);
+            if decision.is_none() {
+                self.recorded_stage = None;
+                self.recorded_session = None;
+                self.recorded_failover = None;
+            }
+            appended?;
+        }
         let mut status = json!({"at":at,"session_id":session,"run":run,"alias":self.alias,
             "expires_at":expires_at,"deferred":decision.is_some(),
             "activity":activity,
             "restart_deferred_total":self.total});
         if let Some(d) = decision {
-            if d.reason == Reason::AuthNotFailed {
-                append_restart_record(
-                    &self.home,
-                    &json!({
-                        "at":at,"event":"restart_skipped","session_id":session,"run":run,
-                        "cause":d.cause,"reason":d.reason,"stage":d.stage,"activity":activity,
-                        "expires_at":expires_at,"auth_failed_at":self.revisions.auth_failed_at,
-                    }),
-                )?;
-            } else if self.recorded_stage != Some(d.stage)
-                || self.recorded_session.as_deref() != session
-                || failover_changed
-            {
-                let record = json!({"at":at,"event":"restart_deferred","session_id":session,
-                "run":run,"cause":d.cause,"reason":d.reason,"stage":d.stage,
-                "activity":activity,
-                "expires_at":expires_at,
-                "held_revision":self.revisions.held,"cached_revision":self.revisions.cached,
-                "current_revision":self.revisions.current,
-                "auth_failed_at":self.revisions.auth_failed_at,"child_pid":self.revisions.child_pid,
-                "metric":{"name":"claudectl_restart_deferred_total","value":1,
-                    "labels":{"cause":d.cause,"reason":d.reason,"stage":d.stage}}});
-                append_restart_record(&self.home, &record)?;
-                self.total += 1;
-                self.recorded_stage = Some(d.stage);
-                self.recorded_session = session.map(str::to_owned);
-                if d.cause == Cause::Failover
-                    && let Some((_, failed_at)) = idle.limited.as_ref()
-                {
-                    self.recorded_failover = Some(RecordedFailover {
-                        decision: d,
-                        session: session.map(str::to_owned),
-                        failed_at: *failed_at,
-                    });
-                }
-            } else if self
-                .last
-                .is_some_and(|previous| previous.reason != d.reason)
-            {
-                // A changed skip reason is useful evidence, not another deferral count.
-                append_restart_record(
-                    &self.home,
-                    &json!({
-                        "at":at,"event":"restart_skipped","session_id":session,"run":run,
-                        "cause":d.cause,"reason":d.reason,"stage":d.stage,"activity":activity,
-                        "expires_at":expires_at,"auth_failed_at":self.revisions.auth_failed_at,
-                    }),
-                )?;
-            }
             status["cause"] = json!(d.cause);
             status["reason"] = json!(d.reason);
             status["stage"] = json!(d.stage);
             status["attention_required"] = json!(d.stage != Stage::Deferred);
-            status["restart_deferred_total"] = json!(self.total);
         }
-        atomic(&self.directory.join("restart-status.json"), &status)?;
-        self.last = decision;
-        self.last_session = session.map(str::to_owned);
-        if decision.is_none() {
-            self.recorded_stage = None;
-            self.recorded_session = None;
-            self.recorded_failover = None;
+        atomic(&self.directory.join("restart-status.json"), &status)
+            .map_err(|_| Unpersisted::Status)?;
+        self.status_stale = false;
+        Ok(())
+    }
+
+    /// Appends at most one journal row for a changed decision. A failed append is
+    /// uncertain: its transition still counts as recorded, but `total` only grows
+    /// after a confirmed `restart_deferred` append.
+    #[allow(clippy::too_many_arguments)]
+    fn journal_transition(
+        &mut self,
+        decision: Option<Deferred>,
+        idle: &super::renew::Idle,
+        run: &str,
+        activity: &Value,
+        expires_at: i64,
+        at: i64,
+        failover_changed: bool,
+    ) -> std::result::Result<(), Unpersisted> {
+        let Some(d) = decision else {
+            return Ok(());
+        };
+        let session = idle.session.as_deref();
+        let skipped = || {
+            json!({
+                "at":at,"event":"restart_skipped","session_id":session,"run":run,
+                "cause":d.cause,"reason":d.reason,"stage":d.stage,"activity":activity,
+                "expires_at":expires_at,"auth_failed_at":self.revisions.auth_failed_at,
+            })
+        };
+        if d.reason == Reason::AuthNotFailed {
+            return append_restart_record(&self.home, &skipped())
+                .map_err(|_| Unpersisted::Journal("restart_skipped"));
+        }
+        if self.recorded_stage != Some(d.stage)
+            || self.recorded_session.as_deref() != session
+            || failover_changed
+        {
+            let record = json!({"at":at,"event":"restart_deferred","session_id":session,
+            "run":run,"cause":d.cause,"reason":d.reason,"stage":d.stage,
+            "activity":activity,
+            "expires_at":expires_at,
+            "held_revision":self.revisions.held,"cached_revision":self.revisions.cached,
+            "current_revision":self.revisions.current,
+            "auth_failed_at":self.revisions.auth_failed_at,"child_pid":self.revisions.child_pid,
+            "metric":{"name":"claudectl_restart_deferred_total","value":1,
+                "labels":{"cause":d.cause,"reason":d.reason,"stage":d.stage}}});
+            let appended = append_restart_record(&self.home, &record);
+            self.recorded_stage = Some(d.stage);
+            self.recorded_session = session.map(str::to_owned);
+            if d.cause == Cause::Failover
+                && let Some((_, failed_at)) = idle.limited.as_ref()
+            {
+                self.recorded_failover = Some(RecordedFailover {
+                    decision: d,
+                    session: session.map(str::to_owned),
+                    failed_at: *failed_at,
+                });
+            }
+            appended.map_err(|_| Unpersisted::Journal("restart_deferred"))?;
+            self.total += 1;
+        } else if self
+            .last
+            .is_some_and(|previous| previous.reason != d.reason)
+        {
+            // A changed skip reason is useful evidence, not another deferral count.
+            append_restart_record(&self.home, &skipped())
+                .map_err(|_| Unpersisted::Journal("restart_skipped"))?;
         }
         Ok(())
     }
@@ -4078,6 +4166,218 @@ mod tests {
         assert_eq!(value["reason"], "evidence_unknown");
         assert_eq!(value["stage"], "blocked");
         assert_eq!(gate.total, 0);
+    }
+
+    fn journal_rows(gate: &Gate) -> Vec<Value> {
+        std::fs::read_to_string(gate.home.join(".claudectl/server/restart-decisions.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn events<'a>(rows: &'a [Value], event: &str) -> Vec<&'a Value> {
+        rows.iter().filter(|row| row["event"] == event).collect()
+    }
+
+    fn written_status(gate: &Gate) -> Value {
+        serde_json::from_slice(&private_read(&gate.directory.join("restart-status.json")).unwrap())
+            .unwrap()
+    }
+
+    fn assert_no_stray_tempfiles(gate: &Gate) {
+        for directory in [gate.directory.clone(), gate.home.join(".claudectl/server")] {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let name = entry.unwrap().file_name();
+                assert!(
+                    !name.to_string_lossy().starts_with(".tmp"),
+                    "stray tempfile {name:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn status_write_failure_recovers_without_reappending_the_journal() {
+        // FLT-2609 incident: the journal append succeeded, then the status write hit ENOSPC.
+        let (_home, mut gate, mut idle) = setup();
+        idle.since = None;
+        let status = gate.directory.join("restart-status.json");
+        std::fs::create_dir(&status).unwrap();
+        assert!(!gate.check(&idle, Cause::Renewal, i64::MAX));
+        assert!(!gate.check(&idle, Cause::Renewal, i64::MAX));
+        let rows = journal_rows(&gate);
+        assert_eq!(events(&rows, "restart_deferred").len(), 1);
+        assert_eq!(
+            rows.len(),
+            1,
+            "a broken status store must not spam the journal"
+        );
+        assert_eq!(gate.total, 1);
+
+        std::fs::remove_dir(&status).unwrap();
+        assert!(!gate.check(&idle, Cause::Renewal, i64::MAX));
+        let value = written_status(&gate);
+        assert_eq!(value["reason"], "running_turn");
+        assert_eq!(value["stage"], "deferred");
+        assert_eq!(value["attention_required"], false);
+        assert_eq!(value["restart_deferred_total"], 1);
+        let rows = journal_rows(&gate);
+        assert_eq!(
+            events(&rows, "restart_deferred").len(),
+            1,
+            "no duplicate deferral"
+        );
+        let recovered = events(&rows, "restart_journal_recovered");
+        assert_eq!(recovered.len(), 1);
+        assert!(recovered[0]["uncertain_event"].is_null());
+        assert_eq!(
+            recovered[0]["metric"]["name"],
+            "claudectl_restart_journal_recovered_total"
+        );
+        assert_eq!(gate.total, 1);
+
+        // Admission and journal recording resume on the same child.
+        idle.since = Some(0);
+        let start = Instant::now();
+        assert!(!gate.check_at(&idle, Cause::Renewal, i64::MAX, start));
+        assert_eq!(events(&journal_rows(&gate), "restart_skipped").len(), 1);
+        assert!(gate.check_at(
+            &idle,
+            Cause::Renewal,
+            i64::MAX,
+            start + Duration::from_secs(600)
+        ));
+        assert_eq!(written_status(&gate)["deferred"], false);
+        assert_eq!(
+            events(&journal_rows(&gate), "restart_journal_recovered").len(),
+            1
+        );
+        assert_no_stray_tempfiles(&gate);
+    }
+
+    #[test]
+    fn journal_write_failure_recovers_only_after_both_stores_are_writable() {
+        let (_home, mut gate, mut idle) = setup();
+        idle.since = None;
+        let journal = gate.home.join(".claudectl/server/restart-decisions.jsonl");
+        let status = gate.directory.join("restart-status.json");
+        std::fs::create_dir(&journal).unwrap();
+        std::fs::create_dir(&status).unwrap();
+        assert!(!gate.check(&idle, Cause::Renewal, i64::MAX));
+
+        // Status alone recovering is not recovery: stay blocked and closed.
+        std::fs::remove_dir(&status).unwrap();
+        for _ in 0..3 {
+            assert!(!gate.check(&idle, Cause::Renewal, i64::MAX));
+            let value = written_status(&gate);
+            assert_eq!(value["reason"], "evidence_unknown");
+            assert_eq!(value["stage"], "blocked");
+            assert_eq!(value["attention_required"], true);
+        }
+        // Even a clear workload cannot open admission while the journal is broken.
+        idle.since = Some(0);
+        let start = Instant::now();
+        assert!(!gate.check_at(&idle, Cause::Renewal, i64::MAX, start));
+        assert!(!gate.check_at(
+            &idle,
+            Cause::Renewal,
+            i64::MAX,
+            start + Duration::from_secs(600)
+        ));
+        assert_eq!(gate.total, 0);
+
+        std::fs::remove_dir(&journal).unwrap();
+        idle.since = None;
+        assert!(!gate.check(&idle, Cause::Renewal, i64::MAX));
+        let rows = journal_rows(&gate);
+        assert_eq!(
+            rows.len(),
+            1,
+            "only the recovery marker: the uncertain append is not retried"
+        );
+        assert_eq!(rows[0]["event"], "restart_journal_recovered");
+        assert_eq!(rows[0]["uncertain_event"], "restart_deferred");
+        assert_eq!(rows[0]["run"], "run-gate");
+        let value = written_status(&gate);
+        assert_eq!(value["reason"], "running_turn");
+        assert_eq!(value["stage"], "deferred");
+        assert_eq!(value["attention_required"], false);
+        assert_eq!(value["restart_deferred_total"], 0);
+        assert_eq!(gate.total, 0);
+
+        // Later ticks neither re-probe nor re-append the consumed transition.
+        assert!(!gate.check(&idle, Cause::Renewal, i64::MAX));
+        assert_eq!(journal_rows(&gate).len(), 1);
+
+        idle.since = Some(0);
+        let start = Instant::now();
+        assert!(!gate.check_at(&idle, Cause::Renewal, i64::MAX, start));
+        assert_eq!(events(&journal_rows(&gate), "restart_skipped").len(), 1);
+        assert!(gate.check_at(
+            &idle,
+            Cause::Renewal,
+            i64::MAX,
+            start + Duration::from_secs(600)
+        ));
+        assert_no_stray_tempfiles(&gate);
+    }
+
+    #[test]
+    fn forced_renewal_keeps_precedence_while_persistence_is_broken() {
+        let (_home, mut gate, mut idle) = setup();
+        idle.since = None;
+        std::fs::create_dir(gate.home.join(".claudectl/server/restart-decisions.jsonl")).unwrap();
+        std::fs::create_dir(gate.directory.join("restart-status.json")).unwrap();
+        let start = Instant::now();
+        let expires = now();
+        gate.request_at(Cause::Renewal, start, expires);
+        assert!(!gate.check_at(&idle, Cause::Renewal, expires, start));
+        assert!(gate.log_error.is_some());
+        assert!(gate.check_at(
+            &idle,
+            Cause::Renewal,
+            expires,
+            start + Duration::from_secs(600)
+        ));
+        assert_eq!(gate.total, 0);
+    }
+
+    #[test]
+    fn unreadable_exit_intent_stays_closed_and_recovers_with_its_session_directory() {
+        let (_home, mut gate, idle) = setup();
+        let intent = gate.directory.join("session-end-intent.1");
+        atomic(&intent, &json!({"at":now(),"session_id":idle.session})).unwrap();
+        std::fs::write(&intent, b"{").unwrap();
+        let status = gate.directory.join("restart-status.json");
+        std::fs::create_dir(&status).unwrap();
+        let start = Instant::now();
+        assert!(!gate.check_at(&idle, Cause::Renewal, i64::MAX, start));
+        std::fs::remove_dir(&status).unwrap();
+        // Persistence recovers, but unknown exit intent still keeps admission closed.
+        assert!(!gate.check_at(&idle, Cause::Renewal, i64::MAX, start));
+        assert_eq!(written_status(&gate)["reason"], "exit_intent_unknown");
+        std::fs::remove_file(&intent).unwrap();
+        assert!(!gate.check_at(
+            &idle,
+            Cause::Renewal,
+            i64::MAX,
+            start + Duration::from_secs(1)
+        ));
+        assert_eq!(written_status(&gate)["reason"], "quiet_window");
+        assert!(gate.check_at(
+            &idle,
+            Cause::Renewal,
+            i64::MAX,
+            start + Duration::from_secs(601)
+        ));
+        let rows = journal_rows(&gate);
+        assert_eq!(events(&rows, "recovery_failed").len(), 1);
+        assert_eq!(events(&rows, "restart_deferred").len(), 1);
+        let recovered = events(&rows, "restart_journal_recovered");
+        assert_eq!(recovered.len(), 1);
+        assert!(recovered[0]["uncertain_event"].is_null());
+        assert_no_stray_tempfiles(&gate);
     }
 
     #[test]
