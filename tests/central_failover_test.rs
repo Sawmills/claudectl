@@ -903,6 +903,18 @@ fn a_failover_resumes_without_resending_the_launch_prompt() {
     let mut env = Env::new();
     env.fake.lock().unwrap().weekly_limit = true;
     env.limit_crons = true;
+    env.turn_end = Some(json!({
+        "hook_event_name": "StopFailure",
+        "session_id": "sess-1",
+        "error": "rate_limit",
+        "error_details": "usage limit",
+    }));
+    let card = env.home.path().join("Code/.fleet/failover-test");
+    private_write(
+        &card.join("operator.md"),
+        "operator_tab: login-test-tab\ncron_prompts: check.txt */5 * * * *\n",
+    );
+    private_write(&card.join("check.txt"), "Check the owned lanes.");
 
     let output = env.run_with(
         &["server", "run", "work", "--failover"],
@@ -927,17 +939,25 @@ fn a_failover_resumes_without_resending_the_launch_prompt() {
         &runs[0]["args"].as_array().unwrap()[2..],
         ["--model", "opus", "--dangerously-skip-permissions", PROMPT]
     );
+    let args = runs[1]["args"].as_array().unwrap();
     assert_eq!(
-        &runs[1]["args"].as_array().unwrap()[2..],
+        &args[2..7],
         [
             "--model",
             "opus",
             "--dangerously-skip-permissions",
             "--resume",
             "sess-1"
-        ],
-        "the resumed child must not receive a positional prompt"
+        ]
     );
+    assert_eq!(args.iter().filter(|arg| *arg == "--").count(), 1);
+    let prompt = args.last().unwrap().as_str().unwrap();
+    assert!(prompt.starts_with("claudectl cron recovery"));
+    assert!(
+        prompt.ends_with("Continue the previous request."),
+        "{prompt}"
+    );
+    assert!(!prompt.contains(PROMPT));
 }
 
 #[test]

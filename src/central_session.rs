@@ -614,6 +614,10 @@ struct Restart {
     session_id: String,
     cause: super::restart_gate::Cause,
     revisions: super::restart_gate::Revisions,
+    /// Whether the stopped child was itself launched while the auth-recovery nudge cap was active.
+    continuation_cap: bool,
+    /// Whether this restart is authentication recovery, including an auth-driven failover.
+    auth_recovery: bool,
 }
 #[cfg(unix)]
 impl Restart {
@@ -622,6 +626,39 @@ impl Restart {
             self.session_id = current?.to_owned();
         }
         Some(self)
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum ContinuationDecision {
+    Sent(&'static str),
+    Skipped(&'static str),
+}
+
+#[cfg(unix)]
+impl ContinuationDecision {
+    fn sent(self) -> bool {
+        matches!(self, Self::Sent(_))
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Sent(reason) | Self::Skipped(reason) => reason,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn next_auth_recovery_cap(
+    previous: bool,
+    decision: ContinuationDecision,
+    successful_stop: bool,
+) -> bool {
+    if successful_stop {
+        false
+    } else {
+        previous || decision.sent()
     }
 }
 /// Failover state that outlives one Claude process of the run.
@@ -686,6 +723,7 @@ struct Monitor {
     pid: u32,
     renewable: bool,
     recovery_resume: bool,
+    recovery_failure_reported: bool,
     restarts: usize,
     tty: Option<PathBuf>,
     /// The session.json content, to mark the session renewing before SIGTERM.
@@ -836,6 +874,8 @@ struct Activity {
     idle: super::renew::Idle,
     seen_start: bool,
     successful_stops: u64,
+    terminal_input_at: Option<i64>,
+    terminal_input_unknown: bool,
 }
 #[cfg(unix)]
 impl Monitor {
@@ -877,6 +917,58 @@ impl Monitor {
             restarts_last_hour: self.restarts,
         }
     }
+}
+
+#[cfg(unix)]
+fn continuation_decision(
+    activity: &Activity,
+    continuation_cap: bool,
+    directory: &Path,
+) -> ContinuationDecision {
+    if directory.join("hook-error").exists() {
+        return ContinuationDecision::Skipped("hook_error");
+    }
+    if activity.idle.incomplete_history {
+        return ContinuationDecision::Skipped("unknown_state");
+    }
+    if activity.terminal_input_unknown {
+        return ContinuationDecision::Skipped("unknown_state");
+    }
+    match std::fs::read(directory.join("restart-status.json")) {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            // The gate deliberately retains attention for the transient admitted
+            // restart_pending state. Every other attention state is a user veto.
+            Ok(status)
+                if status["attention_required"] == true
+                    && status["reason"] != "restart_pending" =>
+            {
+                return ContinuationDecision::Skipped("attention_required");
+            }
+            Ok(_) => {}
+            Err(_) => return ContinuationDecision::Skipped("unknown_state"),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return ContinuationDecision::Skipped("unknown_state"),
+    }
+    let Some(auth_failed_at) = activity.idle.auth_failed else {
+        return ContinuationDecision::Skipped("not_interrupted");
+    };
+    if activity
+        .terminal_input_at
+        .is_some_and(|input_at| input_at > auth_failed_at)
+    {
+        return ContinuationDecision::Skipped("new_terminal_input");
+    }
+    if !activity.idle.turn_failed() {
+        return ContinuationDecision::Skipped("not_interrupted");
+    }
+    if activity.idle.auth_failed_interrupted != Some(true) {
+        return ContinuationDecision::Skipped("unknown_state");
+    }
+    if continuation_cap {
+        return ContinuationDecision::Skipped("repeat_auth_failure_cap");
+    }
+    ContinuationDecision::Sent("interrupted_turn")
 }
 #[cfg(unix)]
 impl Monitor {
@@ -1043,8 +1135,12 @@ impl Monitor {
                 );
                 last_successful_stops = activity.successful_stops;
                 self.recovery_resume = false;
+                self.recovery_failure_reported = false;
             }
-            if self.recovery_resume && activity.idle.auth_failed.is_some() {
+            if self.recovery_resume
+                && !self.recovery_failure_reported
+                && activity.idle.auth_failed.is_some()
+            {
                 gate.failed(
                     &activity.idle,
                     super::restart_gate::Cause::AuthRecovery,
@@ -1052,7 +1148,7 @@ impl Monitor {
                 );
                 replacement_backoff =
                     Some(Instant::now() + Duration::from_millis(timing.retry_ms as u64));
-                self.recovery_resume = false;
+                self.recovery_failure_reported = true;
             }
             if replacement_backoff.is_some_and(|until| Instant::now() < until) {
                 continue;
@@ -1114,6 +1210,8 @@ impl Monitor {
                             session_id,
                             cause,
                             revisions: gate.recovery_context(),
+                            continuation_cap: self.recovery_resume,
+                            auth_recovery: activity.idle.auth_failed.is_some(),
                         });
                         continue;
                     }
@@ -1289,6 +1387,8 @@ impl Monitor {
                             session_id,
                             cause,
                             revisions: gate.recovery_context(),
+                            continuation_cap: self.recovery_resume,
+                            auth_recovery: cause == super::restart_gate::Cause::AuthRecovery,
                         });
                     }
                     Ok(None) => break,
@@ -1314,6 +1414,17 @@ impl Monitor {
         }
         if let Err(error) = self.check_crons(true) {
             cron_log_error = Some(format!("could not record cron recovery: {error:#}"));
+        }
+        if let Some(path) = self.tty.as_ref() {
+            match std::fs::metadata(path)
+                .and_then(|metadata| metadata.accessed())
+                .ok()
+                .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|at| i64::try_from(at.as_millis()).ok())
+            {
+                Some(at) => activity.terminal_input_at = Some(at),
+                None => activity.terminal_input_unknown = true,
+            }
         }
         // A pending SessionEnd can still identify this as our shutdown during teardown.
         // The wrapper makes the exit-intent decision after the process group has stopped.
@@ -1718,11 +1829,13 @@ pub fn run(
         String,
         super::restart_gate::Cause,
         super::restart_gate::Revisions,
+        bool,
     )> = None;
     let mut resume_model = None;
     let mut first = true;
     let mut cron_recovery = None;
     let mut relaunch: Option<super::restart_gate::RecoveryAttempt> = None;
+    let mut auth_recovery_cap = false;
     loop {
         if let Some(attempt) = relaunch.as_mut() {
             attempt.at(super::restart_gate::RecoveryFailure::Spawn);
@@ -1778,9 +1891,8 @@ pub fn run(
             held_expires_at: session.expires_at(),
             pid,
             renewable: hooks.is_some(),
-            recovery_resume: resumed
-                .as_ref()
-                .is_some_and(|(_, cause, _)| *cause == super::restart_gate::Cause::AuthRecovery),
+            recovery_resume: auth_recovery_cap,
+            recovery_failure_reported: false,
             restarts: restarts
                 .iter()
                 .filter(|&&at| now() - at < 3_600_000)
@@ -1864,6 +1976,8 @@ pub fn run(
             session_id,
             cause,
             revisions,
+            continuation_cap,
+            auth_recovery,
         }) = outcome.restart
         else {
             if let Some(notice) = &outcome.notice {
@@ -1874,7 +1988,7 @@ pub fn run(
             // say so and start a new session on the same token, once (SAW-12882). A stop by
             // signal, or a code from 128 up (130 is Ctrl-C), is the user's stop: it ends the
             // run as before.
-            if let Some((id, cause, revisions)) = resumed.take()
+            if let Some((id, cause, revisions, auth_recovery)) = resumed.take()
                 && status.code().is_some_and(|code| (1..128).contains(&code))
                 && !session_started(&session.directory().join("events"))
             {
@@ -1889,12 +2003,18 @@ pub fn run(
                 if let Some(terminal) = &terminal {
                     terminal.restore();
                 }
-                if super::renew::failed_resume_stops(args, cause) {
-                    let recovery = if cause == super::restart_gate::Cause::AuthRecovery {
-                        "authentication recovery"
-                    } else {
-                        "token renewal"
-                    };
+                let failed_cause = if auth_recovery {
+                    super::restart_gate::Cause::AuthRecovery
+                } else {
+                    cause
+                };
+                if super::renew::failed_resume_stops(args, failed_cause) {
+                    let recovery =
+                        if auth_recovery || cause == super::restart_gate::Cause::AuthRecovery {
+                            "authentication recovery"
+                        } else {
+                            "token renewal"
+                        };
                     eprintln!(
                         "claudectl: ERROR: Claude could not resume original session {id} (exit code {}). \
                          Automatic {recovery} stopped; use /resume {id} on the same account.",
@@ -1916,7 +2036,7 @@ pub fn run(
             }
             return Ok(exec::exit_code_of(&status));
         };
-        resumed = Some((session_id.clone(), cause, revisions));
+        resumed = Some((session_id.clone(), cause, revisions, auth_recovery));
         resume_model = super::renew::live_model(session.directory(), &session_id);
         if let Some(terminal) = &terminal {
             terminal.restore();
@@ -1925,11 +2045,28 @@ pub fn run(
         if let Some(notice) = &outcome.notice {
             eprintln!("claudectl: {notice}");
         }
+        let mut continuation = auth_recovery.then(|| {
+            continuation_decision(&outcome.activity, continuation_cap, session.directory())
+        });
         // Renewing until the next Claude runs.
         session.set_renewal("renewing")?;
         let continue_request = match kind {
             RestartKind::Renew(access) => {
-                launch_args = if cause == super::restart_gate::Cause::AuthRecovery {
+                let requested = continuation.is_some_and(ContinuationDecision::sent);
+                launch_args = if auth_recovery && requested {
+                    match super::failover::required_prompted_resume(
+                        args,
+                        &session_id,
+                        super::failover::RECOVERY_PROMPT.to_owned(),
+                    ) {
+                        Ok(args) => args,
+                        Err(error) => {
+                            continuation = Some(ContinuationDecision::Skipped("resume_args_error"));
+                            eprintln!("claudectl: authentication continuation skipped: {error:#}");
+                            super::failover::unprompted_resume(args, &session_id)?
+                        }
+                    }
+                } else if auth_recovery {
                     super::failover::unprompted_resume(args, &session_id)?
                 } else {
                     super::failover::prompted_resume(args, &session_id, super::renew::CRON_NOTE)
@@ -1947,7 +2084,7 @@ pub fn run(
                 }
                 restarts.push(now());
                 eprintln!("claudectl: server token renewed; resuming session {session_id}");
-                false
+                requested
             }
             RestartKind::Failover {
                 account,
@@ -1958,7 +2095,27 @@ pub fn run(
                 // A new session for the new account: its session.json names the new alias
                 // before Claude starts again. The checked snapshot moves with it.
                 // The switch was recorded when the account was reserved (`failover::reserve`).
-                launch_args = if interrupted {
+                let requested = if auth_recovery {
+                    continuation.is_some_and(ContinuationDecision::sent)
+                } else {
+                    interrupted
+                };
+                launch_args = if auth_recovery && requested {
+                    match super::failover::required_prompted_resume(
+                        args,
+                        &session_id,
+                        super::failover::RECOVERY_PROMPT.to_owned(),
+                    ) {
+                        Ok(args) => Ok(args),
+                        Err(error) => {
+                            continuation = Some(ContinuationDecision::Skipped("resume_args_error"));
+                            eprintln!("claudectl: authentication continuation skipped: {error:#}");
+                            super::failover::unprompted_resume(args, &session_id)
+                        }
+                    }
+                } else if auth_recovery {
+                    super::failover::unprompted_resume(args, &session_id)
+                } else if interrupted {
                     super::failover::resume_args(args, &session_id)
                 } else {
                     super::failover::prompted_resume(args, &session_id, super::renew::CRON_NOTE)
@@ -1976,14 +2133,18 @@ pub fn run(
                     "claudectl: {from} {why}; resuming session {session_id} on {}",
                     account.alias
                 );
-                interrupted
+                requested
             }
         };
         // Failover moves the hooks and settings into a new run directory. Arm cron
         // verification there, after either restart has selected its final session.
+        let mut cron_armed = false;
         cron_recovery =
             match super::crons::Recovery::prepare(&paths.home, session.directory(), &session_id) {
-                Ok(recovery) => recovery,
+                Ok(recovery) => {
+                    cron_armed = recovery.is_some();
+                    recovery
+                }
                 Err(error) => {
                     if let Err(error) = super::crons::log_notice(
                         &paths.home,
@@ -2004,6 +2165,9 @@ pub fn run(
                 Ok(resumed_args) => {
                     launch_args = resumed_args;
                     cron_recovery = Some(recovery);
+                    if auth_recovery && continue_request {
+                        continuation = Some(ContinuationDecision::Sent("cron_recovery_combined"));
+                    }
                 }
                 Err(error) => {
                     let message = match recovery.disarm(session.directory()) {
@@ -2017,8 +2181,32 @@ pub fn run(
                     {
                         eprintln!("claudectl: could not record cron recovery: {error:#}");
                     }
+                    cron_armed = false;
+                    if auth_recovery && continue_request {
+                        continuation = Some(ContinuationDecision::Sent("interrupted_turn"));
+                    }
                 }
             }
+        }
+        if auth_recovery {
+            let decision = continuation.unwrap_or(ContinuationDecision::Skipped("unknown_state"));
+            let successful_stop = outcome.activity.successful_stops > 0;
+            super::restart_gate::continuation_record(
+                &paths.home,
+                session.directory(),
+                super::restart_gate::ContinuationRecord {
+                    session: Some(&session_id),
+                    cause,
+                    auth_recovery,
+                    auth_failed_at: outcome.activity.idle.auth_failed,
+                    cron_recovery: cron_armed && cron_recovery.is_some(),
+                    sent: decision.sent(),
+                    reason: decision.reason(),
+                },
+            );
+            auth_recovery_cap = next_auth_recovery_cap(continuation_cap, decision, successful_stop);
+        } else if outcome.activity.successful_stops > 0 {
+            auth_recovery_cap = false;
         }
         super::renew::keep_live_model(&mut launch_args, resume_model.as_deref());
         first = false;
@@ -2075,6 +2263,93 @@ impl Drop for Foreground {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn continuation_decision_requires_an_unresolved_interrupted_turn() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut interrupted = Activity::default();
+        super::super::renew::fold(
+            &mut interrupted.idle,
+            &super::super::renew::parse_events(
+                &[
+                    r#"{"at":1,"event":"SessionStart","session_id":"s"}"#,
+                    r#"{"at":2,"event":"UserPromptSubmit","session_id":"s"}"#,
+                    r#"{"at":3,"event":"StopFailure","session_id":"s","error":"authentication_failed"}"#,
+                ]
+                .join("\n"),
+            ),
+        );
+        assert!(continuation_decision(&interrupted, false, directory.path(),).sent());
+        assert_eq!(
+            continuation_decision(&interrupted, true, directory.path(),).reason(),
+            "repeat_auth_failure_cap"
+        );
+        std::fs::write(
+            directory.path().join("restart-status.json"),
+            br#"{"attention_required":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            continuation_decision(&interrupted, false, directory.path()).reason(),
+            "attention_required"
+        );
+        std::fs::remove_file(directory.path().join("restart-status.json")).unwrap();
+
+        let mut idle = Activity::default();
+        super::super::renew::fold(
+            &mut idle.idle,
+            &super::super::renew::parse_events(
+                &[
+                    r#"{"at":1,"event":"SessionStart","session_id":"s"}"#,
+                    r#"{"at":2,"event":"Stop","session_id":"s"}"#,
+                    r#"{"at":3,"event":"StopFailure","session_id":"s","error":"authentication_failed"}"#,
+                ]
+                .join("\n"),
+            ),
+        );
+        assert_eq!(idle.idle.auth_failed_interrupted, Some(false));
+        assert_eq!(
+            continuation_decision(&idle, false, directory.path(),).reason(),
+            "not_interrupted"
+        );
+
+        let mut terminal = interrupted;
+        terminal.terminal_input_at = Some(4);
+        assert_eq!(
+            continuation_decision(&terminal, false, directory.path(),).reason(),
+            "new_terminal_input"
+        );
+        terminal.terminal_input_at = None;
+        terminal.terminal_input_unknown = true;
+        assert_eq!(
+            continuation_decision(&terminal, false, directory.path(),).reason(),
+            "unknown_state"
+        );
+        terminal.idle.incomplete_history = true;
+        assert_eq!(
+            continuation_decision(&terminal, false, directory.path(),).reason(),
+            "unknown_state"
+        );
+
+        let mut mixed_failures = Activity::default();
+        super::super::renew::fold(
+            &mut mixed_failures.idle,
+            &super::super::renew::parse_events(
+                &[
+                    r#"{"at":1,"event":"SessionStart","session_id":"s"}"#,
+                    r#"{"at":2,"event":"UserPromptSubmit","session_id":"s"}"#,
+                    r#"{"at":3,"event":"StopFailure","session_id":"s","error":"authentication_failed"}"#,
+                    r#"{"at":4,"event":"StopFailure","session_id":"s","error":"other"}"#,
+                ]
+                .join("\n"),
+            ),
+        );
+        let mixed_decision = continuation_decision(&mixed_failures, false, directory.path());
+        assert_eq!(mixed_decision.reason(), "not_interrupted");
+        assert!(next_auth_recovery_cap(true, mixed_decision, false));
+        assert!(!next_auth_recovery_cap(true, mixed_decision, true));
+    }
+
     #[test]
     fn the_hook_settings_record_failed_turns() {
         let home = tempfile::tempdir().unwrap();
@@ -2196,6 +2471,8 @@ mod tests {
                 session_id: "limited".into(),
                 cause,
                 revisions: Default::default(),
+                continuation_cap: false,
+                auth_recovery: false,
             }
             .with_current_session(Some("new-live"))
             .unwrap();
@@ -2272,6 +2549,7 @@ mod tests {
             held_expires_at: now() + 240_000,
             renewable: true,
             recovery_resume: false,
+            recovery_failure_reported: false,
             restarts: 1,
             tty: None,
             status,
@@ -4172,6 +4450,8 @@ if os.read(int(sys.argv[3]), 1) == b"G":
                 session_id: "a".into(),
                 cause: super::super::restart_gate::Cause::AuthRecovery,
                 revisions: Default::default(),
+                continuation_cap: false,
+                auth_recovery: true,
             }),
             ..Default::default()
         };

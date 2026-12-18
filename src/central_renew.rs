@@ -179,6 +179,9 @@ pub(super) struct Idle {
     /// The latest unresolved `authentication_failed`. A successful Stop clears it; a prompt,
     /// idle notification or other failure does not prove recovery. A different session starts clear.
     pub auth_failed: Option<i64>,
+    /// Whether the authentication failure interrupted a running turn. A failure observed after
+    /// a completed Stop is idle recovery and must resume without a continuation prompt.
+    pub auth_failed_interrupted: Option<bool>,
     /// Count metadata events, including idle notifications, without storing prompt text.
     pub observed_events: u64,
 }
@@ -189,7 +192,9 @@ impl Idle {
         let limited = self.limited.as_ref();
         let limited = limited.filter(|(session, _)| Some(session) == self.session.as_ref());
         let limited = limited.map(|(_, at)| *at);
-        self.since.is_some() && (self.since == limited || self.since == self.auth_failed)
+        self.since.is_some()
+            && (self.since == limited
+                || (self.since == self.auth_failed && self.auth_failed_interrupted != Some(false)))
     }
     fn exit_applies(&self, id: Option<&str>, at: Option<i64>) -> bool {
         self.session.is_none()
@@ -237,6 +242,7 @@ pub(super) fn fold(idle: &mut Idle, events: &[(i64, Event)]) {
                 }
                 if changed {
                     idle.auth_failed = None;
+                    idle.auth_failed_interrupted = None;
                     idle.session = Some(id.to_owned());
                 }
                 idle.session_since = Some(*at);
@@ -247,6 +253,7 @@ pub(super) fn fold(idle: &mut Idle, events: &[(i64, Event)]) {
             Event::SessionStart(_) => {
                 idle.since = Some(*at);
                 idle.limited = None;
+                idle.auth_failed_interrupted = None;
             }
             Event::Session(_) => {}
             // Only the end of the current session (or of an unnamed one) means Claude is
@@ -268,21 +275,31 @@ pub(super) fn fold(idle: &mut Idle, events: &[(i64, Event)]) {
             Event::Prompt => {
                 idle.since = None;
                 idle.limited = None;
+                idle.auth_failed_interrupted = None;
             }
             // A turn just ended: the idle time starts now.
             Event::Stop => {
                 idle.since = Some(*at);
                 idle.auth_failed = None;
+                idle.auth_failed_interrupted = Some(false);
             }
             Event::Failed => idle.since = Some(*at),
             Event::IdlePrompt => {
                 idle.since.get_or_insert(*at);
+                if idle.auth_failed.is_none() {
+                    idle.auth_failed_interrupted = Some(false);
+                }
             }
             Event::Limited(session) => {
                 idle.since = Some(*at);
                 idle.limited = Some((session.clone(), *at));
             }
             Event::AuthFailed => {
+                idle.auth_failed_interrupted = if idle.auth_failed_interrupted == Some(false) {
+                    Some(false)
+                } else {
+                    idle.since.is_none().then_some(true)
+                };
                 idle.since = Some(*at);
                 idle.auth_failed = Some(*at);
             }
@@ -1413,6 +1430,7 @@ mod tests {
                 limited: None,
                 ended: None,
                 auth_failed: None,
+                auth_failed_interrupted: Some(false),
                 observed_events: 3,
                 ..Default::default()
             }

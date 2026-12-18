@@ -203,6 +203,47 @@ fn append_restart_record(home: &Path, record: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Record the final prompt handoff for an authentication-recovery restart. The
+/// handoff is diagnostic only, so a journal failure must not strand the relaunch.
+pub(super) struct ContinuationRecord<'a> {
+    pub(super) session: Option<&'a str>,
+    pub(super) cause: Cause,
+    pub(super) auth_recovery: bool,
+    pub(super) auth_failed_at: Option<i64>,
+    pub(super) cron_recovery: bool,
+    pub(super) sent: bool,
+    pub(super) reason: &'a str,
+}
+
+pub(super) fn continuation_record(home: &Path, directory: &Path, record: ContinuationRecord<'_>) {
+    let event = if record.sent {
+        "continuation_sent"
+    } else {
+        "continuation_skipped"
+    };
+    let recorded_cause = if record.auth_recovery {
+        Cause::AuthRecovery
+    } else {
+        record.cause
+    };
+    let _ = append_restart_record(
+        home,
+        &json!({
+            "at": now(),
+            "event": event,
+            "run": run_id(directory).unwrap_or("unknown"),
+            "session_id": record.session,
+            "cause": recorded_cause,
+            "restart_cause": record.cause,
+            "auth_recovery": record.auth_recovery,
+            "auth_failed_at": record.auth_failed_at,
+            "cron_recovery": record.cron_recovery,
+            "continuation": if record.sent { "sent" } else { "skipped" },
+            "reason": record.reason,
+        }),
+    );
+}
+
 fn open_restart_journal(home: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .create(true)
