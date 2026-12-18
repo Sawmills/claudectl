@@ -862,6 +862,7 @@ struct Activity {
     seen_start: bool,
     successful_stops: u64,
     terminal_input_at: Option<i64>,
+    terminal_input_unknown: bool,
 }
 #[cfg(unix)]
 impl Monitor {
@@ -915,6 +916,9 @@ fn continuation_decision(
         return ContinuationDecision::Skipped("hook_error");
     }
     if activity.idle.incomplete_history {
+        return ContinuationDecision::Skipped("unknown_state");
+    }
+    if activity.terminal_input_unknown {
         return ContinuationDecision::Skipped("unknown_state");
     }
     match std::fs::read(directory.join("restart-status.json")) {
@@ -1398,13 +1402,17 @@ impl Monitor {
         if let Err(error) = self.check_crons(true) {
             cron_log_error = Some(format!("could not record cron recovery: {error:#}"));
         }
-        activity.terminal_input_at = self
-            .tty
-            .as_ref()
-            .and_then(|path| std::fs::metadata(path).ok())
-            .and_then(|metadata| metadata.accessed().ok())
-            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-            .and_then(|at| i64::try_from(at.as_millis()).ok());
+        if let Some(path) = self.tty.as_ref() {
+            match std::fs::metadata(path)
+                .and_then(|metadata| metadata.accessed())
+                .ok()
+                .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|at| i64::try_from(at.as_millis()).ok())
+            {
+                Some(at) => activity.terminal_input_at = Some(at),
+                None => activity.terminal_input_unknown = true,
+            }
+        }
         // A pending SessionEnd can still identify this as our shutdown during teardown.
         // The wrapper makes the exit-intent decision after the process group has stopped.
         outcome.restart = sent.filter(|_| exec::signals::stop_request().is_none());
@@ -2063,7 +2071,7 @@ pub fn run(
                 }
                 restarts.push(now());
                 eprintln!("claudectl: server token renewed; resuming session {session_id}");
-                continuation.is_some_and(ContinuationDecision::sent)
+                requested
             }
             RestartKind::Failover {
                 account,
@@ -2112,7 +2120,7 @@ pub fn run(
                     "claudectl: {from} {why}; resuming session {session_id} on {}",
                     account.alias
                 );
-                continuation.is_some_and(ContinuationDecision::sent)
+                requested
             }
         };
         // Failover moves the hooks and settings into a new run directory. Arm cron
@@ -2296,6 +2304,12 @@ mod tests {
         assert_eq!(
             continuation_decision(&terminal, false, directory.path(),).reason(),
             "new_terminal_input"
+        );
+        terminal.terminal_input_at = None;
+        terminal.terminal_input_unknown = true;
+        assert_eq!(
+            continuation_decision(&terminal, false, directory.path(),).reason(),
+            "unknown_state"
         );
         terminal.idle.incomplete_history = true;
         assert_eq!(
