@@ -200,7 +200,11 @@ if not first_launch and recovery_rows.is_file():
 if mode != 'no_hooks':
     hook('SessionStart'); hook('UserPromptSubmit')
     if mode=='hc_renewal': hook('Notification', notification_type='permission_prompt')
-    if mode != 'busy' or not first_launch: hook('Stop')
+    auth_mid_turn_failure = mode == 'auth_mid_turn' and first_launch or mode in ('auth_mid_turn_repeat', 'auth_mid_turn_reset')
+    if (mode != 'busy' or not first_launch) and not auth_mid_turn_failure: hook('Stop')
+    if mode == 'auth_mid_turn_reset' and not first_launch: hook('Stop'); hook('UserPromptSubmit')
+    if auth_mid_turn_failure:
+        hook('StopFailure', error='authentication_failed')
 if mode=='hc_renewal': hook('Notification', background=True, notification_type='idle_prompt')
 task=None
 if mode=='task' and first_launch:
@@ -330,7 +334,7 @@ impl Fixture {
     ) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
-        if mode == "auth_crons" {
+        if matches!(mode, "auth_crons" | "auth_mid_turn_crons") {
             let card = home.path().join("Code/.fleet/model-test/operator.md");
             private_write(
                 &card,
@@ -412,7 +416,10 @@ impl Fixture {
                 .args(args);
             c
         };
-        if mode == "auth_prompt" {
+        if matches!(
+            mode,
+            "auth_prompt" | "auth_mid_turn" | "auth_mid_turn_repeat" | "auth_mid_turn_reset"
+        ) {
             command.args(["--", "synthetic original task that must not be replayed"]);
         }
         if mode == "one_shot" {
@@ -428,8 +435,12 @@ impl Fixture {
             .env("TMPDIR", home.path().join("tmp"))
             .env(
                 "FAKE_MODE",
-                if matches!(mode, "paused_usage" | "auth_crons") {
-                    "auth_recovery"
+                if matches!(mode, "paused_usage" | "auth_crons" | "auth_mid_turn_crons") {
+                    if mode == "auth_mid_turn_crons" {
+                        "auth_mid_turn"
+                    } else {
+                        "auth_recovery"
+                    }
                 } else {
                     mode
                 },
@@ -451,7 +462,7 @@ impl Fixture {
                 .env("FAKE_MODE", "task")
                 .env("CLAUDECTL_AUTH_RECOVERY_BGTASK_GRACE_SECS", "1");
         }
-        if mode == "auth_crons" {
+        if matches!(mode, "auth_crons" | "auth_mid_turn_crons") {
             command
                 .env("HERDR_TAB_ID", "model-test-tab")
                 .env("TZ", "UTC");
@@ -692,6 +703,156 @@ fn auth_recovery_keeps_the_main_model_despite_a_damaged_transcript_tail() {
     let args = runs[1]["args"].as_array().unwrap();
     let model = args.iter().position(|arg| arg == "--model").unwrap();
     assert_eq!(args[model + 1], "claude-fable-5-1");
+}
+
+#[test]
+fn auth_recovery_mid_turn_renews_with_a_delimited_continuation_prompt() {
+    let mut f = Fixture::with_args(
+        "auth_mid_turn",
+        600_000,
+        false,
+        &["--model", "opus", "--allowedTools", "Bash"],
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !f.home.path().join("ready").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(f.home.path().join("ready").exists());
+    f.revoke();
+    let runs = f.wait_recovered();
+    let args = runs[1]["args"].as_array().unwrap();
+    let resume = args.iter().position(|arg| arg == "--resume").unwrap();
+    assert_eq!(args[resume + 1], "s");
+    let delimiter = args.iter().position(|arg| arg == "--").unwrap();
+    assert_eq!(args[delimiter + 1], "Continue the previous request.");
+    assert!(
+        !args
+            .iter()
+            .any(|arg| arg == "synthetic original task that must not be replayed")
+    );
+    f.finish_recovered();
+}
+
+#[test]
+fn auth_recovery_mid_turn_renews_card_crons_with_one_continuation_prompt() {
+    let mut f = Fixture::with_args(
+        "auth_mid_turn_crons",
+        600_000,
+        false,
+        &["--model", "opus", "--allowedTools", "Bash"],
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !f.home.path().join("ready").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(f.home.path().join("ready").exists());
+    f.revoke();
+    let runs = f.wait_recovered();
+    let args = runs[1]["args"].as_array().unwrap();
+    let delimiter = args.iter().position(|arg| arg == "--").unwrap();
+    let prompt = args[delimiter + 1].as_str().unwrap();
+    assert!(prompt.ends_with("Continue the previous request."));
+    assert_eq!(args.iter().filter(|arg| *arg == "--").count(), 1);
+    assert!(!prompt.contains("Then stop: do no other work."));
+    f.finish_recovered();
+}
+
+#[test]
+fn repeated_auth_failure_does_not_receive_a_second_continuation_nudge() {
+    let mut f = Fixture::with_args(
+        "auth_mid_turn_repeat",
+        600_000,
+        false,
+        &["--model", "opus", "--allowedTools", "Bash"],
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !f.home.path().join("ready").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(f.home.path().join("ready").exists());
+    f.revoke();
+    let first_restart = f.wait_recovered();
+    assert_eq!(first_restart.len(), 2);
+    f.revoke();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while f.runs().len() < 3 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let runs = f.runs();
+    assert_eq!(runs.len(), 3);
+    let second_args = runs[1]["args"].as_array().unwrap();
+    assert!(
+        second_args
+            .iter()
+            .any(|arg| arg == "Continue the previous request.")
+    );
+    let third_args = runs[2]["args"].as_array().unwrap();
+    assert!(
+        !third_args
+            .iter()
+            .any(|arg| arg == "Continue the previous request.")
+    );
+    assert!(
+        !third_args
+            .iter()
+            .any(|arg| arg == "synthetic original task that must not be replayed")
+    );
+    let continuations: Vec<_> = f
+        .journal()
+        .into_iter()
+        .filter(|row| row["event"] == "continuation_sent" || row["event"] == "continuation_skipped")
+        .collect();
+    assert_eq!(continuations[0]["continuation"], "sent");
+    assert_eq!(continuations[0]["reason"], "interrupted_turn");
+    assert_eq!(continuations[1]["continuation"], "skipped");
+    assert_eq!(continuations[1]["reason"], "repeat_auth_failure_cap");
+    std::fs::write(f.home.path().join("release"), "").unwrap();
+    let output = f.child.take().unwrap().wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(23));
+}
+
+#[test]
+fn a_successful_stop_resets_the_auth_continuation_cap() {
+    let mut f = Fixture::with_args(
+        "auth_mid_turn_reset",
+        600_000,
+        false,
+        &["--model", "opus", "--allowedTools", "Bash"],
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !f.home.path().join("ready").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(f.home.path().join("ready").exists());
+    f.revoke();
+    assert_eq!(f.wait_recovered().len(), 2);
+    f.revoke();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while f.runs().len() < 3 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let runs = f.runs();
+    assert_eq!(runs.len(), 3);
+    let third_args = runs[2]["args"].as_array().unwrap();
+    assert!(
+        third_args
+            .iter()
+            .any(|arg| arg == "Continue the previous request.")
+    );
+    let continuations: Vec<_> = f
+        .journal()
+        .into_iter()
+        .filter(|row| row["event"] == "continuation_sent" || row["event"] == "continuation_skipped")
+        .collect();
+    assert_eq!(continuations.len(), 2);
+    assert!(
+        continuations
+            .iter()
+            .all(|row| row["event"] == "continuation_sent" && row["reason"] == "interrupted_turn")
+    );
+    std::fs::write(f.home.path().join("release"), "").unwrap();
+    let output = f.child.take().unwrap().wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(23));
 }
 
 #[test]
