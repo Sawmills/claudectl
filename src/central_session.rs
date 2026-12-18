@@ -647,9 +647,18 @@ impl ContinuationDecision {
             Self::Sent(reason) | Self::Skipped(reason) => reason,
         }
     }
+}
 
-    fn resets_cap(self) -> bool {
-        matches!(self, Self::Skipped("not_interrupted"))
+#[cfg(unix)]
+fn next_auth_recovery_cap(
+    previous: bool,
+    decision: ContinuationDecision,
+    successful_stop: bool,
+) -> bool {
+    if successful_stop {
+        false
+    } else {
+        previous || decision.sent()
     }
 }
 /// Failover state that outlives one Claude process of the run.
@@ -2195,11 +2204,7 @@ pub fn run(
                     reason: decision.reason(),
                 },
             );
-            auth_recovery_cap = if successful_stop || decision.resets_cap() {
-                false
-            } else {
-                continuation_cap || decision.sent()
-            };
+            auth_recovery_cap = next_auth_recovery_cap(continuation_cap, decision, successful_stop);
         } else if outcome.activity.successful_stops > 0 {
             auth_recovery_cap = false;
         }
@@ -2325,6 +2330,24 @@ mod tests {
             continuation_decision(&terminal, false, directory.path(),).reason(),
             "unknown_state"
         );
+
+        let mut mixed_failures = Activity::default();
+        super::super::renew::fold(
+            &mut mixed_failures.idle,
+            &super::super::renew::parse_events(
+                &[
+                    r#"{"at":1,"event":"SessionStart","session_id":"s"}"#,
+                    r#"{"at":2,"event":"UserPromptSubmit","session_id":"s"}"#,
+                    r#"{"at":3,"event":"StopFailure","session_id":"s","error":"authentication_failed"}"#,
+                    r#"{"at":4,"event":"StopFailure","session_id":"s","error":"other"}"#,
+                ]
+                .join("\n"),
+            ),
+        );
+        let mixed_decision = continuation_decision(&mixed_failures, false, directory.path());
+        assert_eq!(mixed_decision.reason(), "not_interrupted");
+        assert!(next_auth_recovery_cap(true, mixed_decision, false));
+        assert!(!next_auth_recovery_cap(true, mixed_decision, true));
     }
 
     #[test]
