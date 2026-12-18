@@ -189,7 +189,7 @@ fn copy_bundle_tree(
     destination: &Path,
     links: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, readlinkat, statat};
+    use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, openat, readlinkat, statat};
     use std::ffi::OsStr;
     use std::os::unix::{
         ffi::OsStrExt,
@@ -199,6 +199,7 @@ fn copy_bundle_tree(
     fs::create_dir(destination)?;
     // Preserve readability and removability even if the install has read-only directories.
     fs::set_permissions(destination, fs::Permissions::from_mode(0o700))?;
+    let destination_directory = openat(CWD, destination, DIR_FLAGS, Mode::empty())?;
     for entry in Dir::read_from(source)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -219,7 +220,7 @@ fn copy_bundle_tree(
                     | OFlags::NONBLOCK
                     | OFlags::NOCTTY;
                 let file = openat(source, name, flags, Mode::empty())?;
-                copy_bundle_file(file.into(), &target)?;
+                copy_bundle_file(file.into(), &destination_directory, name)?;
             }
             FileType::Symlink => {
                 let link = readlinkat(source, name, Vec::new())?;
@@ -236,17 +237,92 @@ fn copy_bundle_tree(
 }
 
 #[cfg(unix)]
-fn copy_bundle_file(source: fs::File, target: &Path) -> Result<()> {
+fn copy_bundle_file(
+    source: fs::File,
+    destination_directory: &rustix::fd::OwnedFd,
+    name: &std::ffi::CStr,
+) -> Result<()> {
     let metadata = source.metadata()?;
     ensure!(
         metadata.is_file(),
         "Claude app bundle entry changed during snapshot"
     );
-    let target = fs::File::create_new(target)?;
+
+    ensure_destination_absent(destination_directory, name)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        // The source descriptor came from openat(source_dir, name, O_NOFOLLOW), so this
+        // directory-FD-relative clone cannot follow a swapped source path or symlink.
+        match rustix::fs::fclonefileat(
+            &source,
+            destination_directory,
+            name,
+            rustix::fs::CloneFlags::NOFOLLOW,
+        )
+        .map_err(io::Error::from)
+        {
+            Ok(()) => {
+                let target = verify_cloned_bundle_file(destination_directory, name)?;
+                if let Err(error) = target.set_permissions(metadata.permissions()) {
+                    return fail_bundle_copy(destination_directory, name, error);
+                }
+                return Ok(());
+            }
+            Err(error) if clone_fallback_allowed(&error) => {
+                remove_created_destination(destination_directory, name).map_err(|cleanup| {
+                    anyhow::anyhow!(
+                        "could not remove the incomplete APFS clone before fallback: {cleanup}"
+                    )
+                })?;
+            }
+            Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
+                return Err(error.into());
+            }
+            Err(error) => {
+                return fail_bundle_copy(destination_directory, name, error);
+            }
+        }
+    }
+
+    copy_bundle_file_contents(&source, destination_directory, name, &metadata)
+}
+
+#[cfg(unix)]
+fn copy_bundle_file_contents(
+    source: &fs::File,
+    destination_directory: &rustix::fd::OwnedFd,
+    name: &std::ffi::CStr,
+    metadata: &fs::Metadata,
+) -> Result<()> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let target: fs::File = openat(
+        destination_directory,
+        name,
+        flags,
+        Mode::from_raw_mode(0o600),
+    )?
+    .into();
+    if let Err(error) = copy_bundle_data(source, &target) {
+        drop(target);
+        return fail_bundle_copy(destination_directory, name, error);
+    }
+    if let Err(error) = target.set_permissions(metadata.permissions()) {
+        drop(target);
+        return fail_bundle_copy(destination_directory, name, error);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn copy_bundle_data(source: &fs::File, target: &fs::File) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
-        // SAFETY: both descriptors are open regular files owned by this function.
+
+        // SAFETY: both descriptors are open regular files owned by this function's caller.
         let status = unsafe {
             libc::fcopyfile(
                 source.as_raw_fd(),
@@ -256,13 +332,105 @@ fn copy_bundle_file(source: fs::File, target: &Path) -> Result<()> {
             )
         };
         if status != 0 {
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error());
         }
+        Ok(())
     }
     #[cfg(not(target_os = "macos"))]
-    io::copy(&mut &source, &mut &target)?;
-    target.set_permissions(metadata.permissions())?;
-    Ok(())
+    {
+        io::copy(&mut &*source, &mut &*target).map(|_| ())
+    }
+}
+
+#[cfg(unix)]
+fn ensure_destination_absent(
+    destination_directory: &rustix::fd::OwnedFd,
+    name: &std::ffi::CStr,
+) -> io::Result<()> {
+    use rustix::fs::{AtFlags, statat};
+
+    match statat(destination_directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Err(io::Error::from_raw_os_error(libc::EEXIST)),
+        Err(error) if error.raw_os_error() == libc::ENOENT => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(unix)]
+#[cfg(target_os = "macos")]
+fn verify_cloned_bundle_file(
+    destination_directory: &rustix::fd::OwnedFd,
+    name: &std::ffi::CStr,
+) -> Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let target: fs::File = match openat(destination_directory, name, flags, Mode::empty()) {
+        Ok(file) => file.into(),
+        Err(error) => return fail_bundle_copy(destination_directory, name, error.into()),
+    };
+    let is_regular_file = match target.metadata() {
+        Ok(metadata) => metadata.is_file(),
+        Err(error) => return fail_bundle_copy(destination_directory, name, error),
+    };
+    if !is_regular_file {
+        return fail_bundle_copy(
+            destination_directory,
+            name,
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "APFS clone did not create a regular file",
+            ),
+        );
+    }
+    Ok(target)
+}
+
+#[cfg(unix)]
+fn remove_created_destination(
+    destination_directory: &rustix::fd::OwnedFd,
+    name: &std::ffi::CStr,
+) -> io::Result<()> {
+    use rustix::fs::{AtFlags, unlinkat};
+
+    match unlinkat(destination_directory, name, AtFlags::empty()).map_err(io::Error::from) {
+        Ok(()) => Ok(()),
+        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+        Err(error) if error.raw_os_error() == Some(libc::EISDIR) => {
+            unlinkat(destination_directory, name, AtFlags::REMOVEDIR).map_err(io::Error::from)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn fail_bundle_copy<T>(
+    destination_directory: &rustix::fd::OwnedFd,
+    name: &std::ffi::CStr,
+    error: io::Error,
+) -> Result<T> {
+    match remove_created_destination(destination_directory, name) {
+        Ok(()) => Err(error.into()),
+        Err(cleanup) => Err(anyhow::anyhow!(
+            "Claude app bundle snapshot failed: {error}; could not remove the incomplete destination: {cleanup}"
+        )),
+    }
+}
+
+#[cfg(unix)]
+#[cfg(any(target_os = "macos", test))]
+fn clone_fallback_allowed(error: &io::Error) -> bool {
+    error.raw_os_error().is_some_and(|errno| {
+        [
+            libc::EXDEV,
+            libc::ENOTSUP,
+            libc::EOPNOTSUPP,
+            libc::EINVAL,
+            libc::ENOSYS,
+        ]
+        .contains(&errno)
+    })
 }
 
 #[cfg(unix)]
@@ -329,4 +497,154 @@ fn make_directories_removable(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clone_fallback_policy_allows_only_filesystem_unsupported_errors() {
+        for errno in [
+            libc::EXDEV,
+            libc::ENOTSUP,
+            libc::EOPNOTSUPP,
+            libc::EINVAL,
+            libc::ENOSYS,
+        ] {
+            assert!(
+                clone_fallback_allowed(&io::Error::from_raw_os_error(errno)),
+                "errno {errno} should use the copy fallback"
+            );
+        }
+        for errno in [
+            libc::EEXIST,
+            libc::ENOSPC,
+            libc::EACCES,
+            libc::ENOENT,
+            libc::ELOOP,
+        ] {
+            assert!(
+                !clone_fallback_allowed(&io::Error::from_raw_os_error(errno)),
+                "errno {errno} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn bundle_snapshot_copies_read_only_files_and_keeps_a_private_digest() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let source_root = tempfile::tempdir().unwrap();
+        let source_contents = source_root.path().join("claude.app/Contents");
+        let source_executable = source_contents.join("MacOS/claude");
+        std::fs::create_dir_all(source_executable.parent().unwrap()).unwrap();
+        std::fs::write(source_contents.join("Info.plist"), b"synthetic plist").unwrap();
+        std::fs::write(&source_executable, b"synthetic claude build").unwrap();
+        std::fs::create_dir(source_contents.join("Resources")).unwrap();
+        std::fs::write(source_contents.join("Resources/icon"), b"icon").unwrap();
+        symlink("Resources/icon", source_contents.join("ResourceAlias")).unwrap();
+        for path in [
+            source_root.path().join("claude.app"),
+            source_contents.clone(),
+            source_executable.parent().unwrap().to_path_buf(),
+            source_contents.join("Resources"),
+        ] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        for path in [
+            source_contents.join("Info.plist"),
+            source_executable.clone(),
+            source_contents.join("Resources/icon"),
+        ] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+
+        let destination_root = tempfile::tempdir().unwrap();
+        let snapshot = BuildSnapshot::copy(&source_executable, destination_root.path()).unwrap();
+        let executable = snapshot.executable();
+        assert_eq!(
+            std::fs::read(&executable).unwrap(),
+            b"synthetic claude build"
+        );
+        assert_eq!(
+            snapshot.digest().unwrap(),
+            crate::exec::sha256_file(&source_executable).unwrap()
+        );
+        assert_eq!(
+            std::fs::metadata(&executable).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+        assert_eq!(
+            std::fs::read_link(executable.parent().unwrap().join("../ResourceAlias")).unwrap(),
+            std::path::Path::new("Resources/icon")
+        );
+        assert_eq!(
+            std::fs::metadata(destination_root.path().join(APP))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        make_directories_removable(&source_root.path().join(APP)).unwrap();
+        std::fs::remove_dir_all(source_root.path().join(APP)).unwrap();
+        make_bundle_removable(destination_root.path()).unwrap();
+        std::fs::remove_dir_all(destination_root.path().join(APP)).unwrap();
+        assert!(!destination_root.path().join(APP).exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_bundle_snapshot_clones_regular_files_and_fallback_copies_when_forced() {
+        use rustix::fs::{CWD, openat};
+        use std::ffi::CString;
+        use std::os::unix::fs::PermissionsExt;
+
+        let source_root = tempfile::tempdir().unwrap();
+        let source_contents = source_root.path().join("claude.app/Contents");
+        let source_executable = source_contents.join("MacOS/claude");
+        std::fs::create_dir_all(source_executable.parent().unwrap()).unwrap();
+        std::fs::write(source_contents.join("Info.plist"), b"synthetic plist").unwrap();
+        std::fs::write(&source_executable, b"synthetic claude build").unwrap();
+
+        let destination_root = tempfile::tempdir().unwrap();
+        let snapshot = BuildSnapshot::copy(&source_executable, destination_root.path()).unwrap();
+        assert!(snapshot.executable().is_file());
+        assert_eq!(
+            snapshot.digest().unwrap(),
+            crate::exec::sha256_file(&source_executable).unwrap()
+        );
+        assert_eq!(
+            std::fs::metadata(snapshot.executable())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+
+        let source = fs::File::open(&source_executable).unwrap();
+        let fallback_root = tempfile::tempdir().unwrap();
+        let fallback_fd = openat(
+            CWD,
+            fallback_root.path(),
+            DIR_FLAGS,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        let name = CString::new("forced-copy").unwrap();
+        copy_bundle_file_contents(
+            &source,
+            &fallback_fd,
+            name.as_c_str(),
+            &source.metadata().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(fallback_root.path().join("forced-copy")).unwrap(),
+            b"synthetic claude build"
+        );
+    }
 }
