@@ -169,6 +169,14 @@ const DIR_FLAGS: rustix::fs::OFlags = rustix::fs::OFlags::RDONLY
     .union(rustix::fs::OFlags::CLOEXEC);
 
 #[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum BundleCopyMethod {
+    #[cfg(target_os = "macos")]
+    ApfsClone,
+    FallbackCopy,
+}
+
+#[cfg(unix)]
 fn copy_bundle(source: &Path, destination: &Path) -> Result<()> {
     use rustix::fs::{CWD, Mode, openat};
 
@@ -220,7 +228,7 @@ fn copy_bundle_tree(
                     | OFlags::NONBLOCK
                     | OFlags::NOCTTY;
                 let file = openat(source, name, flags, Mode::empty())?;
-                copy_bundle_file(file.into(), &destination_directory, name)?;
+                let _ = copy_bundle_file(file.into(), &destination_directory, name)?;
             }
             FileType::Symlink => {
                 let link = readlinkat(source, name, Vec::new())?;
@@ -241,7 +249,7 @@ fn copy_bundle_file(
     source: fs::File,
     destination_directory: &rustix::fd::OwnedFd,
     name: &std::ffi::CStr,
-) -> Result<()> {
+) -> Result<BundleCopyMethod> {
     let metadata = source.metadata()?;
     ensure!(
         metadata.is_file(),
@@ -267,7 +275,7 @@ fn copy_bundle_file(
                 if let Err(error) = target.set_permissions(metadata.permissions()) {
                     return fail_bundle_copy(destination_directory, name, error);
                 }
-                return Ok(());
+                return Ok(BundleCopyMethod::ApfsClone);
             }
             Err(error) if clone_fallback_allowed(&error) => {
                 remove_created_destination(destination_directory, name).map_err(|cleanup| {
@@ -277,6 +285,8 @@ fn copy_bundle_file(
                 })?;
             }
             Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
+                // The absence check above makes an EEXIST here a destination collision that
+                // raced the clone. Preserve that entry and fail closed without fallback.
                 return Err(error.into());
             }
             Err(error) => {
@@ -285,7 +295,8 @@ fn copy_bundle_file(
         }
     }
 
-    copy_bundle_file_contents(&source, destination_directory, name, &metadata)
+    copy_bundle_file_contents(&source, destination_directory, name, &metadata)?;
+    Ok(BundleCopyMethod::FallbackCopy)
 }
 
 #[cfg(unix)]
@@ -595,6 +606,31 @@ mod tests {
         assert!(!destination_root.path().join(APP).exists());
     }
 
+    #[test]
+    fn bundle_file_destination_collision_fails_closed_without_replacing_the_entry() {
+        use rustix::fs::{CWD, Mode, openat};
+        use std::ffi::CString;
+
+        let source_root = tempfile::tempdir().unwrap();
+        let source_path = source_root.path().join("source");
+        std::fs::write(&source_path, b"source").unwrap();
+        let destination_root = tempfile::tempdir().unwrap();
+        let destination_path = destination_root.path().join("entry");
+        std::fs::write(&destination_path, b"existing").unwrap();
+        let destination_directory =
+            openat(CWD, destination_root.path(), DIR_FLAGS, Mode::empty()).unwrap();
+        let name = CString::new("entry").unwrap();
+
+        let error = copy_bundle_file(
+            fs::File::open(source_path).unwrap(),
+            &destination_directory,
+            name.as_c_str(),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("File exists"), "{error:#}");
+        assert_eq!(std::fs::read(destination_path).unwrap(), b"existing");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_bundle_snapshot_clones_regular_files_and_fallback_copies_when_forced() {
@@ -623,6 +659,19 @@ mod tests {
                 .mode()
                 & 0o777,
             0o644
+        );
+
+        let fast_root = tempfile::tempdir().unwrap();
+        let fast_fd = openat(CWD, fast_root.path(), DIR_FLAGS, rustix::fs::Mode::empty()).unwrap();
+        let fast_name = CString::new("fast-path").unwrap();
+        assert_eq!(
+            copy_bundle_file(
+                fs::File::open(&source_executable).unwrap(),
+                &fast_fd,
+                fast_name.as_c_str(),
+            )
+            .unwrap(),
+            BundleCopyMethod::ApfsClone
         );
 
         let source = fs::File::open(&source_executable).unwrap();
