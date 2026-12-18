@@ -647,6 +647,10 @@ impl ContinuationDecision {
             Self::Sent(reason) | Self::Skipped(reason) => reason,
         }
     }
+
+    fn resets_cap(self) -> bool {
+        matches!(self, Self::Skipped("not_interrupted"))
+    }
 }
 /// Failover state that outlives one Claude process of the run.
 #[cfg(unix)]
@@ -2177,6 +2181,7 @@ pub fn run(
         }
         if auth_recovery {
             let decision = continuation.unwrap_or(ContinuationDecision::Skipped("unknown_state"));
+            let successful_stop = outcome.activity.successful_stops > 0;
             super::restart_gate::continuation_record(
                 &paths.home,
                 session.directory(),
@@ -2190,8 +2195,12 @@ pub fn run(
                     reason: decision.reason(),
                 },
             );
-            auth_recovery_cap = continuation_cap || decision.sent();
-        } else {
+            auth_recovery_cap = if successful_stop || decision.resets_cap() {
+                false
+            } else {
+                continuation_cap || decision.sent()
+            };
+        } else if outcome.activity.successful_stops > 0 {
             auth_recovery_cap = false;
         }
         super::renew::keep_live_model(&mut launch_args, resume_model.as_deref());
