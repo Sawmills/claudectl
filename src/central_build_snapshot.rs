@@ -277,9 +277,12 @@ fn copy_bundle_file(
         );
     }
 
-    ensure_destination_absent(destination_directory, name)?;
-    copy_bundle_file_contents(&source, destination_directory, name, &metadata)?;
-    Ok(BundleCopyMethod::FallbackCopy)
+    #[cfg(not(target_os = "macos"))]
+    {
+        ensure_destination_absent(destination_directory, name)?;
+        copy_bundle_file_contents(&source, destination_directory, name, &metadata)?;
+        Ok(BundleCopyMethod::FallbackCopy)
+    }
 }
 
 #[cfg(target_os = "macos")]
