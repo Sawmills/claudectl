@@ -256,47 +256,65 @@ fn copy_bundle_file(
         "Claude app bundle entry changed during snapshot"
     );
 
-    ensure_destination_absent(destination_directory, name)?;
-
     #[cfg(target_os = "macos")]
     {
         // The source descriptor came from openat(source_dir, name, O_NOFOLLOW), so this
         // directory-FD-relative clone cannot follow a swapped source path or symlink.
-        match rustix::fs::fclonefileat(
+        return copy_bundle_file_with_clone(
             &source,
             destination_directory,
             name,
-            rustix::fs::CloneFlags::NOFOLLOW,
-        )
-        .map_err(io::Error::from)
-        {
-            Ok(()) => {
-                let target = verify_cloned_bundle_file(destination_directory, name)?;
-                if let Err(error) = target.set_permissions(metadata.permissions()) {
-                    return fail_bundle_copy(destination_directory, name, error);
-                }
-                return Ok(BundleCopyMethod::ApfsClone);
-            }
-            Err(error) if clone_fallback_allowed(&error) => {
-                remove_created_destination(destination_directory, name).map_err(|cleanup| {
-                    anyhow::anyhow!(
-                        "could not remove the incomplete APFS clone before fallback: {cleanup}"
-                    )
-                })?;
-            }
-            Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
-                // The absence check above makes an EEXIST here a destination collision that
-                // raced the clone. Preserve that entry and fail closed without fallback.
-                return Err(error.into());
-            }
-            Err(error) => {
-                return fail_bundle_copy(destination_directory, name, error);
-            }
-        }
+            &metadata,
+            |source, destination_directory, name| {
+                rustix::fs::fclonefileat(
+                    source,
+                    destination_directory,
+                    name,
+                    rustix::fs::CloneFlags::NOFOLLOW,
+                )
+                .map_err(io::Error::from)
+            },
+        );
     }
 
+    ensure_destination_absent(destination_directory, name)?;
     copy_bundle_file_contents(&source, destination_directory, name, &metadata)?;
     Ok(BundleCopyMethod::FallbackCopy)
+}
+
+#[cfg(target_os = "macos")]
+fn copy_bundle_file_with_clone(
+    source: &fs::File,
+    destination_directory: &rustix::fd::OwnedFd,
+    name: &std::ffi::CStr,
+    metadata: &fs::Metadata,
+    clone: impl FnOnce(&fs::File, &rustix::fd::OwnedFd, &std::ffi::CStr) -> io::Result<()>,
+) -> Result<BundleCopyMethod> {
+    ensure_destination_absent(destination_directory, name)?;
+    match clone(source, destination_directory, name) {
+        Ok(()) => {
+            let target = verify_cloned_bundle_file(destination_directory, name)?;
+            if let Err(error) = target.set_permissions(metadata.permissions()) {
+                return fail_bundle_copy(destination_directory, name, error);
+            }
+            Ok(BundleCopyMethod::ApfsClone)
+        }
+        Err(error) if clone_fallback_allowed(&error) => {
+            remove_created_destination(destination_directory, name).map_err(|cleanup| {
+                anyhow::anyhow!(
+                    "could not remove the incomplete APFS clone before fallback: {cleanup}"
+                )
+            })?;
+            copy_bundle_file_contents(source, destination_directory, name, metadata)?;
+            Ok(BundleCopyMethod::FallbackCopy)
+        }
+        Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
+            // The absence check above makes an EEXIST here a destination collision that
+            // raced the clone. Preserve that entry and fail closed without fallback.
+            Err(error.into())
+        }
+        Err(error) => fail_bundle_copy(destination_directory, name, error),
+    }
 }
 
 #[cfg(unix)]
@@ -694,6 +712,70 @@ mod tests {
         assert_eq!(
             std::fs::read(fallback_root.path().join("forced-copy")).unwrap(),
             b"synthetic claude build"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_clone_errors_remove_partial_entries_and_fail_closed_without_copy_fallback() {
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+        use std::ffi::CString;
+
+        let source_root = tempfile::tempdir().unwrap();
+        let source_path = source_root.path().join("source");
+        std::fs::write(&source_path, b"source").unwrap();
+        let source = fs::File::open(&source_path).unwrap();
+        let metadata = source.metadata().unwrap();
+
+        let failed_root = tempfile::tempdir().unwrap();
+        let failed_fd = openat(CWD, failed_root.path(), DIR_FLAGS, Mode::empty()).unwrap();
+        let failed_name = CString::new("failed-clone").unwrap();
+        let error = copy_bundle_file_with_clone(
+            &source,
+            &failed_fd,
+            failed_name.as_c_str(),
+            &metadata,
+            |_, destination, name| {
+                let _partial: fs::File = openat(
+                    destination,
+                    name,
+                    OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+                    Mode::from_raw_mode(0o600),
+                )?
+                .into();
+                Err(io::Error::from_raw_os_error(libc::ENOSPC))
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("No space"), "{error:#}");
+        assert!(!failed_root.path().join("failed-clone").exists());
+
+        let fallback_root = tempfile::tempdir().unwrap();
+        let fallback_fd = openat(CWD, fallback_root.path(), DIR_FLAGS, Mode::empty()).unwrap();
+        let fallback_name = CString::new("fallback-clone").unwrap();
+        assert_eq!(
+            copy_bundle_file_with_clone(
+                &source,
+                &fallback_fd,
+                fallback_name.as_c_str(),
+                &metadata,
+                |_, destination, name| {
+                    let _partial: fs::File = openat(
+                        destination,
+                        name,
+                        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+                        Mode::from_raw_mode(0o600),
+                    )?
+                    .into();
+                    Err(io::Error::from_raw_os_error(libc::EXDEV))
+                },
+            )
+            .unwrap(),
+            BundleCopyMethod::FallbackCopy
+        );
+        assert_eq!(
+            std::fs::read(fallback_root.path().join("fallback-clone")).unwrap(),
+            b"source"
         );
     }
 }
