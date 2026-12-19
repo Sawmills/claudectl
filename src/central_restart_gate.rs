@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::os::unix::{
     ffi::OsStrExt,
-    fs::{FileExt, OpenOptionsExt, PermissionsExt},
+    fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
 };
 use std::process::Command;
 use std::sync::Mutex;
@@ -257,6 +257,20 @@ fn open_restart_journal(home: &Path) -> Result<File> {
     }
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     Ok(file)
+}
+
+fn journal_matches_active(file: &File, home: &Path) -> Result<bool> {
+    let path = home.join(".claudectl/server/restart-decisions.jsonl");
+    let path_metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if !path_metadata.file_type().is_file() {
+        return Ok(false);
+    }
+    let file_metadata = file.metadata()?;
+    Ok(file_metadata.dev() == path_metadata.dev() && file_metadata.ino() == path_metadata.ino())
 }
 
 /// A single O_APPEND write keeps concurrent records together without waiting
@@ -591,6 +605,11 @@ struct LogFailure {
     uncertain_event: Option<&'static str>,
 }
 
+struct PendingJournalMarker {
+    file: File,
+    record: Value,
+}
+
 /// One gate per live Claude child. All automatic restart callers cross `check`.
 pub(super) struct Gate {
     directory: PathBuf,
@@ -607,7 +626,7 @@ pub(super) struct Gate {
     /// both the status file and the journal accept writes again.
     log_error: Option<LogFailure>,
     /// The journal handle whose recovery marker is written but not yet synced.
-    unsynced_marker: Option<File>,
+    unsynced_marker: Option<PendingJournalMarker>,
     /// The journal side of `last` is committed but its status write is not.
     status_stale: bool,
     unknown_evidence: bool,
@@ -792,8 +811,14 @@ impl Gate {
         );
     }
 
-    fn exit_intent_unknown(&mut self, idle: &super::renew::Idle, cause: Cause, expires_at: i64) {
-        if !self.exit_intent_failed {
+    fn exit_intent_unknown(
+        &mut self,
+        idle: &super::renew::Idle,
+        cause: Cause,
+        expires_at: i64,
+        alert: bool,
+    ) {
+        if alert && !self.exit_intent_failed {
             self.failed(idle, cause, RecoveryFailure::SessionEndIntent);
             self.exit_intent_failed = true;
         }
@@ -1061,7 +1086,10 @@ impl Gate {
             }
             Ok(None) => self.exit_intent_failed = false,
             Err(_) => {
-                self.exit_intent_unknown(idle, cause, held_expires_at);
+                let urgent = cause != Cause::Renewal
+                    || idle.auth_failed.is_some()
+                    || held_expires_at.saturating_sub(now()) <= super::renew::EXPIRY_MARGIN_MS;
+                self.exit_intent_unknown(idle, cause, held_expires_at, urgent);
                 return false;
             }
         }
@@ -1310,32 +1338,75 @@ impl Gate {
         };
         // The named journal must accept appends again, even when only the sync
         // of an earlier marker is pending on its old handle.
+        let pending = match self.unsynced_marker.take() {
+            Some(pending) => pending,
+            None => {
+                let Ok(mut journal) = open_restart_journal(&self.home) else {
+                    return false;
+                };
+                let uncertain = failure.uncertain_event.unwrap_or("none");
+                let marker = json!({
+                    "at":now(),"event":"restart_journal_recovered",
+                    "run":run,"session_id":idle.session,
+                    "failed_at":failure.at,"uncertain_event":failure.uncertain_event,
+                    "restart_deferred_total":self.total,"child_pid":self.pid,
+                    "metric":{"name":"claudectl_restart_journal_recovered_total","value":1,
+                        "labels":{"uncertain_event":uncertain}},
+                });
+                match write_restart_line(&mut journal, &marker) {
+                    // Missing only its newline, the row is complete. The next record
+                    // starts on a fresh line, so writing it again would count it twice.
+                    Ok(0 | 1) => PendingJournalMarker {
+                        file: journal,
+                        record: marker,
+                    },
+                    _ => return false,
+                }
+            }
+        };
+        let synced = pending.file.sync_data().is_ok();
+        let still_active = journal_matches_active(&pending.file, &self.home).unwrap_or(false);
+        if synced && still_active {
+            self.unsynced_marker = None;
+            self.log_error = None;
+            self.status_stale = true;
+            return true;
+        }
+        if still_active {
+            self.unsynced_marker = Some(pending);
+            return false;
+        }
+
+        // The old descriptor was unlinked or replaced. Reopen the active path and
+        // deliver the same marker there before clearing the persistence latch.
         let Ok(mut journal) = open_restart_journal(&self.home) else {
+            self.unsynced_marker = Some(pending);
             return false;
         };
-        if self.unsynced_marker.is_none() {
-            let uncertain = failure.uncertain_event.unwrap_or("none");
-            let marker = json!({
-                "at":now(),"event":"restart_journal_recovered",
-                "run":run,"session_id":idle.session,
-                "failed_at":failure.at,"uncertain_event":failure.uncertain_event,
-                "restart_deferred_total":self.total,"child_pid":self.pid,
-                "metric":{"name":"claudectl_restart_journal_recovered_total","value":1,
-                    "labels":{"uncertain_event":uncertain}},
-            });
-            match write_restart_line(&mut journal, &marker) {
-                // Missing only its newline, the row is complete. The next record
-                // starts on a fresh line, so writing it again would count it twice.
-                Ok(0 | 1) => self.unsynced_marker = Some(journal),
-                _ => return false,
+        if !journal_matches_active(&journal, &self.home).unwrap_or(false) {
+            self.unsynced_marker = Some(pending);
+            return false;
+        }
+        let record = pending.record.clone();
+        match write_restart_line(&mut journal, &record) {
+            Ok(0 | 1) => {}
+            _ => {
+                self.unsynced_marker = Some(pending);
+                return false;
             }
         }
-        // Sync the handle that holds the marker; a replaced journal cannot stand in.
-        if self
-            .unsynced_marker
-            .as_ref()
-            .is_some_and(|journal| journal.sync_data().is_err())
-        {
+        if journal.sync_data().is_err() {
+            self.unsynced_marker = Some(PendingJournalMarker {
+                file: journal,
+                record,
+            });
+            return false;
+        }
+        if !journal_matches_active(&journal, &self.home).unwrap_or(false) {
+            self.unsynced_marker = Some(PendingJournalMarker {
+                file: journal,
+                record,
+            });
             return false;
         }
         self.unsynced_marker = None;
@@ -4581,12 +4652,83 @@ mod tests {
             start + Duration::from_secs(601)
         ));
         let rows = journal_rows(&gate);
-        assert_eq!(events(&rows, "recovery_failed").len(), 1);
+        assert!(events(&rows, "recovery_failed").is_empty());
         assert_eq!(events(&rows, "restart_deferred").len(), 1);
         let recovered = events(&rows, "restart_journal_recovered");
         assert_eq!(recovered.len(), 1);
         assert!(recovered[0]["uncertain_event"].is_null());
         assert_no_stray_tempfiles(&gate);
+    }
+
+    #[test]
+    fn a_nonurgent_exit_intent_probe_failure_stays_closed_without_a_recovery_alert() {
+        let (_home, mut gate, idle) = setup();
+        let directory = gate.directory.clone();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        assert!(!gate.check(
+            &idle,
+            Cause::Renewal,
+            now() + 2 * super::super::renew::EXPIRY_MARGIN_MS,
+        ));
+
+        let rows = journal_rows(&gate);
+        assert!(
+            events(&rows, "recovery_failed").is_empty(),
+            "a far-ahead renewal probe failure must not create a voice alert"
+        );
+        assert_eq!(status_reason(&gate), "exit_intent_unknown");
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn an_expired_exit_intent_probe_failure_still_reports_recovery_failure() {
+        let (_home, mut gate, idle) = setup();
+        let directory = gate.directory.clone();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        assert!(!gate.check(&idle, Cause::Renewal, now() - 1));
+
+        let rows = journal_rows(&gate);
+        let failures = events(&rows, "recovery_failed");
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0]["reason"], "session_end_intent");
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn recovery_marker_is_reappended_to_a_replaced_active_journal() {
+        let (_home, mut gate, idle) = setup();
+        let journal_path = gate.home.join(".claudectl/server/restart-decisions.jsonl");
+        let mut stale = open_restart_journal(&gate.home).unwrap();
+        let marker = json!({
+            "at": now(),
+            "event": "restart_journal_recovered",
+            "run": "run-gate",
+            "session_id": idle.session,
+            "failed_at": 1,
+            "uncertain_event": "restart_deferred",
+            "metric": {"name": "claudectl_restart_journal_recovered_total", "value": 1}
+        });
+        assert_eq!(write_restart_line(&mut stale, &marker).unwrap(), 0);
+        stale.sync_data().unwrap();
+        let rotated = journal_path.with_extension("jsonl.rotated");
+        std::fs::rename(&journal_path, rotated).unwrap();
+        std::fs::File::create(&journal_path).unwrap();
+        gate.log_error = Some(LogFailure {
+            at: 1,
+            uncertain_event: Some("restart_deferred"),
+        });
+        gate.unsynced_marker = Some(PendingJournalMarker {
+            file: stale,
+            record: marker,
+        });
+
+        assert!(!gate.check(&idle, Cause::Renewal, i64::MAX));
+
+        let rows = journal_rows(&gate);
+        assert_eq!(events(&rows, "restart_journal_recovered").len(), 1);
+        assert!(gate.log_error.is_none());
     }
 
     #[test]

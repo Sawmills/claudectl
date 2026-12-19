@@ -566,17 +566,19 @@ the error status. Only when that write succeeds does it append one
 `uncertain_event`: `restart_deferred`, `restart_skipped` or `none`). The row records
 `failed_at` and `uncertain_event`. Every journal row starts on a new line, also after a short
 append left a partial line. If the marker row was written but its sync failed, later checks
-retry the sync on the same file and never write a second row. A successful row reopens the gate, and the same check publishes the
-live decision. A check that only observes account evidence restores the last decision's
-status. While storage stays full, the check adds no journal rows. A failed write restarts the
-quiet window, so after recovery a failover needs a new full quiet window. The gate
-stays closed while the session directory has no valid run identity.
+retry the sync on that handle only while its device and inode still match the active journal.
+When the active path was replaced, the marker is appended and synced on the active file before
+the latch clears. A successful row reopens the gate, and the same check publishes the live
+decision. A check that only observes account evidence restores the last decision's status.
+While storage stays full, the check adds no journal rows. A failed write restarts the quiet
+window, so after recovery a failover needs a new full quiet window. The gate stays closed while
+the session directory has no valid run identity.
 
 Release drill. The deterministic drill runs the real binary against a synthetic server
 and Claude on Linux, from the release tag:
 
 ```sh
-cargo test --release --locked --features server --test central_renew_test restart_gate_recovers
+cargo test --locked --features server --test central_renew_test restart_gate_recovers
 ```
 
 Live drill on an installed wrapper (macOS or Linux). Pick a run that you can leave idle.
