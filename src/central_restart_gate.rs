@@ -618,6 +618,7 @@ pub(super) struct Gate {
     alias: String,
     last: Option<Deferred>,
     resumed: bool,
+    pub(super) awaiting_session: bool,
     total: u64,
     recorded_stage: Option<Stage>,
     last_session: Option<String>,
@@ -666,6 +667,7 @@ impl Gate {
         let previous = private_read(&directory.join("restart-status.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let resumed = previous.is_some();
         Self {
             directory: directory.to_path_buf(),
             home: home.to_path_buf(),
@@ -673,7 +675,8 @@ impl Gate {
             alias: alias.to_owned(),
             last: None,
             // The run directory survives a restart. Each child gets a new gate.
-            resumed: previous.is_some(),
+            resumed,
+            awaiting_session: false,
             total: previous
                 .and_then(|v| v["restart_deferred_total"].as_u64())
                 .unwrap_or(0),
@@ -683,7 +686,7 @@ impl Gate {
             recorded_failover: None,
             log_error: None,
             unsynced_marker: None,
-            status_stale: false,
+            status_stale: resumed,
             unknown_evidence: false,
             quiet: None,
             weekly_limit: None,
@@ -1163,12 +1166,25 @@ impl Gate {
             pending_reason
         } else if let Ok(Some(reason)) = held {
             Some(reason)
-        } else if held.is_err() || idle.session.is_none() || idle.ended.is_some() {
+        } else if held.is_err() || idle.ended.is_some() {
             Some(Reason::EvidenceUnknown)
         } else {
             match self.production.check(&self.home) {
                 Ok(true) => Some(Reason::OpenProductionStep),
                 Err(_) => Some(Reason::EvidenceUnknown),
+                Ok(false) if idle.session.is_none() => {
+                    if self.resumed
+                        && self.awaiting_session
+                        && cause == Cause::Renewal
+                        && idle.auth_failed.is_none()
+                        && held_expires_at.saturating_sub(now()) > super::renew::EXPIRY_MARGIN_MS
+                    {
+                        self.quiet = None;
+                        self.record(None, idle, cause, held_expires_at);
+                        return false;
+                    }
+                    Some(Reason::EvidenceUnknown)
+                }
                 Ok(false) if idle.since.is_none() => Some(Reason::RunningTurn),
                 Ok(false) => match live_task(self.pid) {
                     Ok(true) => self.background_task_reason(idle, cause, observed_at),
@@ -1286,19 +1302,18 @@ impl Gate {
         });
         // Retire the previous child's pending status. Routine activity still
         // vetoes a restart but cannot defer a renewal that is not due.
+        use Reason::{BackgroundTask, CronCooldown, QueuedHook, QuietWindow, RunningTurn};
+        let routine = matches!(
+            reason,
+            Some(QuietWindow | RunningTurn | BackgroundTask | CronCooldown | QueuedHook)
+        );
         let decision = decision.filter(|d| {
             !(self.resumed
-                && d.cause == Cause::Renewal
+                && routine
+                && idle.session.is_some()
+                && cause == Cause::Renewal
                 && d.stage == Stage::Deferred
-                && (self.recorded_stage != Some(d.stage) || self.recorded_session != idle.session)
-                && matches!(
-                    d.reason,
-                    Reason::QuietWindow
-                        | Reason::RunningTurn
-                        | Reason::BackgroundTask
-                        | Reason::CronCooldown
-                        | Reason::QueuedHook
-                ))
+                && (self.recorded_stage != Some(d.stage) || self.recorded_session != idle.session))
         });
         self.persist(decision, idle, held_expires_at, at)
     }
@@ -3233,25 +3248,36 @@ mod tests {
         assert_eq!(status_reason(&gate), "running_turn");
         fold(&mut idle, &[(1_797_990_167_382, Event::AuthFailed)]);
         assert!(gate.check_at(&idle, Cause::AuthRecovery, -1, sample(1_797_990_168_468)));
-        assert!(
-            eligible,
-            "idle notification cost a minute of pre-expiry admission"
-        );
+        assert!(eligible, "idle notification cost a minute of admission");
+    }
+
+    fn resumed_gate() -> (Fixture, Gate, Idle) {
+        let (home, mut prior, idle) = setup();
+        assert!(!prior.check(&idle, Cause::Renewal, now() + 120_000));
+        let gate = Gate::new(&prior.home, &prior.directory, prior.pid, "work");
+        (home, gate, idle)
+    }
+
+    #[test]
+    fn startup_keeps_timeout_expiry_and_hook_errors_visible() {
+        let (_home, mut gate, _) = resumed_gate();
+        for (waiting, expiry) in [(false, i64::MAX), (true, now() + 120_000), (true, now())] {
+            gate.awaiting_session = waiting;
+            assert!(!gate.check(&Idle::default(), Cause::Renewal, expiry));
+            assert_eq!(status_reason(&gate), "evidence_unknown");
+        }
+        File::create(gate.directory.join("hook-error")).unwrap();
+        assert!(!gate.check(&Idle::default(), Cause::Renewal, i64::MAX));
+        assert_eq!(status_reason(&gate), "evidence_unknown");
     }
 
     #[test]
     fn resumed_turns_do_not_count_as_renewals_until_the_margin() {
         use super::super::renew::{Event, fold};
-        let (_home, mut prior, mut idle) = setup();
+        let (_home, mut gate, mut idle) = resumed_gate();
         let cause = Cause::Renewal;
         let start = Instant::now();
-        let old = now() + 120_000;
-        assert!(!prior.check_at(&idle, cause, old, start - QUIET_WINDOW));
-        assert!(prior.check_at(&idle, cause, old, start));
-        assert_eq!(status_reason(&prior), "restart_pending");
-        let mut gate = Gate::new(&prior.home, &prior.directory, prior.pid, "work");
         let expiry = now() + 28_800_000;
-        gate.revisions("fresh", None, None, expiry, None);
         record_cron_fire(&gate, &idle);
         gate.cron_cooldown = Duration::from_secs(120);
         assert!(!gate.check_at(&idle, cause, expiry, start));
@@ -3265,10 +3291,8 @@ mod tests {
         assert!(!gate.check_at(&idle, cause, expiry, start));
         assert!(gate.quiet.is_none());
         std::fs::remove_file(marker).unwrap();
-        for (i, event) in [Event::Prompt, Event::Stop, Event::Prompt, Event::Stop]
-            .into_iter()
-            .enumerate()
-        {
+        let turns = [Event::Prompt, Event::Stop, Event::Prompt, Event::Stop];
+        for (i, event) in turns.into_iter().enumerate() {
             fold(&mut idle, &[(i as i64, event)]);
             assert!(!gate.check_at(&idle, cause, expiry, start + Duration::from_secs(i as u64)));
         }
@@ -3278,35 +3302,29 @@ mod tests {
         assert!(!gate.check_at(&idle, cause, warning, start + QUIET_WINDOW));
         assert_eq!(status_reason(&gate), "quiet_window");
         assert_eq!(written_status(&gate)["stage"], "warn");
-        assert!(gate.check_at(
-            &idle,
-            cause,
-            warning,
-            start + QUIET_WINDOW + Duration::from_secs(3)
-        ));
+        let open = start + QUIET_WINDOW + Duration::from_secs(3);
+        assert!(gate.check_at(&idle, cause, warning, open));
     }
 
     #[test]
     fn resumed_hold_survives_cron_cooldown_without_recounting() {
-        let (_home, mut prior, idle) = setup();
+        let (_home, mut gate, idle) = resumed_gate();
         let cause = Cause::Renewal;
-        assert!(!prior.check(&idle, cause, now() + 120_000));
-        let mut gate = Gate::new(&prior.home, &prior.directory, prior.pid, "work");
         let path = hold_path(&gate.home, &gate.directory).unwrap();
         let hold = json!({"run":"run-gate","reason":"step","at":0,"alias":"work",
             "owner_pid":gate.pid,"owner_started":process_start(gate.pid).unwrap()});
         atomic(&path, &hold).unwrap();
         record_cron_fire(&gate, &idle);
-        for (secs, reason) in [
-            (0, "explicit_hold"),
-            (120, "cron_cooldown"),
-            (0, "explicit_hold"),
-        ] {
+        let held = "explicit_hold";
+        for (secs, reason) in [(0, held), (120, "cron_cooldown"), (0, held)] {
             gate.cron_cooldown = Duration::from_secs(secs);
             assert!(!gate.check(&idle, cause, i64::MAX));
             assert_eq!(status_reason(&gate), reason);
-            assert_eq!(gate.total, prior.total + 1);
+            assert_eq!(gate.total, 2);
         }
+        gate.awaiting_session = true;
+        assert!(!gate.check(&Idle::default(), cause, i64::MAX));
+        assert_eq!(status_reason(&gate), held);
     }
 
     #[test]

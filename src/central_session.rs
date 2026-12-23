@@ -987,20 +987,13 @@ impl Monitor {
         super::crons::log_notice(&self.paths.home, &self.directory, &report)
     }
     fn watch(mut self, stopped: std::sync::mpsc::Receiver<()>) -> Outcome {
-        let gate = super::restart_gate::Gate::new(
-            &self.paths.home,
-            &self.directory,
-            self.pid,
-            &self.account.alias,
-        )
-        .with_terminal(self.tty.clone());
-        self.watch_with_gate(stopped, super::renew::timing(), gate)
+        self.watch_with(stopped, super::renew::timing(), |_| {})
     }
-    fn watch_with_gate(
+    fn watch_with(
         &mut self,
         stopped: std::sync::mpsc::Receiver<()>,
         timing: super::renew::Timing,
-        mut gate: super::restart_gate::Gate,
+        init_gate: impl FnOnce(&mut super::restart_gate::Gate),
     ) -> Outcome {
         use super::renew;
         struct StopChild(u32);
@@ -1032,6 +1025,14 @@ impl Monitor {
         let mut sent: Option<Restart> = None;
         let mut pending = Pending::default();
         let mut cron_log_error = None;
+        let mut gate = super::restart_gate::Gate::new(
+            &self.paths.home,
+            &self.directory,
+            self.pid,
+            &self.account.alias,
+        )
+        .with_terminal(self.tty.clone());
+        init_gate(&mut gate);
         while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
             stopped.recv_timeout(Duration::from_millis(timing.tick_ms))
         {
@@ -1085,8 +1086,9 @@ impl Monitor {
             if !self.renewable {
                 continue;
             }
-            let events_failed = self
-                .read_events(&mut activity)
+            let events = self.read_events(&mut activity);
+            let events_failed = events
+                .as_ref()
                 .is_err_and(|error| error.kind() != std::io::ErrorKind::WouldBlock);
             gate.revisions(
                 &self.held_revision,
@@ -1104,10 +1106,10 @@ impl Monitor {
                 );
             }
             let recovering = activity.idle.auth_failed.is_some();
-            let held = self.inputs(&mut activity, &timing, None);
-            let token_dead = renew::held_token_dead(&held);
-            let near_expiry = !token_dead && renew::restart_needed(&held);
+            let token_dead = renew::held_token_dead(&self.inputs(&mut activity, &timing, None));
             if activity.idle.session.is_none() {
+                let timed_out = now() - started > timing.hooks_wait_ms;
+                gate.awaiting_session = !timed_out && events.is_ok() && activity.offset == 0;
                 if token_dead && !no_session_reported {
                     gate.failed(
                         &activity.idle,
@@ -1129,7 +1131,7 @@ impl Monitor {
                     },
                     self.held_expires_at,
                 );
-                if now() - started > timing.hooks_wait_ms {
+                if timed_out {
                     outcome.note = Some("off: no hook events".into());
                 }
                 continue;
@@ -1179,9 +1181,7 @@ impl Monitor {
                 super::restart_gate::Cause::Renewal
             };
             gate.request_at(cause, Instant::now(), self.held_expires_at);
-            let admitted = gate.check(&activity.idle, cause, self.held_expires_at);
-            let renewal_open =
-                admitted && near_expiry && cause == super::restart_gate::Cause::Renewal;
+            let mut admitted = gate.check(&activity.idle, cause, self.held_expires_at);
             if !pending.login_lost() {
                 gate.confirm_login_loss(false);
             }
@@ -1237,6 +1237,13 @@ impl Monitor {
             } else {
                 super::restart_gate::Cause::Renewal
             };
+            // A weekly failover can skip quiet. Recheck ordinary admission on fallback.
+            let near_expiry = !token_dead
+                && self.held_expires_at.saturating_sub(now()) <= renew::EXPIRY_MARGIN_MS;
+            if failover_pending && near_expiry {
+                admitted = gate.check(&activity.idle, cause, self.held_expires_at);
+            }
+            let renewal_open = near_expiry && admitted;
             // Observing an unexpired grant cannot rotate it. Read before workload
             // admission so a busy session can discover a pending renewal.
             let interval = if token_dead {
@@ -2681,73 +2688,65 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn fresh_child_after_auth_recovery_does_not_redefer_renewal() {
-        use super::super::restart_gate::{Cause, ContinuationRecord, Gate, continuation_record};
-        let (_home, mut child, mut monitor, mut activity) = admission_fixture();
-        let home = monitor.paths.home.clone();
-        let directory = monitor.directory.clone();
-        let failed_at = 1_797_990_167_382;
-        let old_expiry = 1_797_989_940_389;
-        let mut prior = Gate::new(&home, &directory, monitor.pid, "work");
-        activity.idle.auth_failed = Some(failed_at);
-        activity.idle.since = Some(failed_at);
-        prior.revisions("old", None, Some("fresh"), old_expiry, Some(failed_at));
-        assert!(prior.check(&activity.idle, Cause::AuthRecovery, old_expiry));
-        prior.signalled(Cause::AuthRecovery, Some("s"));
-        continuation_record(
-            &home,
-            &directory,
-            ContinuationRecord {
-                session: Some("s"),
-                cause: Cause::AuthRecovery,
-                auth_recovery: true,
-                auth_failed_at: Some(failed_at),
-                cron_recovery: false,
-                sent: false,
-                reason: "unknown_state",
-            },
-        );
-        let journal = home.join(".claudectl/server/restart-decisions.jsonl");
-        let before = std::fs::read_to_string(&journal).unwrap();
-        let status = directory.join("restart-status.json");
-        let read_status =
-            || serde_json::from_slice::<Value>(&private_read(&status).unwrap()).unwrap();
-        let pending = read_status();
-        assert_eq!(pending["reason"], "restart_pending");
-        monitor.held_revision = "fresh".into();
-        let expiry = now() + (1_798_018_743_324 - 1_797_990_174_062);
-        monitor.held_expires_at = expiry;
-        monitor.restarts = 1;
-        monitor.recovery_resume = false;
-        std::fs::write(
-            directory.join("events"),
-            format!(
-                "{}\n",
-                json!({"at":1_797_990_169_425_i64,"event":"SessionStart","session_id":"s"})
-            ),
-        )
-        .unwrap();
-        let (stop, stopped) = std::sync::mpsc::channel();
-        let watcher = std::thread::spawn(move || monitor.watch(stopped));
-        let deadline = Instant::now() + Duration::from_secs(12);
-        while read_status()["expires_at"] != expiry && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
+        use super::super::restart_gate::{Cause, Gate};
+        for startup in ["locked", "immediate", "delayed"] {
+            let (_home, mut child, mut monitor, mut activity) = admission_fixture();
+            let home = monitor.paths.home.clone();
+            let directory = monitor.directory.clone();
+            let failed_at = 1_797_990_167_382;
+            let old_expiry = 1_797_989_940_389;
+            let mut prior = Gate::new(&home, &directory, monitor.pid, "work");
+            activity.idle.auth_failed = Some(failed_at);
+            activity.idle.since = Some(failed_at);
+            prior.revisions("old", None, Some("fresh"), old_expiry, Some(failed_at));
+            assert!(prior.check(&activity.idle, Cause::AuthRecovery, old_expiry));
+            prior.signalled(Cause::AuthRecovery, Some("s"));
+            // Continuation was skipped (unknown_state), so recovery_resume stays false.
+            assert!(!monitor.recovery_resume);
+            let journal = home.join(".claudectl/server/restart-decisions.jsonl");
+            let before = std::fs::read(&journal).unwrap();
+            let status = directory.join("restart-status.json");
+            let read = || serde_json::from_slice::<Value>(&private_read(&status).unwrap()).unwrap();
+            let pending = read();
+            assert_eq!(pending["reason"], "restart_pending");
+            monitor.held_revision = "fresh".into();
+            let expiry = now() + (1_798_018_743_324 - 1_797_990_174_062);
+            monitor.held_expires_at = expiry;
+            let events = directory.join("events");
+            let lock = (startup == "locked")
+                .then(|| super::super::restart_gate::admission(&directory).unwrap());
+            let start = json!({"at":1_797_990_169_425_i64,"event":"SessionStart","session_id":"s"});
+            let line = format!("{start}\n");
+            std::fs::write(&events, if startup == "delayed" { "" } else { &line }).unwrap();
+            let (stop, stopped) = std::sync::mpsc::channel();
+            let watcher = std::thread::spawn(move || monitor.watch(stopped));
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let wait_for = |key: &str, value: Value| {
+                while read()[key] != value && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(read()[key], value);
+            };
+            wait_for("expires_at", json!(expiry));
+            if startup == "delayed" {
+                assert_eq!(read()["deferred"], false);
+                assert!(read()["activity"]["quiet_since"].is_null());
+                std::fs::write(events, line).unwrap();
+            }
+            if lock.is_some() {
+                assert_eq!(read()["reason"], "evidence_unknown");
+            } else {
+                wait_for("session_id", json!("s"));
+                assert_eq!(std::fs::read(journal).unwrap(), before);
+                assert_eq!(read()["deferred"], false);
+                let total = "restart_deferred_total";
+                assert_eq!(read()[total], pending[total]);
+            }
+            assert!(child.0.try_wait().unwrap().is_none());
+            stop.send(()).unwrap();
+            drop(lock);
+            assert!(watcher.join().unwrap().restart.is_none());
         }
-        assert!(child.0.try_wait().unwrap().is_none());
-        stop.send(()).unwrap();
-        assert!(watcher.join().unwrap().restart.is_none());
-        let live = read_status();
-        assert_eq!(live["expires_at"], expiry);
-        let rows = std::fs::read_to_string(journal).unwrap();
-        assert_eq!(
-            &rows[before.len()..],
-            "",
-            "fresh child deferred before its first observation"
-        );
-        assert_eq!(live["deferred"], false);
-        assert_eq!(
-            live["restart_deferred_total"],
-            pending["restart_deferred_total"]
-        );
     }
 
     #[cfg(unix)]
@@ -3881,26 +3880,34 @@ if os.read(int(sys.argv[3]), 1) == b"G":
     #[cfg(all(unix, feature = "server"))]
     #[test]
     fn renewal_reobserves_once_when_quiet_opens_inside_the_poll_interval() {
-        use super::super::{
-            renew,
-            restart_gate::{Cause, Gate},
-        };
+        use super::super::{renew, restart_gate::Cause};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        if rerun_in_loopback_child(
-            "renewal_reobserves_once_when_quiet_opens_inside_the_poll_interval",
-        ) {
+        let test = "renewal_reobserves_once_when_quiet_opens_inside_the_poll_interval";
+        if rerun_in_loopback_child(test) {
             return;
         }
-        for (revision, extra_ms, should_restart) in [
-            ("old", 0, false),
-            ("short", -1, false),
-            ("wrong-scope", 28_800_000, false),
-            ("fresh", 28_800_000, true),
+        for (fallback, revision, extra_ms, should_restart) in [
+            (true, "old", 0, false),
+            (true, "fresh", 28_800_000, true),
+            (false, "old", 0, false),
+            (false, "short", -1, false),
+            (false, "wrong-scope", 28_800_000, false),
+            (false, "fresh", 28_800_000, true),
         ] {
-            let (_home, child, mut monitor, activity) = admission_fixture();
+            let (_home, child, mut monitor, mut activity) = admission_fixture();
+            if fallback {
+                let path = monitor.directory.join("events");
+                let log = std::fs::read_to_string(&path).unwrap();
+                let limit = json!({"at":activity.idle.since,"event":"StopFailure",
+                    "session_id":"s","error":"rate_limit"});
+                std::fs::write(path, format!("{log}{limit}\n")).unwrap();
+                monitor.read_events(&mut activity).unwrap();
+                assert!(activity.idle.limited.is_some());
+            }
             let expiry = monitor.held_expires_at;
-            let reads = AtomicUsize::new(0);
+            let count = std::sync::Arc::new(AtomicUsize::new(0));
+            let reads = count.clone();
             let reply = move |request: &str, body: &[u8]| {
                 if request != "POST /v2/anthropic/token" {
                     return None;
@@ -3908,63 +3915,44 @@ if os.read(int(sys.argv[3]), 1) == b"G":
                 let observation: Value = serde_json::from_slice(body).unwrap();
                 assert_eq!(observation["observe"], true);
                 assert!(observation.get("previous_revision").is_none());
-                let first = reads.fetch_add(1, Ordering::SeqCst) == 0;
-                let scope = if !first && revision == "wrong-scope" {
-                    "user:profile"
-                } else {
-                    "user:inference"
+                let (revision, life) = match reads.fetch_add(1, Ordering::SeqCst) {
+                    0 if fallback => ("cached", 28_800_000),
+                    0 => ("old", 0),
+                    _ => (revision, extra_ms),
                 };
                 Some(json!({
                     "provider":"anthropic", "account_id":"a".repeat(64), "user_id":"synthetic",
                     "identity":{"account_uuid":"synthetic","organization_uuid":"synthetic"},
-                    "access_token":"synthetic", "scopes":[scope], "generation":2,
-                    "revision":if first {"old"} else {revision},
-                    "expires_at":if first {expiry} else {expiry + extra_ms},
+                    "access_token":"synthetic", "generation":2,
+                    "scopes":[if revision=="wrong-scope" {"user:profile"} else {"user:inference"}],
+                    "revision":revision, "expires_at":expiry + life,
                 }))
             };
-            with_monitor_server(&mut monitor, reply, |monitor, take_requests| {
-                let mut gate =
-                    Gate::new(&monitor.paths.home, &monitor.directory, monitor.pid, "work");
+            with_monitor_server(&mut monitor, reply, |monitor, _| {
                 let mut timing = renew::timing();
                 timing.tick_ms = 50;
                 let (stop, stopped) = std::sync::mpsc::channel();
                 let outcome = std::thread::scope(|scope| {
                     let watcher = scope.spawn(move || {
-                        assert!(!gate.check_at(
-                            &activity.idle,
-                            Cause::Renewal,
-                            expiry,
-                            Instant::now() - Duration::from_secs(599)
-                        ));
-                        monitor.watch_with_gate(stopped, timing, gate)
+                        monitor.watch_with(stopped, timing, |gate| {
+                            let start = Instant::now() - Duration::from_secs(599);
+                            assert!(!gate.check_at(&activity.idle, Cause::Renewal, expiry, start));
+                        })
                     });
                     let deadline = Instant::now() + Duration::from_secs(5);
-                    let mut count = 0;
                     while Instant::now() < deadline && !exec::has_exited(child.0.id()) {
-                        count += take_requests()
-                            .iter()
-                            .filter(|s| s.starts_with("POST "))
-                            .count();
-                        if count >= 2 && !should_restart {
+                        if count.load(Ordering::SeqCst) >= 2 && !should_restart {
                             std::thread::sleep(Duration::from_millis(200));
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(10));
                     }
-                    count += take_requests()
-                        .iter()
-                        .filter(|s| s.starts_with("POST "))
-                        .count();
                     let exited = exec::has_exited(child.0.id());
                     stop.send(()).unwrap();
-                    let outcome = watcher.join().unwrap();
-                    assert_eq!(
-                        count, 2,
-                        "expected one new observation on admission for {revision}"
-                    );
-                    assert_eq!(exited, should_restart);
-                    outcome
+                    assert_eq!(exited, should_restart, "fallback={fallback}, {revision}");
+                    watcher.join().unwrap()
                 });
+                assert_eq!(count.load(Ordering::SeqCst), 2, "one read on admission");
                 assert_eq!(outcome.restart.is_some(), should_restart);
                 if let Some(restart) = outcome.restart {
                     assert_eq!(restart.cause, Cause::Renewal);
