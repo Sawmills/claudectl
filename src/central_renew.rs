@@ -182,7 +182,7 @@ pub(super) struct Idle {
     /// Whether the authentication failure interrupted a running turn. A failure observed after
     /// a completed Stop is idle recovery and must resume without a continuation prompt.
     pub auth_failed_interrupted: Option<bool>,
-    /// Count metadata events, including idle notifications, without storing prompt text.
+    /// Count activity even when two turns end in the same millisecond.
     pub observed_events: u64,
 }
 
@@ -218,7 +218,12 @@ pub(super) fn fold(idle: &mut Idle, events: &[(i64, Event)]) {
     let mut source = None;
     for (at, event) in events {
         // Session is a synthetic parser transition, not another hook record.
-        if !matches!(event, Event::Session(_)) {
+        let repeated_idle = matches!(event, Event::IdlePrompt)
+            && idle.since.is_some()
+            && idle.auth_failed_interrupted == Some(false)
+            && idle.auth_failed.is_none()
+            && idle.limited.is_none();
+        if !matches!(event, Event::Session(_)) && !repeated_idle {
             idle.observed_events = idle.observed_events.saturating_add(1);
         }
         if let Event::SessionStart(id) | Event::Session(id) = event {
