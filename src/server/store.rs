@@ -403,6 +403,15 @@ impl Store {
     ) -> Result<Option<(String, EnrollmentRow)>> {
         dispatch!(self, find_enrollment(kind, lookup, now))
     }
+    /// All active sessions of this kind for one owner. Do not scan other owners' payloads.
+    pub async fn active_enrollments(
+        &self,
+        kind: &str,
+        owner: &str,
+        now: i64,
+    ) -> Result<Vec<(String, EnrollmentRow)>> {
+        dispatch!(self, active_enrollments(kind, owner, now))
+    }
     pub async fn enrollment(
         &self,
         kind: &str,

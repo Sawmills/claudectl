@@ -29,6 +29,8 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+mod loans;
+
 pub struct Sso {
     pub config: PathBuf,
     pub public_url: String,
@@ -295,16 +297,26 @@ impl Server {
     pub(super) fn allowed(&self, email: &str) -> bool {
         allowed_user(&self.allowed, email)
     }
-    async fn authorize(&self, headers: &HeaderMap) -> Result<Machine, HttpError> {
-        let bearer = headers
+    fn bearer<'h>(&self, headers: &'h HeaderMap) -> Result<&'h str, HttpError> {
+        headers
             .get("authorization")
             .and_then(|h| h.to_str().ok())
             .and_then(|h| h.strip_prefix("Bearer "))
-            .ok_or_else(|| self.error(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+            .ok_or_else(|| self.error(StatusCode::UNAUTHORIZED, "unauthorized"))
+    }
+    async fn authorize(&self, headers: &HeaderMap) -> Result<Machine, HttpError> {
+        let bearer = self.bearer(headers)?;
+        let machine = self
+            .authorized_machine(&vault::digest(bearer.as_bytes()))
+            .await?;
+        self.seen(&machine);
+        Ok(machine)
+    }
+    async fn authorized_machine(&self, token_hash: &str) -> Result<Machine, HttpError> {
         let unavailable = |_| self.error(StatusCode::SERVICE_UNAVAILABLE, "registry_unavailable");
         let machine = self
             .store()
-            .machine_by_token(&vault::digest(bearer.as_bytes()))
+            .machine_by_token(token_hash)
             .await
             .map_err(unavailable)?
             .filter(|m| !m.revoked)
@@ -319,7 +331,6 @@ impl Server {
         if !self.allowed(&user.email) {
             return Err(self.error(StatusCode::FORBIDDEN, "user_not_allowed"));
         }
-        self.seen(&machine);
         Ok(machine)
     }
     /// Record the machine's last-seen time off the request path, only when the stored one is
@@ -410,7 +421,7 @@ impl Server {
     }
     async fn read_usage(
         &self,
-        machine: &Machine,
+        machine: &loans::Caller,
         id: &str,
         cached: bool,
         deadline: tokio::time::Instant,
@@ -472,7 +483,7 @@ fn body<T>(server: &Server, body: Body<T>) -> Result<T, HttpError> {
 }
 
 async fn me(State(server): Shared, headers: HeaderMap) -> Result<Response, HttpError> {
-    let machine = server.authorize(&headers).await?;
+    let machine = server.account_caller(&headers, None).await?;
     Ok(private(json!({"id": machine.user, "machine": machine.id})))
 }
 async fn machines(State(server): Shared, headers: HeaderMap) -> Result<Response, HttpError> {
@@ -525,12 +536,12 @@ async fn revoke_machine(
 }
 
 async fn accounts(State(server): Shared, headers: HeaderMap) -> Result<Response, HttpError> {
-    let machine = server.authorize(&headers).await?;
-    let accounts = server
-        .engine
-        .accounts(&machine.user)
-        .await
-        .map_err(|e| server.engine_error(&e, "registry_unavailable"))?;
+    let machine = server.account_caller(&headers, None).await?;
+    let accounts = match machine.account {
+        Some(row) => server.engine.account_summary(row).map(|a| vec![a]),
+        None => server.engine.accounts(&machine.user).await,
+    }
+    .map_err(|e| server.engine_error(&e, "registry_unavailable"))?;
     Ok(private(accounts))
 }
 
@@ -715,8 +726,13 @@ async fn token(
     headers: HeaderMap,
     input: Body<Token>,
 ) -> Result<Response, HttpError> {
-    let machine = server.authorize(&headers).await?;
+    // Authenticate before reporting malformed input, including requests without a token.
+    let requested = input.as_ref().ok().map(|value| value.account_id.as_str());
+    let machine = server.account_caller(&headers, requested).await?;
     let input = body(&server, input)?;
+    if machine.account.is_some() && input.previous_revision.is_some() {
+        return Err(server.error(StatusCode::FORBIDDEN, "loan_cannot_force_refresh"));
+    }
     let engine = server.engine.clone();
     let (user, machine_id) = (machine.user.clone(), machine.id.clone());
     let account = input.account_id.clone();
@@ -738,7 +754,9 @@ async fn token(
         .await?
         .map_err(|e| server.engine_error(&e, "account_unavailable_or_login_required"))?;
     // A machine revoked while the refresh ran gets nothing.
-    let authorized = server.authorize(&headers).await;
+    let authorized = server
+        .account_caller(&headers, Some(&input.account_id))
+        .await;
     server
         .audit(&audit::Event {
             operation: "issue",
@@ -868,7 +886,9 @@ async fn usage(
     Query(input): Query<UsageQuery>,
 ) -> Result<Response, HttpError> {
     let deadline = tokio::time::Instant::now() + engine::USAGE_BUDGET;
-    let machine = server.authorize(&headers).await?;
+    let machine = server
+        .account_caller(&headers, Some(&input.account_id))
+        .await?;
     let account = input.account_id.clone();
     let result = server
         .read_usage(&machine, &input.account_id, input.cached, deadline)
@@ -877,7 +897,9 @@ async fn usage(
     if let Some(reason) = result.failure {
         server.record_failure_for(StatusCode::SERVICE_UNAVAILABLE, reason, Some(&account));
     }
-    server.authorize(&headers).await?;
+    server
+        .account_caller(&headers, Some(&input.account_id))
+        .await?;
     Ok(private(json!({
         "data": result.data,
         "observed_at": result.observed_at,
@@ -991,6 +1013,8 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/v1/me", get(me))
         .route("/v1/devices", get(machines))
         .route("/v1/devices/revoke", post(revoke_machine))
+        .route("/v2/anthropic/loans", get(loans::list).post(loans::lend))
+        .route("/v2/anthropic/loans/end", post(loans::end))
         .route("/v2/anthropic/accounts", get(accounts))
         .route("/v2/anthropic/resets", get(resets))
         .route("/v2/anthropic/resets/redeem", post(redeem_reset))

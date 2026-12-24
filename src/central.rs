@@ -49,6 +49,8 @@ mod build_snapshot;
 mod crons;
 #[path = "central_failover.rs"]
 mod failover;
+#[path = "central_loans.rs"]
+pub mod loans;
 #[path = "central_migration.rs"]
 mod migration;
 #[path = "central_qualify.rs"]
@@ -1182,6 +1184,9 @@ pub enum Command {
         #[arg(long)]
         no_browser: bool,
     },
+    /// Manage temporary access to one account for your own machines or jobs
+    #[command(subcommand)]
+    Loans(loans::Command),
     /// List accounts belonging to the enrolled company user
     Accounts {
         /// Print the raw JSON instead of a table
@@ -1374,6 +1379,7 @@ pub fn dispatch(command: Command) -> Result<()> {
             no_browser,
         } => connect(&paths, &server, &name, no_browser),
         Command::Disconnect => disconnect(&paths),
+        Command::Loans(command) => loans::execute(&paths, command),
         Command::Status {
             alias,
             cached,

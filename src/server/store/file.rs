@@ -618,6 +618,24 @@ impl FileStore {
             })
         }))
     }
+    pub fn active_enrollments(
+        &self,
+        kind: &str,
+        owner: &str,
+        now: i64,
+    ) -> Result<Vec<(String, EnrollmentRow)>> {
+        let prefix = slot(kind, "");
+        Ok(self.read(|t| {
+            t.enrollment
+                .iter()
+                .filter_map(|(name, row)| {
+                    let key = name.strip_prefix(&prefix)?;
+                    (row.lookup.as_deref() == Some(owner) && !row.consumed && row.expires_at > now)
+                        .then(|| (key.to_owned(), row.clone()))
+                })
+                .collect()
+        }))
+    }
     pub fn enrollment(&self, kind: &str, key: &str, now: i64) -> Result<Option<EnrollmentRow>> {
         Ok(self.read(|t| {
             t.enrollment

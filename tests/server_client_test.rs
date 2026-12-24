@@ -831,3 +831,196 @@ fn a_machine_lists_refreshes_removes_and_revokes_through_the_server() {
             .success()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn personal_loan_cli_runs_one_job_without_replacing_or_falling_back_to_the_machine() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let key = root.path().join("key");
+    app::setup(&state, &key).unwrap();
+    let server = start(&state, &key);
+    let (_, machine) = server.register("owner");
+    let home = root.path().join("owner");
+    connect(&home, &server.origin, &machine);
+    let connection = home.join(".claudectl/server/connection.json");
+    let saved = std::fs::read(&connection).unwrap();
+    let user: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    server
+        .runtime
+        .block_on(server.server.engine().admit(
+            user["user_id"].as_str().unwrap(),
+            "reviewer@example.com",
+            "login",
+            claudectl::server::engine::Grant {
+                access_token: "synthetic-seed".into(),
+                refresh_token: "synthetic-seed-refresh".into(),
+                expires_at: server.seed_expires_at,
+                scopes: vec!["user:inference".into(), "user:profile".into()],
+            },
+            None,
+        ))
+        .unwrap();
+
+    let path = root.path().join("job token");
+    let lend = || {
+        claudectl(
+            &home,
+            &[
+                "loans",
+                "lend",
+                "reviewer",
+                "--for",
+                "30m",
+                "--out",
+                path.to_str().unwrap(),
+            ],
+        )
+    };
+    for invalid in ["0", "25h", "40000000000000000000m"] {
+        assert!(
+            !claudectl(&home, &["loans", "lend", "reviewer", "--for", invalid])
+                .status
+                .success()
+        );
+    }
+    let issued = lend();
+    let receipt = ok(&issued);
+    assert!(receipt.contains("CLAUDECTL_LOAN_FILE='"));
+    assert!(receipt.contains("claudectl run reviewer@example.com"));
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let secret = std::fs::read_to_string(&path).unwrap();
+    assert!(!lend().status.success());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), secret);
+    let list = || ok(&claudectl(&home, &["server", "loans", "list", "--json"]));
+    let listed = list();
+    let rows: serde_json::Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    let id = rows[0]["id"].as_str().unwrap();
+    assert!(receipt.contains(id));
+    for output in [
+        &receipt[..],
+        &listed[..],
+        &String::from_utf8_lossy(&issued.stderr),
+    ] {
+        for sensitive in [secret.trim(), &machine, "synthetic-seed"] {
+            assert!(!output.contains(sensitive), "secret in loan output");
+        }
+    }
+
+    let job = root.path().join("job");
+    let configure = |dir: &Path, loan: &Path| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_claudectl"));
+        cmd.env_clear()
+            .env("HOME", dir)
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("CLAUDECTL_ALLOW_INSECURE_LOOPBACK", "1")
+            .env("CLAUDECTL_SERVER_URL", &server.origin)
+            .env("CLAUDECTL_LOAN_FILE", loan);
+        cmd
+    };
+    let status = || {
+        configure(&job, &path)
+            .args(["status", "--json"])
+            .output()
+            .unwrap()
+    };
+    let text = ok(&status());
+    assert!(text.contains("reviewer@example.com"));
+    assert!(!text.contains(secret.trim()));
+    let binary = job.join("claude");
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+test "$CLAUDE_CODE_OAUTH_TOKEN" = synthetic-seed || exit 7
+test -z "$CLAUDECTL_SERVICE_TOKEN" || exit 8
+echo job-completed
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let qualified = job.join(".claudectl/server/qualified-host-config-builds.json");
+    std::fs::create_dir_all(qualified.parent().unwrap()).unwrap();
+    std::fs::write(
+        &qualified,
+        json!([{
+            "sha256":claudectl::exec::sha256_file(&binary).unwrap(),
+            "platform":std::env::consts::OS,"qualified_at":"test","check":"supervised_host_config"
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&qualified, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let run = || {
+        configure(&job, &path)
+            .args(["run", "reviewer", "--claude"])
+            .arg(&binary)
+            .args(["--", "-p", "synthetic prompt"])
+            .output()
+            .unwrap()
+    };
+    assert!(ok(&run()).contains("job-completed"));
+    assert!(!job.join(".claudectl/server/machine.json").exists());
+    assert_eq!(server.refreshes.load(Ordering::SeqCst), 0);
+
+    let linked = root.path().join("symlink");
+    symlink(&path, &linked).unwrap();
+    let mut conflict = configure(&home, &path);
+    conflict.env("CLAUDECTL_SERVICE_TOKEN", &machine);
+    for mut cmd in [
+        configure(&home, &linked),
+        configure(&home, &root.path().join("missing")),
+        conflict,
+    ] {
+        assert!(
+            !cmd.args(["server", "accounts"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!status().status.success());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    ok(&claudectl(&home, &["loans", "end", id]));
+    assert_eq!(list().trim(), "[]");
+    assert!(!run().status.success());
+    let expired = configure(&home, &path)
+        .args(["server", "accounts"])
+        .output()
+        .unwrap();
+    assert!(!expired.status.success());
+    assert!(expired.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&expired.stderr).contains(secret.trim()));
+    assert_eq!(std::fs::read(&connection).unwrap(), saved);
+    assert!(ok(&claudectl(&home, &["server", "accounts"])).contains("reviewer@example.com"));
+
+    let receipt = ok(&claudectl(&home, &["loans", "lend", "reviewer"]));
+    let loans: serde_json::Value = serde_json::from_str(&list()).unwrap();
+    let id = loans[0]["id"].as_str().unwrap();
+    let default = home
+        .join(".claudectl/server/loans")
+        .join(format!("{id}.token"));
+    assert!(receipt.contains(default.to_str().unwrap()));
+    assert_eq!(
+        std::fs::metadata(&default).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(
+        configure(&job, &default)
+            .args(["server", "accounts"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    ok(&claudectl(&home, &["loans", "end", id]));
+    let missing = claudectl(&home, &["loans", "end", id]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no active loan"));
+}

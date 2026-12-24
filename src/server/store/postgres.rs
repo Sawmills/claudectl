@@ -1056,6 +1056,34 @@ impl PostgresStore {
                 )
             }))
     }
+    pub async fn active_enrollments(
+        &self,
+        kind: &str,
+        owner: &str,
+        now: i64,
+    ) -> Result<Vec<(String, EnrollmentRow)>> {
+        let client = self.pool.get().await?;
+        Ok(client
+            .query(
+                "SELECT key, sealed, expires_at FROM enrollment
+             WHERE kind = $1 AND lookup = $2 AND consumed_at IS NULL AND expires_at > $3",
+                &[&kind, &owner, &now],
+            )
+            .await?
+            .into_iter()
+            .map(|row| {
+                (
+                    row.get(0),
+                    EnrollmentRow {
+                        lookup: Some(owner.to_owned()),
+                        sealed: row.get(1),
+                        expires_at: row.get(2),
+                        consumed: false,
+                    },
+                )
+            })
+            .collect())
+    }
     pub async fn enrollment(
         &self,
         kind: &str,

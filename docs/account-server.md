@@ -28,6 +28,56 @@ claudectl server disconnect
 `accounts`, `status` and `devices` print tables; add `--json` for the raw JSON.
 `claudectl status` (without `server`) shows local and server accounts in one table.
 
+### Personal loans
+
+Use a loan when one of your own jobs or machines needs temporary access to a single
+server account. Run these commands from an enrolled machine. `claudectl server loans`
+accepts the same subcommands.
+
+```sh
+claudectl loans lend work --for 2h
+claudectl loans list
+claudectl loans list --json
+claudectl loans end LOAN_ID
+```
+
+`lend` accepts an alias, email name or unique prefix. The default is one hour.
+`--for` accepts seconds, minutes or hours from `1s` through `24h`. Each loan gets its
+own ID and a new mode-0600 file at `~/.claudectl/server/loans/<id>.token`.
+Use `--out PATH` to choose a new file in an existing private directory. An existing
+file or symlink is never overwritten. The command prints the ID, expiry and a
+copyable run command. Only the file contains the credential.
+
+For another machine you control, deliver the file through your secret store and set
+its permissions to 0600. Use the HTTPS origin printed by `lend` and the path on that
+machine. Anyone who can read the file can use the loan. Keep it outside source control
+and logs.
+
+```sh
+CLAUDECTL_SERVER_URL=https://accounts.example.com \
+CLAUDECTL_LOAN_FILE="$HOME/.secrets/work.token" \
+  claudectl run work -- --print 'Review my changes.'
+```
+
+With both variables set, `claudectl status` and `claudectl server accounts` show only
+the selected account. The job needs no saved connection. A missing, invalid, expired
+or revoked credential fails closed. Unset `CLAUDECTL_SERVICE_TOKEN` first. The usual
+service checks require fresh included capacity with extra usage off. The job can
+read usage and obtain access tokens, including after natural token expiry. It cannot
+force a refresh, manage devices or accounts, redeem resets or issue more loans.
+Use a separate job environment if your home directory also holds other credentials.
+
+Only your enrolled machines can list or end your loans. A loan has no recipient
+field. Keep it private to your own work. The server checks the issuing machine,
+owner, allow list, expiry and original account on every request. Revoking that
+machine or deleting the account invalidates the loan. Recreating the same alias
+does not restore it. Ending one loan leaves your other loans and owner sessions intact.
+
+**Expiry and revocation stop new token issuance.** They cannot recall an already
+issued Claude access token or terminate a running job. Stop the job separately for an
+immediate cutoff. Discard the credential file when finished. If a creation response
+was lost, use `claudectl loans list` to find and end the outstanding loan.
+
 ### Shared credential for unattended jobs
 
 An administrator can issue one shared machine credential for an existing enabled

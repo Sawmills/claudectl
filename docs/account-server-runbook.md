@@ -1,7 +1,8 @@
 # claudectl account server: staging runbook
 
 Scope: Amir's own Claude subscription accounts only (SAW-12454). No other company user is
-on the allow list, and no account is shared or loaned.
+on the allow list. [Personal loans](account-server.md#personal-loans) are restricted to
+the owner's own jobs and machines. No account is shared between people.
 
 See the [account server guide](account-server.md) for commands, session behavior,
 and migration.
@@ -182,6 +183,12 @@ kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server revoke
 kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server audit --key-file /keys/vault-key
 ```
 
+- **Personal loans.** Upgrade every server replica and the CLI before issuing loans.
+  The existing enrollment store holds encrypted sessions under a separate kind. No schema
+  migration is needed. Older replicas reject loan tokens. `loan_create` and `loan_end`
+  audit events identify the issuing or ending machine and loan ID. Token issue events use
+  `loan-<id>` as the machine. From an enrolled machine, use `claudectl loans list` and
+  `claudectl loans end LOAN_ID` to stop further issuance.
 - **Lost machine:** `claudectl server revoke <machine-id>` from another enrolled machine, or the
   operator command above. A token already issued stays valid until it expires.
 - **Remove an account:** `claudectl server remove <alias>`. The grant is erased; work that
