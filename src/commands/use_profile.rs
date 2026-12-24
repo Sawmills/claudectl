@@ -11,6 +11,11 @@ use crate::commands::status::FetchedUsage;
 pub fn run(alias: Option<&str>) -> Result<()> {
     let paths = config::default_paths()?;
     let store = AuthStore::real(paths.clone());
+    // A qualified loan is always server-only. Never use either component as a
+    // local profile path, including when disconnected or the loan has ended.
+    if let Some(name) = alias.filter(|name| name.contains('/')) {
+        return point_server_account(name);
+    }
     let alias = alias.map(profile::validate_alias).transpose()?;
     let local = profile::list_profiles_from(&paths)?;
     let is_local = |alias: &str| {

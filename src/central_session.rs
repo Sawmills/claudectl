@@ -124,9 +124,7 @@ pub(super) fn report_native_status(event: &Value) {
 impl Session {
     pub fn new(paths: &Paths, account: &Account, access: Access) -> Result<Self> {
         validate(account, &access)?;
-        if account.account_id.len() != 64
-            || !account.account_id.bytes().all(|c| c.is_ascii_hexdigit())
-        {
+        if !super::loans::valid_account_id(&account.account_id) {
             bail!("invalid server account identifier");
         }
         let sessions = root(paths).join("sessions");

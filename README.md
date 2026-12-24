@@ -187,17 +187,19 @@ claudectl reset work                 # Redeem the selected eligible offer after 
 
 A reset requires fresh usage data and a usable offer (an exhausted window including Opus, Sonnet, or Fable weekly limits, or an explicit provider anytime grant). The selector prefers offers that clear an exhausted window over earlier-expiring anytime grants, then chooses the offer closest to expiry; run `--dry-run` first to inspect the exact selected offer. Server accounts redeem through the server's audited, idempotent Apply path; `reset` never runs automatically during session recovery. See [Usage & Capacity Reference](docs/cli-reference.md#check-usage-and-capacity).
 
-### Give Your Own Job Temporary Access to One Account
+### Use One Claude Account Across Your Logins and Jobs
 
 ```sh
+claudectl loans lend work --to alternate@example.com
 claudectl loans lend work --for 2h
 claudectl loans list
 claudectl loans end LOAN_ID
 ```
 
-`lend` saves a private credential file and prints a command for your own machine or job.
-The loan covers one account. Ending it stops new tokens. Claude tokens already issued
-remain valid until they expire. See [Personal loans](docs/account-server.md#personal-loans).
+Loans have **no expiry by default**. With `--to`, your other enrolled login can run
+the name printed by `lend` directly. Omit `--to` to save a private credential file
+for a job. Repeat for more logins or accounts. Either login can end a loan.
+Already issued Claude tokens keep their own expiry. See [Personal loans](docs/account-server.md#personal-loans).
 
 ### Manage Accounts, Machines, and Migrations
 

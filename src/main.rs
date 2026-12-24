@@ -77,7 +77,7 @@ enum Commands {
         #[arg(long)]
         yes: bool,
     },
-    /// Manage temporary access to one account for your own machines or jobs
+    /// Manage access to Claude accounts across your logins and jobs
     #[command(subcommand)]
     Loans(claudectl::central::loans::Command),
     /// Use Claude accounts held by a company account server

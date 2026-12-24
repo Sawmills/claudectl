@@ -480,6 +480,15 @@ impl FileStore {
     pub fn user(&self, id: &str) -> Result<Option<User>> {
         Ok(self.read(|t| t.users.iter().find(|u| u.id == id).cloned()))
     }
+    pub fn users_by_email(&self, email: &str) -> Result<Vec<User>> {
+        Ok(self.read(|t| {
+            t.users
+                .iter()
+                .filter(|u| u.email.eq_ignore_ascii_case(email))
+                .cloned()
+                .collect()
+        }))
+    }
     pub fn record_user(&self, id: &str, email: &str) -> Result<bool> {
         self.transact(|t| {
             if let Some(user) = t.users.iter_mut().find(|u| u.id == id) {
@@ -618,19 +627,23 @@ impl FileStore {
             })
         }))
     }
-    pub fn active_enrollments(
+    pub fn active_loans(
         &self,
         kind: &str,
-        owner: &str,
+        user: &str,
+        incoming_only: bool,
         now: i64,
     ) -> Result<Vec<(String, EnrollmentRow)>> {
         let prefix = slot(kind, "");
+        let recipient = format!("{user}:");
         Ok(self.read(|t| {
             t.enrollment
                 .iter()
                 .filter_map(|(name, row)| {
                     let key = name.strip_prefix(&prefix)?;
-                    (row.lookup.as_deref() == Some(owner) && !row.consumed && row.expires_at > now)
+                    let involved = key.starts_with(&recipient)
+                        || (!incoming_only && row.lookup.as_deref() == Some(user));
+                    (involved && !row.consumed && row.expires_at > now)
                         .then(|| (key.to_owned(), row.clone()))
                 })
                 .collect()

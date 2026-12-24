@@ -307,29 +307,44 @@ impl Server {
     async fn authorize(&self, headers: &HeaderMap) -> Result<Machine, HttpError> {
         let bearer = self.bearer(headers)?;
         let machine = self
-            .authorized_machine(&vault::digest(bearer.as_bytes()))
-            .await?;
+            .check_machine(&vault::digest(bearer.as_bytes()))
+            .await
+            .map_err(|e| self.error(e.status, e.reason))?;
         self.seen(&machine);
         Ok(machine)
     }
-    async fn authorized_machine(&self, token_hash: &str) -> Result<Machine, HttpError> {
-        let unavailable = |_| self.error(StatusCode::SERVICE_UNAVAILABLE, "registry_unavailable");
+    /// A revoked issuer is an expected omission during a catalog read. The caller
+    /// records a failure only when this check actually refuses the request.
+    async fn check_machine(&self, token_hash: &str) -> Result<Machine, HttpError> {
+        let unavailable = |_| HttpError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            reason: "registry_unavailable",
+        };
         let machine = self
             .store()
             .machine_by_token(token_hash)
             .await
             .map_err(unavailable)?
             .filter(|m| !m.revoked)
-            .ok_or_else(|| self.error(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+            .ok_or(HttpError {
+                status: StatusCode::UNAUTHORIZED,
+                reason: "unauthorized",
+            })?;
         let user = self
             .store()
             .user(&machine.user)
             .await
             .map_err(unavailable)?
             .filter(|u| u.enabled)
-            .ok_or_else(|| self.error(StatusCode::FORBIDDEN, "user_disabled"))?;
+            .ok_or(HttpError {
+                status: StatusCode::FORBIDDEN,
+                reason: "user_disabled",
+            })?;
         if !self.allowed(&user.email) {
-            return Err(self.error(StatusCode::FORBIDDEN, "user_not_allowed"));
+            return Err(HttpError {
+                status: StatusCode::FORBIDDEN,
+                reason: "user_not_allowed",
+            });
         }
         Ok(machine)
     }
@@ -537,11 +552,15 @@ async fn revoke_machine(
 
 async fn accounts(State(server): Shared, headers: HeaderMap) -> Result<Response, HttpError> {
     let machine = server.account_caller(&headers, None).await?;
-    let accounts = match machine.account {
+    let include_loans = machine.account.is_none() && machine.id != "shared-service-account";
+    let mut accounts = match machine.account {
         Some(row) => server.engine.account_summary(row).map(|a| vec![a]),
         None => server.engine.accounts(&machine.user).await,
     }
     .map_err(|e| server.engine_error(&e, "registry_unavailable"))?;
+    if include_loans {
+        accounts.extend(server.borrowed_accounts(&machine.user).await?);
+    }
     Ok(private(accounts))
 }
 
@@ -735,8 +754,8 @@ async fn token(
     }
     let engine = server.engine.clone();
     let (user, machine_id) = (machine.user.clone(), machine.id.clone());
-    let account = input.account_id.clone();
-    let access = server
+    let account = machine.source_id(&input.account_id).to_owned();
+    let mut access = server
         .run(async move {
             if input.observe {
                 engine.observe_for(&user, &machine_id, &account).await
@@ -761,19 +780,23 @@ async fn token(
         .audit(&audit::Event {
             operation: "issue",
             machine: &machine.id,
-            account: &input.account_id,
+            account: machine.source_id(&input.account_id),
             result: if authorized.is_ok() {
                 "ok"
             } else {
                 "refused_revoked"
             },
             rotated: None,
-            target: None,
+            target: crate::central::loans::borrowed_id(&input.account_id),
             reason: None,
             actor: None,
         })
         .await?;
     authorized?;
+    if let Some(recipient) = machine.borrowed_by {
+        access.user_id = recipient;
+        access.account_id = input.account_id;
+    }
     Ok(private(access))
 }
 
@@ -889,13 +912,13 @@ async fn usage(
     let machine = server
         .account_caller(&headers, Some(&input.account_id))
         .await?;
-    let account = input.account_id.clone();
+    let account = machine.source_id(&input.account_id);
     let result = server
-        .read_usage(&machine, &input.account_id, input.cached, deadline)
+        .read_usage(&machine, account, input.cached, deadline)
         .await?
         .map_err(|e| server.engine_error(&e, "usage_unavailable"))?;
     if let Some(reason) = result.failure {
-        server.record_failure_for(StatusCode::SERVICE_UNAVAILABLE, reason, Some(&account));
+        server.record_failure_for(StatusCode::SERVICE_UNAVAILABLE, reason, Some(account));
     }
     server
         .account_caller(&headers, Some(&input.account_id))

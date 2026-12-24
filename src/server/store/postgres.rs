@@ -917,6 +917,22 @@ impl PostgresStore {
                 enabled: r.get(2),
             }))
     }
+    pub async fn users_by_email(&self, email: &str) -> Result<Vec<User>> {
+        let client = self.pool.get().await?;
+        Ok(client
+            .query(
+                "SELECT id, email, enabled FROM users WHERE lower(email) = lower($1)",
+                &[&email],
+            )
+            .await?
+            .iter()
+            .map(|r| User {
+                id: r.get(0),
+                email: r.get(1),
+                enabled: r.get(2),
+            })
+            .collect())
+    }
     pub async fn record_user(&self, id: &str, email: &str) -> Result<bool> {
         let client = self.pool.get().await?;
         Ok(client
@@ -1056,18 +1072,22 @@ impl PostgresStore {
                 )
             }))
     }
-    pub async fn active_enrollments(
+    pub async fn active_loans(
         &self,
         kind: &str,
-        owner: &str,
+        user: &str,
+        incoming_only: bool,
         now: i64,
     ) -> Result<Vec<(String, EnrollmentRow)>> {
         let client = self.pool.get().await?;
+        let recipient = format!("{user}:");
+        let owner = (!incoming_only).then_some(user);
         Ok(client
             .query(
-                "SELECT key, sealed, expires_at FROM enrollment
-             WHERE kind = $1 AND lookup = $2 AND consumed_at IS NULL AND expires_at > $3",
-                &[&kind, &owner, &now],
+                "SELECT key, lookup, sealed, expires_at FROM enrollment
+                 WHERE kind = $1 AND (lookup = $2 OR starts_with(key, $3))
+                   AND consumed_at IS NULL AND expires_at > $4",
+                &[&kind, &owner, &recipient, &now],
             )
             .await?
             .into_iter()
@@ -1075,9 +1095,9 @@ impl PostgresStore {
                 (
                     row.get(0),
                     EnrollmentRow {
-                        lookup: Some(owner.to_owned()),
-                        sealed: row.get(1),
-                        expires_at: row.get(2),
+                        lookup: row.get(1),
+                        sealed: row.get(2),
+                        expires_at: row.get(3),
                         consumed: false,
                     },
                 )

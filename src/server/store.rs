@@ -194,7 +194,8 @@ pub struct MachineSummary {
 /// A machine's last-seen time is written at most this often (ms).
 pub const SEEN_EVERY_MS: i64 = 300_000;
 
-/// One-time enrollment state: a device code, an SSO login, or an approval.
+/// Encrypted enrollment state or a revocable loan. For a loan with no expiry
+/// the non-null storage deadline is i64::MAX. The sealed payload keeps None.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EnrollmentRow {
     pub lookup: Option<String>,
@@ -356,6 +357,10 @@ impl Store {
     pub async fn user(&self, id: &str) -> Result<Option<User>> {
         dispatch!(self, user(id))
     }
+    /// An email can match more than one subject (e.g. SSO and manual enrollment).
+    pub async fn users_by_email(&self, email: &str) -> Result<Vec<User>> {
+        dispatch!(self, users_by_email(email))
+    }
     /// Add or update a user; returns false for a disabled user and changes nothing.
     pub async fn record_user(&self, id: &str, email: &str) -> Result<bool> {
         dispatch!(self, record_user(id, email))
@@ -403,14 +408,17 @@ impl Store {
     ) -> Result<Option<(String, EnrollmentRow)>> {
         dispatch!(self, find_enrollment(kind, lookup, now))
     }
-    /// All active sessions of this kind for one owner. Do not scan other owners' payloads.
-    pub async fn active_enrollments(
+    /// A single row serves both participants. Its lookup is the lender ID.
+    /// A named grant has a recipient-prefixed key, a private file has a token digest.
+    /// Filter in the store before reading any sealed payloads.
+    pub async fn active_loans(
         &self,
         kind: &str,
-        owner: &str,
+        user: &str,
+        incoming_only: bool,
         now: i64,
     ) -> Result<Vec<(String, EnrollmentRow)>> {
-        dispatch!(self, active_enrollments(kind, owner, now))
+        dispatch!(self, active_loans(kind, user, incoming_only, now))
     }
     pub async fn enrollment(
         &self,
