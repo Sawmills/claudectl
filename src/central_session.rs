@@ -987,13 +987,14 @@ impl Monitor {
         super::crons::log_notice(&self.paths.home, &self.directory, &report)
     }
     fn watch(mut self, stopped: std::sync::mpsc::Receiver<()>) -> Outcome {
-        self.watch_with(stopped, super::renew::timing(), |_| {})
+        self.watch_with(stopped, super::renew::timing(), |_| {}, |_| Instant::now())
     }
     fn watch_with(
         &mut self,
         stopped: std::sync::mpsc::Receiver<()>,
         timing: super::renew::Timing,
         init_gate: impl FnOnce(&mut super::restart_gate::Gate),
+        admission_time: impl Fn(super::restart_gate::Cause) -> Instant,
     ) -> Outcome {
         use super::renew;
         struct StopChild(u32);
@@ -1181,7 +1182,12 @@ impl Monitor {
                 super::restart_gate::Cause::Renewal
             };
             gate.request_at(cause, Instant::now(), self.held_expires_at);
-            let mut admitted = gate.check(&activity.idle, cause, self.held_expires_at);
+            let mut admitted = gate.check_at(
+                &activity.idle,
+                cause,
+                self.held_expires_at,
+                admission_time(cause),
+            );
             if !pending.login_lost() {
                 gate.confirm_login_loss(false);
             }
@@ -1241,7 +1247,12 @@ impl Monitor {
             let near_expiry = !token_dead
                 && self.held_expires_at.saturating_sub(now()) <= renew::EXPIRY_MARGIN_MS;
             if failover_pending && near_expiry {
-                admitted = gate.check(&activity.idle, cause, self.held_expires_at);
+                admitted = gate.check_at(
+                    &activity.idle,
+                    cause,
+                    self.held_expires_at,
+                    admission_time(cause),
+                );
             }
             let renewal_open = near_expiry && admitted;
             // Observing an unexpired grant cannot rotate it. Read before workload
@@ -1393,6 +1404,11 @@ impl Monitor {
                 continue;
             }
             let admitted = gate.check(inputs.idle, cause, self.held_expires_at);
+            // A read started before quiet opened cannot authorize ordinary renewal.
+            // With renewal_was_open still false, the next tick rechecks the grant.
+            if !renewal_open && !renew::held_token_dead(&inputs) {
+                continue;
+            }
             let restart = renew::replacement_ready(&inputs)
                 && (gate.forced(cause).is_some()
                     || renew::decide(&inputs) == renew::Decision::Restart);
@@ -3880,21 +3896,27 @@ if os.read(int(sys.argv[3]), 1) == b"G":
     #[cfg(all(unix, feature = "server"))]
     #[test]
     fn renewal_reobserves_once_when_quiet_opens_inside_the_poll_interval() {
-        use super::super::{renew, restart_gate::Cause};
+        use super::super::{
+            renew,
+            restart_gate::{Cause, Gate},
+        };
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let test = "renewal_reobserves_once_when_quiet_opens_inside_the_poll_interval";
         if rerun_in_loopback_child(test) {
             return;
         }
-        for (fallback, revision, extra_ms, should_restart) in [
-            (true, "old", 0, false),
-            (true, "fresh", 28_800_000, true),
-            (false, "old", 0, false),
-            (false, "short", -1, false),
-            (false, "wrong-scope", 28_800_000, false),
-            (false, "fresh", 28_800_000, true),
+        for (fallback, first, revision, extra_ms, should_restart) in [
+            (true, "cached", "old", 0, false),
+            (true, "cached", "fresh", 28_800_000, true),
+            (false, "cached", "old", 0, false),
+            (false, "cached", "fresh", 28_800_000, true),
+            (false, "old", "old", 0, false),
+            (false, "old", "short", -1, false),
+            (false, "old", "wrong-scope", 28_800_000, false),
+            (false, "old", "fresh", 28_800_000, true),
         ] {
+            let case = format!("fallback={fallback}, {first} to {revision}");
             let (_home, child, mut monitor, mut activity) = admission_fixture();
             if fallback {
                 let path = monitor.directory.join("events");
@@ -3916,8 +3938,7 @@ if os.read(int(sys.argv[3]), 1) == b"G":
                 assert_eq!(observation["observe"], true);
                 assert!(observation.get("previous_revision").is_none());
                 let (revision, life) = match reads.fetch_add(1, Ordering::SeqCst) {
-                    0 if fallback => ("cached", 28_800_000),
-                    0 => ("old", 0),
+                    0 => (first, if first == "cached" { 28_800_000 } else { 0 }),
                     _ => (revision, extra_ms),
                 };
                 Some(json!({
@@ -3932,27 +3953,52 @@ if os.read(int(sys.argv[3]), 1) == b"G":
                 let mut timing = renew::timing();
                 timing.tick_ms = 50;
                 let (stop, stopped) = std::sync::mpsc::channel();
+                let start = Instant::now() - Duration::from_secs(600);
+                let seed_quiet = |gate: &mut Gate| {
+                    assert!(!gate.check_at(&activity.idle, Cause::Renewal, expiry, start));
+                };
+                let later_polls = AtomicUsize::new(0);
+                let admission_time = |cause| {
+                    // Failover can already be eligible. Keep ordinary renewal closed
+                    // until the first request reaches the server.
+                    if cause == Cause::Renewal {
+                        let reads = count.load(Ordering::SeqCst);
+                        if reads == 0 {
+                            return start + Duration::from_secs(599);
+                        }
+                        if reads >= 2 {
+                            later_polls.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    Instant::now()
+                };
                 let outcome = std::thread::scope(|scope| {
                     let watcher = scope.spawn(move || {
-                        monitor.watch_with(stopped, timing, |gate| {
-                            let start = Instant::now() - Duration::from_secs(599);
-                            assert!(!gate.check_at(&activity.idle, Cause::Renewal, expiry, start));
-                        })
+                        monitor.watch_with(stopped, timing, seed_quiet, admission_time)
                     });
                     let deadline = Instant::now() + Duration::from_secs(5);
+                    // Reaching the second subsequent poll proves a full poll
+                    // completed after the admission read without another request.
                     while Instant::now() < deadline && !exec::has_exited(child.0.id()) {
-                        if count.load(Ordering::SeqCst) >= 2 && !should_restart {
-                            std::thread::sleep(Duration::from_millis(200));
+                        if !should_restart && later_polls.load(Ordering::SeqCst) >= 2 {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     let exited = exec::has_exited(child.0.id());
                     stop.send(()).unwrap();
-                    assert_eq!(exited, should_restart, "fallback={fallback}, {revision}");
+                    assert_eq!(exited, should_restart, "{case}");
+                    assert!(
+                        should_restart || later_polls.load(Ordering::SeqCst) >= 2,
+                        "no follow-up poll for {case}"
+                    );
                     watcher.join().unwrap()
                 });
-                assert_eq!(count.load(Ordering::SeqCst), 2, "one read on admission");
+                assert_eq!(
+                    count.load(Ordering::SeqCst),
+                    2,
+                    "one read on admission for {case}"
+                );
                 assert_eq!(outcome.restart.is_some(), should_restart);
                 if let Some(restart) = outcome.restart {
                     assert_eq!(restart.cause, Cause::Renewal);
