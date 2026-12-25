@@ -4,9 +4,7 @@
 use super::*;
 use crate::central::loans::{PREFIX, Summary, borrowed_id, deadline};
 use crate::server::fs::validate_alias;
-use store::{EnrollmentRow, StoredAccount, User};
-
-const KIND: &str = "personal_loan";
+use store::{EnrollmentRow, LoanEnd, PERSONAL_LOAN as KIND, StoredAccount, User};
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -23,7 +21,7 @@ struct Loan {
     issuer_hash: String,
     incarnation: String,
     key: String,
-    // A recipient can discover a loan without a secret. Publish only after audit.
+    // Older servers staged named grants before audit. Never expose a staged row.
     #[serde(default)]
     pending: bool,
 }
@@ -353,14 +351,14 @@ impl Server {
         })
     }
 
-    async fn loan_audit(
+    fn loan_audit(
         &self,
         operation: &'static str,
         machine: &str,
         loan: &Summary,
         actor: Option<&str>,
-    ) -> Result<(), HttpError> {
-        self.audit(&audit::Event {
+    ) -> Result<(Value, Vec<u8>), HttpError> {
+        let line = audit::line(&audit::Event {
             operation,
             machine,
             account: &loan.account_id,
@@ -370,7 +368,11 @@ impl Server {
             reason: None,
             actor,
         })
-        .await
+        .map_err(|_| self.error(StatusCode::SERVICE_UNAVAILABLE, "audit_unavailable"))?;
+        let sealed = self
+            .seal(&line)
+            .map_err(|_| self.error(StatusCode::SERVICE_UNAVAILABLE, "audit_unavailable"))?;
+        Ok((line, sealed))
     }
 }
 
@@ -479,13 +481,13 @@ impl Server {
             let token = format!("{PREFIX}{}", vault::secret());
             (vault::digest(token.as_bytes()), Some(token))
         };
-        let mut loan = Loan {
+        let loan = Loan {
             summary,
             user: owner.user.clone(),
             issuer_hash: owner.token_hash.clone(),
             incarnation: account.incarnation,
             key: key.clone(),
-            pending: token.is_none(),
+            pending: false,
         };
         let row = EnrollmentRow {
             lookup: Some(owner.user.clone()),
@@ -493,39 +495,20 @@ impl Server {
             expires_at: loan.expires_at(),
             consumed: false,
         };
+        let actor = browser.map(|(_, b)| format!("dashboard:{}", b.email));
+        let (line, audit) =
+            self.loan_audit("loan_create", &owner.id, &loan.summary, actor.as_deref())?;
+        self.source(&loan, false)
+            .await?
+            .ok_or_else(|| self.error(StatusCode::CONFLICT, "loan_account_changed"))?;
+        if let Some((headers, b)) = browser {
+            self.check_loan_session(headers, b).await?;
+        }
         self.store()
-            .put_enrollment(KIND, &key, &row)
+            .publish_loan(&key, &row, &audit)
             .await
-            .map_err(|_| self.loan_store_error())?;
-        let publish = async {
-            let actor = browser.map(|(_, b)| format!("dashboard:{}", b.email));
-            self.loan_audit("loan_create", &owner.id, &loan.summary, actor.as_deref())
-                .await?;
-            self.source(&loan, false)
-                .await?
-                .ok_or_else(|| self.error(StatusCode::CONFLICT, "loan_account_changed"))?;
-            if let Some((headers, b)) = browser {
-                self.check_loan_session(headers, b).await?;
-            }
-            if loan.pending {
-                loan.pending = false;
-                let sealed = self.seal(&loan).map_err(|_| self.loan_store_error())?;
-                if !self
-                    .store()
-                    .swap_enrollment(KIND, &key, &row.sealed, &sealed)
-                    .await
-                    .map_err(|_| self.loan_store_error())?
-                {
-                    return Err(self.loan_store_error());
-                }
-            }
-            Ok(())
-        }
-        .await;
-        if let Err(error) = publish {
-            let _ = self.store().consume_enrollment(KIND, &key, now()).await;
-            return Err(error);
-        }
+            .map_err(|e| self.engine_error(&e, "loan_store_unavailable"))?;
+        eprintln!("{}", json!({"audit": line}));
         Ok((loan.summary, token))
     }
 
@@ -552,13 +535,22 @@ impl Server {
         } else {
             None
         };
-        self.store()
-            .consume_enrollment(KIND, &loan.key, now())
+        let (line, audit) =
+            self.loan_audit("loan_end", machine, &loan.summary, actor.as_deref())?;
+        match self
+            .store()
+            .end_loan(&loan.key, now(), &audit)
             .await
-            .map_err(|_| self.loan_store_error())?
-            .ok_or_else(missing)?;
-        self.loan_audit("loan_end", machine, &loan.summary, actor.as_deref())
-            .await
+            .map_err(|e| self.engine_error(&e, "loan_store_unavailable"))?
+        {
+            LoanEnd::Inactive => return Err(missing()),
+            LoanEnd::Recorded => {}
+            LoanEnd::Recovered => {
+                self.record_failure(StatusCode::SERVICE_UNAVAILABLE, "audit_unavailable")
+            }
+        }
+        eprintln!("{}", json!({"audit": line}));
+        Ok(())
     }
 }
 

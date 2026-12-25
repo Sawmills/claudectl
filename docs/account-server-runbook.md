@@ -197,6 +197,11 @@ kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server audit 
   bound to the signed-in session and valid once for five minutes across replicas.
   Preparing a new review clears used and expired review records (up to 64 per
   write in PostgreSQL). This leaves loans and audit records intact.
+  The server commits each new loan and its audit event together. If PostgreSQL
+  rejects an audit insert when a loan ends, the server records the sealed event
+  in the enrollment table as `loan_end_audit` in the same transaction as the
+  revocation. Check `audit_unavailable` and read `claudectl-server audit` with
+  this server version or later to include these events.
   Never request or log the contents of a job file. Named
   token issues record the recipient machine and loan ID. File loan issues use
   `loan-<id>` as the machine. Either enrolled login can run `claudectl loans list`

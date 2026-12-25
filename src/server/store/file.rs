@@ -618,6 +618,29 @@ impl FileStore {
             t.enrollment.insert(slot(kind, key), row.clone());
         })
     }
+    pub(super) fn publish_loan(&self, key: &str, row: &EnrollmentRow, audit: &[u8]) -> Result<()> {
+        let inserted = self.transact(|t| {
+            let slot = slot(PERSONAL_LOAN, key);
+            if t.enrollment.contains_key(&slot) {
+                return (false, false);
+            }
+            t.enrollment.insert(slot, row.clone());
+            t.audit.push(audit.to_vec());
+            (true, true)
+        })?;
+        anyhow::ensure!(inserted, "duplicate loan");
+        Ok(())
+    }
+    pub(super) fn end_loan(&self, key: &str, now: i64, audit: &[u8]) -> Result<LoanEnd> {
+        self.transact(|t| match t.enrollment.get_mut(&slot(PERSONAL_LOAN, key)) {
+            Some(row) if !row.consumed && row.expires_at > now => {
+                row.consumed = true;
+                t.audit.push(audit.to_vec());
+                (LoanEnd::Recorded, true)
+            }
+            _ => (LoanEnd::Inactive, false),
+        })
+    }
     pub(super) fn put_loan_review(&self, key: &str, row: &EnrollmentRow, now: i64) -> Result<()> {
         let prefix = slot(LOAN_REVIEW, "");
         self.write(|t| {

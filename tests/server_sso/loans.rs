@@ -41,11 +41,11 @@ async fn page(f: &Fixture, cookie: &str, path: &str) -> String {
 
 impl Loans {
     async fn new() -> Self {
-        let f = Fixture::with_logins(
-            testing::fresh_database().await.unwrap(),
-            &[OWNER, OTHER, THIRD],
-        )
-        .await;
+        Self::with_database(testing::fresh_database().await.unwrap()).await
+    }
+
+    async fn with_database(database: Option<String>) -> Self {
+        let f = Fixture::with_logins(database, &[OWNER, OTHER, THIRD]).await;
         let owner = f.session(OWNER).await;
         let other = f.session(OTHER).await;
         let user = f.user_id(OWNER);
@@ -369,6 +369,93 @@ async fn browser_grants_need_an_explicit_destination_duration_and_owned_machine(
     store.set_user_enabled(OTHER, false).await.unwrap();
     assert_eq!(l.confirm(CREATE, &review).await.status(), 404);
     assert!(l.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn racing_returns_and_revocations_record_only_the_winning_actor() {
+    let l = Loans::new().await;
+    let review = l.review(Some(OTHER), "1h").await;
+    assert_eq!(l.confirm(CREATE, &review).await.status(), 303);
+    let active = l.list().await;
+    let id = active[0]["id"].as_str().unwrap();
+    let other_csrf = hidden(&page(&l.f, &l.other, "/accounts").await, "csrf");
+    let fields = [("csrf", other_csrf.as_str()), ("id", id)];
+    let (owner, other) = tokio::join!(
+        l.confirm(END, id),
+        l.f.post_form(END, &l.other, Some(&l.f.origin), &fields),
+    );
+    let winner = match (owner.status().as_u16(), other.status().as_u16()) {
+        (303, 404) => OWNER,
+        (404, 303) => OTHER,
+        pair => panic!("unexpected responses {pair:?}"),
+    };
+    let log = l.f.audit_lines().await;
+    let ends: Vec<_> = log
+        .iter()
+        .filter(|e| e["operation"] == "loan_end")
+        .collect();
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0]["target"], id);
+    assert_eq!(ends[0]["actor"], format!("dashboard:{winner}"));
+    assert!(l.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_postgres_audit_outage_blocks_new_loans_but_preserves_revocation_and_its_actor() {
+    let Some(url) = testing::fresh_database().await.unwrap() else {
+        return;
+    };
+    let (sql, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let l = Loans::with_database(Some(url)).await;
+    let review = l.review(Some(OTHER), "1h").await;
+    assert_eq!(l.confirm(CREATE, &review).await.status(), 303);
+    let active = l.list().await;
+    let id = active[0]["id"].as_str().unwrap();
+    // Reject only new audit appends in this test's throwaway database.
+    sql.batch_execute("ALTER TABLE audit_events ADD CONSTRAINT audit_down CHECK (false) NOT VALID")
+        .await
+        .unwrap();
+    for to in [Some(OTHER), None] {
+        let refused = l.review(to, "1h").await;
+        assert_eq!(l.confirm(CREATE, &refused).await.status(), 503);
+        assert_eq!(l.list().await.len(), 1);
+    }
+    assert_eq!(l.confirm(END, id).await.status(), 303);
+    assert!(l.list().await.is_empty());
+    assert_eq!(l.confirm(END, id).await.status(), 404);
+    assert!(
+        !page(&l.f, &l.other, "/accounts")
+            .await
+            .contains("alex/work")
+    );
+    sql.batch_execute("ALTER TABLE audit_events DROP CONSTRAINT audit_down")
+        .await
+        .unwrap();
+    let rows: i64 = sql
+        .query_one(
+            "SELECT count(*) FROM enrollment WHERE kind = 'personal_loan'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, 1, "failed creations must roll back completely");
+    let next = l.review(Some(OTHER), "30m").await;
+    assert_eq!(l.confirm(CREATE, &next).await.status(), 303);
+    let log = l.f.audit_lines().await;
+    let loans: Vec<_> = log
+        .iter()
+        .filter(|e| e["operation"].as_str().unwrap().starts_with("loan_"))
+        .collect();
+    assert_eq!(loans.len(), 3);
+    assert_eq!(loans[0]["operation"], "loan_create");
+    assert_eq!(loans[1]["operation"], "loan_end");
+    assert_eq!(loans[1]["target"], id);
+    assert_eq!(loans[1]["actor"], format!("dashboard:{OWNER}"));
+    assert_eq!(loans[2]["operation"], "loan_create");
 }
 
 #[tokio::test]

@@ -864,7 +864,8 @@ claudectl-server audit --key-file /keys/vault-key
   When a dashboard Claude sign-in fails, stderr identifies the step as
   `dashboard_login_start` or `dashboard_login_complete`. The `reason` field
   identifies the failure, and the dashboard shows how to recover.
-  Dashboard actions (`account_remove`, `machine_revoke`, `account_reset`) and every Google sign-in that the
+  Dashboard actions (`account_remove`, `machine_revoke`, `account_reset`, `loan_create`,
+  `loan_end`) and every Google sign-in that the
   provider answered (`dashboard_sign_in`, `enroll_sign_in`) also write one line, with the
   person as `actor` (`dashboard:<email>` or `enrollment:<email>`; a refusal names the person
   only once the email is a verified company email, as for `user_not_allowed`) and, for a refused
@@ -872,7 +873,10 @@ claudectl-server audit --key-file /keys/vault-key
   `user_not_allowed`, `user_unavailable`, or `persistence_failed` when the user row could not
   be written). A bad or expired sign-in state, another browser's callback, or a provider
   that cannot be reached (`sso_unavailable`) is not audited (metric and log only). An audit write
-  failure fails the operation.
+  failure fails the operation. Loan creation commits with its audit event.
+  A return or revocation can still succeed if the primary audit insert fails.
+  In that case PostgreSQL saves the sealed event alongside the cutoff and
+  `claudectl-server audit` includes it in the log.
 - **Metrics.** `/metrics` accepts scrapes without a bearer and exports
   `claudectl_server_failed_requests_total{reason}` and
   `claudectl_server_last_failure_timestamp_seconds{reason}`. The staging overlay in
