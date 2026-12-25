@@ -68,6 +68,11 @@ impl Account {
             return ("bad", "Login needs attention".into());
         }
         if self.migration == "pending" {
+            // The borrower cannot finish the owner's migration. Keep this
+            // account out of recommendations without showing owner details.
+            if borrowed_id(&self.id).is_some() {
+                return ("pending", "Waiting for owner".into());
+            }
             return ("pending", "Migration pending".into());
         }
         let state = crate::accounts::state(&self.windows);
@@ -694,6 +699,18 @@ mod tests {
         assert!(!html.contains(">Migrated<"), "{html}");
         assert!(html.contains("Updated 30 s ago"));
         assert!(html.contains("No usage data yet"));
+    }
+
+    #[test]
+    fn borrower_sees_no_owner_migration_details_or_pending_recommendation() {
+        let mut borrowed = account("alex/work", Some(1.0), Some(2.0));
+        borrowed.id = "loan-0123456789abcdef01234567".into();
+        borrowed.migration = "pending".into();
+        let html = overview(&snapshot(vec![borrowed], vec![]));
+        assert!(html.contains("Waiting for owner"));
+        assert!(!html.contains("Migration pending"));
+        assert!(!html.contains("Use alex/work"));
+        assert!(html.contains("0 of 1 accounts have room"));
     }
 
     #[test]
