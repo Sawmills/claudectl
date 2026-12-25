@@ -643,6 +643,47 @@ async fn loans_have_no_day_or_recipient_cap_and_keep_independent_lifetimes() {
 }
 
 #[tokio::test]
+async fn lenders_with_the_same_email_publish_distinct_account_names() {
+    let f = Fixture::with_users(None, None, vec![AMIR.into(), OTHER.into(), THIRD.into()]).await;
+    let (_, first) = f.register(AMIR, "first").await;
+    let (_, second) = f.register(THIRD, "second").await;
+    let (_, recipient) = f.register(OTHER, "recipient").await;
+    // Two different enrollment IDs now report the same company email.
+    let second_id = devices_user(&f, &second).await;
+    assert!(
+        f.server
+            .store()
+            .record_user(&second_id, AMIR)
+            .await
+            .unwrap()
+    );
+    let first_account = f.migrate(&first).await;
+    let second_account = admit(&f, &second, "work", "second").await;
+    let mut expected = Vec::new();
+    for (machine, account, uuid) in [(&first, first_account, "a"), (&second, second_account, "b")] {
+        let mut request = targeted(&account, OTHER);
+        request["identity"]["account_uuid"] = json!(uuid);
+        let (code, issued) = f
+            .call(Method::POST, LOANS, Some(machine), Some(request))
+            .await;
+        assert_eq!(code, 200, "{issued}");
+        let name = format!("{}/work", devices_user(&f, machine).await);
+        assert_eq!(issued["loan"]["borrowed_as"], name);
+        expected.push(name);
+    }
+    expected.sort();
+    let (code, accounts) = f.call(Method::GET, ACCOUNTS, Some(&recipient), None).await;
+    assert_eq!(code, 200);
+    let aliases: Vec<_> = accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["alias"].as_str().unwrap())
+        .collect();
+    assert_eq!(aliases, expected);
+}
+
+#[tokio::test]
 async fn named_loans_require_a_unique_allowed_login_and_bind_to_its_id() {
     let f = Fixture::with_users(None, None, vec![AMIR.into(), OTHER.into(), THIRD.into()]).await;
     let (_, mac) = f.register(AMIR, "owner").await;

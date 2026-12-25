@@ -118,21 +118,31 @@ impl Server {
     }
 
     /// Capture the display name once. Authority always follows stable user IDs.
-    fn borrowed_name(&self, owner: &User, alias: &str) -> String {
+    async fn borrowed_name(&self, owner: &User, alias: &str) -> Result<String, HttpError> {
         let name = owner.email.split('@').next().unwrap_or_default();
-        let unique = self.allowed.iter().all(|email| {
+        let unique_name = self.allowed.iter().all(|email| {
             email.eq_ignore_ascii_case(&owner.email)
                 || !email
                     .split('@')
                     .next()
                     .is_some_and(|n| n.eq_ignore_ascii_case(name))
         });
-        let label = if unique && !name.starts_with('-') && validate_alias(name).is_ok() {
+        // Manual enrollment and SSO can assign different IDs to the same email.
+        let users = self
+            .store()
+            .users_by_email(&owner.email)
+            .await
+            .map_err(|_| self.loan_store_error())?;
+        let label = if unique_name
+            && matches!(users.as_slice(), [only] if only.id == owner.id)
+            && !name.starts_with('-')
+            && validate_alias(name).is_ok()
+        {
             name.to_ascii_lowercase()
         } else {
             owner.id.clone()
         };
-        format!("{label}/{alias}")
+        Ok(format!("{label}/{alias}"))
     }
 
     /// Recheck the issuing machine, current owner, allow list, and original account.
@@ -330,7 +340,7 @@ pub(super) async fn lend(
             .await
             .map_err(|_| server.loan_store_error())?
             .ok_or_else(|| server.loan_store_error())?;
-        summary.borrowed_as = Some(server.borrowed_name(&lender, &summary.alias));
+        summary.borrowed_as = Some(server.borrowed_name(&lender, &summary.alias).await?);
         summary.from = Some(lender.email);
         summary.to = Some(recipient.email);
         let key = recipient_key(&recipient.id, &summary.id);
