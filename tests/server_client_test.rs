@@ -63,7 +63,10 @@ fn start_for_users(state: &Path, key: &Path, lifetime: i64, allowed_users: Vec<S
         let provider = Router::new()
             .route(
                 "/api/oauth/profile",
-                get(|| async { Json(json!({"account":{"uuid":"a"},"organization":{"uuid":"o"}})) }),
+                get(|headers: HeaderMap| async move {
+                    let user = if headers.get("authorization").is_some_and(|h| h == "Bearer synthetic-member") { "member" } else { "a" };
+                    Json(json!({"account":{"uuid":user},"organization":{"uuid":"o"}}))
+                }),
             )
             .route(
                 "/token",
@@ -1112,6 +1115,36 @@ fn named_loan_cli_runs_and_selects_from_the_second_login_without_a_file() {
     for dir in [&home, &other] {
         assert!(!dir.join(".claudectl/server/loans").exists());
     }
+    assert_eq!(
+        ok(&claudectl(&other, &["server", "accounts", "--json"])).trim(),
+        "[]"
+    );
+    let member: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(other.join(".claudectl/server/connection.json")).unwrap(),
+    )
+    .unwrap();
+    server
+        .runtime
+        .block_on(server.server.engine().admit(
+            member["user_id"].as_str().unwrap(),
+            "mine",
+            "member-login",
+            claudectl::server::engine::Grant {
+                access_token: "synthetic-member".into(),
+                refresh_token: "synthetic-member-refresh".into(),
+                expires_at: server.seed_expires_at,
+                scopes: vec!["user:inference".into(), "user:profile".into()],
+            },
+            None,
+        ))
+        .unwrap();
+    assert!(
+        !claudectl(&other, &["loans", "link", id, "reviewer@example.com"])
+            .status
+            .success()
+    );
+    let linked = ok(&claudectl(&other, &["loans", "link", id, "mine"]));
+    assert!(linked.contains("claudectl run amir/reviewer@example.com"));
     assert!(ok(&claudectl(&other, &["server", "accounts", "--json"])).contains(alias));
     assert!(ok(&claudectl(&other, &["status", "amir/reviewer", "--json"])).contains(alias));
     assert!(ok(&claudectl(&other, &["server", "status", alias, "--json"])).contains("five_hour"));
@@ -1139,7 +1172,7 @@ fn named_loan_cli_runs_and_selects_from_the_second_login_without_a_file() {
     std::fs::write(
         &binary,
         r#"#!/bin/sh
-test "$CLAUDE_CODE_OAUTH_TOKEN" = synthetic-seed || exit 7
+test "$CLAUDE_CODE_OAUTH_TOKEN" = synthetic-member || exit 7
 test -z "$CLAUDECTL_LOAN_FILE" || exit 8
 echo named-loan-completed
 "#,
@@ -1193,10 +1226,10 @@ echo named-loan-completed
     ok(&claudectl(&other, &["loans", "end", id]));
     assert!(!run().status.success());
     assert_eq!(incoming().trim(), "[]");
-    assert_eq!(
-        ok(&claudectl(&other, &["server", "accounts", "--json"])).trim(),
-        "[]"
-    );
+    let remaining: serde_json::Value =
+        serde_json::from_str(&ok(&claudectl(&other, &["server", "accounts", "--json"]))).unwrap();
+    assert_eq!(remaining.as_array().unwrap().len(), 1);
+    assert_eq!(remaining[0]["alias"], "mine");
     for args in [
         &["--for", "30d"][..],
         &["--for", "unlimited"],

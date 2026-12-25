@@ -1,5 +1,5 @@
 //! Personal loans through the browser, using the real store and synthetic OIDC.
-use super::{Fixture, hidden};
+use super::{Fixture, hidden, workspace_access::workspace};
 use claudectl::server::{testing, vault};
 use reqwest::Response;
 use serde_json::{Value, json};
@@ -46,6 +46,10 @@ impl Loans {
 
     async fn with_database(database: Option<String>) -> Self {
         let f = Fixture::with_logins(database, &[OWNER, OTHER, THIRD]).await;
+        Self::setup(f).await
+    }
+
+    async fn setup(f: Fixture) -> Self {
         let owner = f.session(OWNER).await;
         let other = f.session(OTHER).await;
         let user = f.user_id(OWNER);
@@ -91,6 +95,36 @@ impl Loans {
         fields
     }
 
+    async fn link(&self, id: &str) {
+        let member = self.f.user_id(OTHER);
+        if self.f.account_id(&member, "mine").await.is_none() {
+            self.f.seed(&member, "mine").await;
+        }
+        let html = page(&self.f, &self.other, "/accounts").await;
+        let form = html.split_once(&format!(r#"id="login-{id}""#)).unwrap().1;
+        let choice = form
+            .split_once("<option value=\"")
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        let response = self
+            .f
+            .post_form(
+                "/accounts/loans/link",
+                &self.other,
+                Some(&self.f.origin),
+                &[
+                    ("csrf", &hidden(&html, "csrf")),
+                    ("id", id),
+                    ("selection", choice),
+                ],
+            )
+            .await;
+        assert_eq!(response.status(), 303);
+    }
+
     async fn post(&self, path: &str, fields: &[(&str, &str)]) -> Response {
         self.f
             .post_form(path, &self.owner, Some(&self.f.origin), fields)
@@ -105,11 +139,11 @@ impl Loans {
         assert!(body.contains("Review loan"));
         assert_eq!(body.contains("data-loan-download>"), to.is_none());
         assert_eq!(body.contains("chmod 600"), to.is_none());
-        assert!(body.contains(if to.is_some() {
-            OTHER
+        if let Some(recipient) = to {
+            assert!(body.contains(&recipient.to_ascii_lowercase()));
         } else {
-            "Create and download file"
-        }));
+            assert!(body.contains("Create and download file"));
+        }
         assert!(body.contains(if duration == "unlimited" {
             "No expiry"
         } else {
@@ -122,6 +156,32 @@ impl Loans {
 
     async fn confirm(&self, path: &str, id: &str) -> Response {
         self.post(path, &[("csrf", &self.csrf), ("id", id)]).await
+    }
+
+    async fn replace_account(&self) {
+        let f = &self.f;
+        let user = f.user_id(OWNER);
+        f.server
+            .engine()
+            .remove(&user, MACHINE, &self.account)
+            .await
+            .unwrap();
+        f.server
+            .engine()
+            .admit(
+                &user,
+                "work",
+                "replacement",
+                claudectl::server::engine::Grant {
+                    access_token: "new-account".into(),
+                    refresh_token: "new-grant".into(),
+                    expires_at: chrono::Utc::now().timestamp_millis() + 3_600_000,
+                    scopes: vec!["user:inference".into(), "user:profile".into()],
+                },
+                None,
+            )
+            .await
+            .unwrap();
     }
 
     async fn list(&self) -> Vec<Value> {
@@ -137,6 +197,131 @@ impl Loans {
             .json()
             .await
             .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn workspace_members_see_active_metadata_but_only_participants_have_access() {
+    let database = testing::fresh_database().await.unwrap();
+    let f = Fixture::with_access(database, &[OWNER, OTHER], Some(workspace(true))).await;
+    let l = Loans::setup(f).await;
+    let f = &l.f;
+    let observer = f.session(THIRD).await;
+    f.machine(&f.user_id(THIRD), "observer-laptop").await;
+    f.seed(&f.user_id(OWNER), "not-listed").await;
+    let empty = page(f, &observer, "/accounts").await;
+    assert!(empty.contains("No active workspace loans"));
+    assert!(!empty.contains(OWNER));
+    let staged = l.review(Some(OTHER), "2h").await;
+    assert!(!page(f, &observer, "/accounts").await.contains(OWNER));
+    assert_eq!(l.confirm(CREATE, &staged).await.status(), 303);
+    let file = l.review(None, "unlimited").await;
+    assert_eq!(l.confirm(CREATE, &file).await.status(), 200);
+    let loans = l.list().await;
+    assert_eq!(loans.len(), 2);
+    let named = loans[0]["id"].as_str().unwrap();
+    let file = loans[1]["id"].as_str().unwrap();
+    let reads = f.issuer.usage_reads.load(Ordering::SeqCst);
+    let body = page(f, &observer, "/accounts").await;
+    let board = body
+        .split_once(r#"id="workspace-loans""#)
+        .unwrap()
+        .1
+        .split_once("</section>")
+        .unwrap()
+        .0;
+    for label in [OWNER, OTHER, ">work<", "Job file", "No expiry", "UTC"] {
+        assert!(board.contains(label), "missing {label}");
+    }
+    assert_eq!(
+        board.matches("class=\"loan-row workspace-loan\"").count(),
+        2
+    );
+    for hidden_value in [
+        MACHINE,
+        "other-machine",
+        "not-listed",
+        &f.user_id(OWNER),
+        &f.user_id(OTHER),
+        &l.account,
+        named,
+        file,
+        "Revoke loan",
+        "Return loan",
+        "claudectl run alex/work",
+        "cmd-loan-",
+    ] {
+        assert!(
+            !body.contains(hidden_value),
+            "unexpected private detail in directory"
+        );
+    }
+    assert!(!board.contains("<form"));
+    assert_eq!(f.issuer.usage_reads.load(Ordering::SeqCst), reads);
+    let csrf = hidden(&page(f, &observer, "/accounts/add").await, "csrf");
+    assert_eq!(
+        f.post_form(
+            END,
+            &observer,
+            Some(&f.origin),
+            &[("csrf", &csrf), ("id", named)]
+        )
+        .await
+        .status(),
+        404
+    );
+    for route in ["loans", "accounts"] {
+        let result = f
+            .http
+            .get(format!("{}/v2/anthropic/{route}", f.origin))
+            .bearer_auth("observer-laptop")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status(), 200);
+        assert_eq!(result.json::<Value>().await.unwrap(), json!([]));
+    }
+    // Preparing a loan for a member does not grant access before confirmation.
+    assert_eq!(
+        l.post(REVIEW, &l.fields(Some(THIRD), "1h")).await.status(),
+        200
+    );
+    assert_eq!(l.list().await.len(), 2);
+    let public = f.get("/", None).await.text().await.unwrap();
+    assert!(!public.contains(OWNER) && !public.contains(OTHER));
+    let store = f.server.store();
+    store.set_user_enabled(OTHER, false).await.unwrap();
+    let disabled = page(f, &observer, "/accounts").await;
+    assert!(!disabled.contains(OTHER));
+    assert!(disabled.contains("Job file"));
+    store.set_user_enabled(OTHER, true).await.unwrap();
+    assert_eq!(l.confirm(END, named).await.status(), 303);
+    assert!(!page(f, &observer, "/accounts").await.contains(OTHER));
+    store
+        .revoke_machine(MACHINE, Some(&f.user_id(OWNER)))
+        .await
+        .unwrap();
+    assert!(
+        page(f, &observer, "/accounts")
+            .await
+            .contains("No active workspace loans")
+    );
+}
+
+#[tokio::test]
+async fn workspace_visibility_is_opt_in_and_rechecks_the_original_account() {
+    for visible in [false, true] {
+        let database = testing::fresh_database().await.unwrap();
+        let f = Fixture::with_access(database, &[OWNER, OTHER], Some(workspace(visible))).await;
+        let l = Loans::setup(f).await;
+        let observer = l.f.session(THIRD).await;
+        let staged = l.review(Some(OTHER), "1h").await;
+        assert_eq!(l.confirm(CREATE, &staged).await.status(), 303);
+        let body = page(&l.f, &observer, "/accounts").await;
+        assert_eq!(body.contains(OWNER), visible);
+        assert_eq!(body.contains(r#"id="workspace-loans""#), visible);
+        l.replace_account().await;
+        assert!(!page(&l.f, &observer, "/accounts").await.contains(OWNER));
     }
 }
 
@@ -192,6 +377,8 @@ async fn named_grants_share_the_cli_catalog_and_only_the_owner_can_manage_the_ac
         .json(&json!({"account_id":l.account, "identity":account.identity, "to":f.user_id(OTHER), "duration_seconds":7200}))
         .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
     let second = second["loan"]["id"].as_str().unwrap();
+    l.link(first).await;
+    l.link(second).await;
     let incoming = page(f, &l.other, "/accounts").await;
     for text in [
         "alex/work",
@@ -205,8 +392,19 @@ async fn named_grants_share_the_cli_catalog_and_only_the_owner_can_manage_the_ac
         assert!(incoming.contains(text), "missing {text}");
     }
     assert_eq!(incoming.matches("class=\"loan-row\"").count(), 2);
-    assert_eq!(incoming.matches("class=\"account-cell\"").count(), 1);
+    assert_eq!(incoming.matches("class=\"account-cell\"").count(), 2);
     assert!(incoming.contains(&format!("href=\"#loan-{first}\"")));
+    let borrowed_row = incoming
+        .split_once(&format!("href=\"#loan-{first}\""))
+        .unwrap()
+        .0
+        .rsplit_once("<tr")
+        .unwrap()
+        .1;
+    assert!(
+        !borrowed_row.contains("/accounts/manage?") && !borrowed_row.contains("/accounts/reset")
+    );
+    assert!(!incoming.contains("token-mine"));
     for text in [
         MACHINE,
         &l.account,
@@ -215,8 +413,6 @@ async fn named_grants_share_the_cli_catalog_and_only_the_owner_can_manage_the_ac
         "synthetic-grant-not-for-display",
         "resets available",
         "/accounts/reset",
-        "/accounts/manage?",
-        "Lend account",
     ] {
         assert!(!incoming.contains(text), "owner-only data in borrowed view");
     }
@@ -605,27 +801,7 @@ async fn loan_reviews_do_not_survive_source_removal_or_machine_revocation() {
     let active = l.review(Some(OTHER), "1h").await;
     assert_eq!(l.confirm(CREATE, &active).await.status(), 303);
     assert!(page(f, &l.other, "/accounts").await.contains("alex/work"));
-    f.server
-        .engine()
-        .remove(&user, MACHINE, &l.account)
-        .await
-        .unwrap();
-    f.server
-        .engine()
-        .admit(
-            &user,
-            "work",
-            "replacement",
-            claudectl::server::engine::Grant {
-                access_token: "new-account".into(),
-                refresh_token: "new-grant".into(),
-                expires_at: chrono::Utc::now().timestamp_millis() + 3_600_000,
-                scopes: vec!["user:inference".into(), "user:profile".into()],
-            },
-            None,
-        )
-        .await
-        .unwrap();
+    l.replace_account().await;
     assert_eq!(l.confirm(CREATE, &id).await.status(), 409);
     assert_eq!(l.post(REVIEW, &l.fields(None, "1h")).await.status(), 409);
     assert!(!page(f, &l.other, "/accounts").await.contains("alex/work"));
@@ -679,6 +855,8 @@ async fn the_dashboard_escapes_names_and_drops_loans_when_the_issuer_is_revoked(
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
+    let issued: Value = response.json().await.unwrap();
+    l.link(issued["loan"]["id"].as_str().unwrap()).await;
     let incoming = page(f, &l.other, "/accounts").await;
     assert!(incoming.contains("claudectl run &#39;alex/work &lt;label&gt; &amp; data&#39;"));
     assert!(!incoming.contains(alias));
@@ -696,4 +874,253 @@ async fn the_dashboard_escapes_names_and_drops_loans_when_the_issuer_is_revoked(
     );
     assert!(!page(f, &l.other, "/accounts").await.contains("alex/work"));
     assert!(!page(f, &l.owner, "/accounts").await.contains("Revoke loan"));
+}
+
+async fn workspace_loans(visible: bool, allowed: &[&str]) -> Loans {
+    let database = testing::fresh_database().await.unwrap();
+    let config = workspace(visible);
+    Loans::setup(Fixture::with_access(database, allowed, Some(config)).await).await
+}
+
+#[tokio::test]
+async fn workspace_owner_can_lend_directly_to_another_member() {
+    let l = workspace_loans(true, &[]).await;
+    let form = page(&l.f, &l.owner, NEW).await;
+    let id = l.review(Some(OTHER), "2h").await;
+
+    let confirmed = l.confirm(CREATE, &id).await;
+    let pending = page(&l.f, &l.other, "/accounts").await;
+    assert!(pending.contains("Add your login") && !pending.contains("claudectl run alex/work"));
+    l.link(l.list().await[0]["id"].as_str().unwrap()).await;
+    let borrower = page(&l.f, &l.other, "/accounts").await;
+
+    assert!(form.contains("Another login"));
+    assert_eq!(confirmed.status(), 303);
+    assert!(borrower.contains("claudectl run alex/work"));
+}
+
+#[tokio::test]
+async fn workspace_sign_in_alone_keeps_named_loans_on_the_explicit_list() {
+    let l = workspace_loans(false, &[OWNER]).await;
+
+    let response = l.post(REVIEW, &l.fields(Some(OTHER), "2h")).await;
+
+    assert_eq!(response.status(), 404);
+    assert!(l.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn workspace_manual_recipient_still_needs_operator_approval() {
+    let l = workspace_loans(true, &[]).await;
+    super::app::register(l.f.server.store(), THIRD, "manual")
+        .await
+        .unwrap();
+
+    let response = l.post(REVIEW, &l.fields(Some(THIRD), "2h")).await;
+
+    assert_eq!(response.status(), 404);
+    assert!(l.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn workspace_distinct_logins_with_the_same_explicit_email_can_lend_by_id() {
+    let l = workspace_loans(false, &[OWNER]).await;
+    let store = l.f.server.store();
+    super::app::register(store, OWNER, "second").await.unwrap();
+    let logins = store.users_by_email(OWNER).await.unwrap();
+    let other = logins.iter().find(|u| u.id != l.f.user_id(OWNER)).unwrap();
+    let form = page(&l.f, &l.owner, NEW).await;
+
+    let review = l.review(Some(&other.id), "1h").await;
+
+    assert!(form.contains("Another login"));
+    assert_eq!(l.confirm(CREATE, &review).await.status(), 303);
+    assert_eq!(l.list().await[0]["to_user_id"], other.id);
+}
+
+#[tokio::test]
+async fn workspace_external_explicit_loans_stay_out_of_the_directory_and_visibility_notice() {
+    let external = "teammate@example.org";
+    let l = workspace_loans(true, &[OWNER, external]).await;
+    super::app::register(l.f.server.store(), external, "alternate")
+        .await
+        .unwrap();
+    let body = l
+        .post(REVIEW, &l.fields(Some(external), "1h"))
+        .await
+        .text()
+        .await
+        .unwrap();
+
+    let confirmed = l.confirm(CREATE, &hidden(&body, "id")).await;
+    let directory = page(&l.f, &l.other, "/accounts").await;
+
+    assert_eq!(confirmed.status(), 303);
+    assert!(!body.contains("Everyone signed in to the workspace can see"));
+    assert!(directory.contains("No active workspace loans"));
+}
+
+async fn machine_accounts(f: &Fixture, machine: &str) -> Response {
+    f.http
+        .get(format!("{}/v2/anthropic/accounts", f.origin))
+        .bearer_auth(machine)
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn manual_job(f: &Fixture) -> String {
+    let store = f.server.store();
+    let (_, machine) = super::app::register(store, OWNER, "manual").await.unwrap();
+    let owner = store.users_by_email(OWNER).await.unwrap().pop().unwrap();
+    f.seed(&owner.id, "old-job").await;
+    let catalog = machine_accounts(f, &machine)
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    let reply = f.http.post(format!("{}/v2/anthropic/loans", f.origin))
+        .bearer_auth(&machine)
+        .json(&json!({"account_id":catalog[0]["account_id"], "identity":catalog[0]["identity"], "duration_seconds":3600}))
+        .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+    reply["token"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn workspace_directory_omits_a_job_if_its_manual_issuer_is_no_longer_allowed() {
+    let db = testing::fresh_database().await.unwrap();
+    let mut f = Fixture::with_logins(db.clone(), &[OWNER]).await;
+    let job = manual_job(&f).await;
+    assert_eq!(machine_accounts(&f, &job).await.status(), 200);
+
+    f.change_access(db, &[], workspace(true)).await;
+    let observer = f.session(OTHER).await;
+    let directory = page(&f, &observer, "/accounts").await;
+
+    assert!(matches!(
+        machine_accounts(&f, &job).await.status().as_u16(),
+        401 | 403
+    ));
+    assert!(directory.contains("No active workspace loans") && !directory.contains("old-job"));
+}
+
+async fn assert_access_stopped(l: &Loans, id: &str) {
+    let accounts = machine_accounts(&l.f, "other-machine")
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let response =
+        l.f.http
+            .post(format!("{}/v2/anthropic/token", l.f.origin))
+            .bearer_auth("other-machine")
+            .json(&json!({"account_id":format!("loan-{id}"), "observe":true}))
+            .send()
+            .await
+            .unwrap();
+
+    assert_eq!(accounts.as_array().unwrap().len(), 1);
+    assert_eq!(accounts[0]["alias"], "mine");
+    assert_eq!(response.status(), 401);
+}
+
+#[tokio::test]
+async fn workspace_membership_cannot_extend_an_existing_explicit_loan() {
+    let db = testing::fresh_database().await.unwrap();
+    let mut l = Loans::with_database(db.clone()).await;
+    let review = l.review(Some(OTHER), "1h").await;
+    assert_eq!(l.confirm(CREATE, &review).await.status(), 303);
+    let active = l.list().await;
+    l.link(active[0]["id"].as_str().unwrap()).await;
+
+    l.f.change_access(db, &[OWNER], workspace(true)).await;
+
+    assert_access_stopped(&l, active[0]["id"].as_str().unwrap()).await;
+}
+
+#[tokio::test]
+async fn workspace_loan_stops_when_workspace_lending_is_turned_off() {
+    let db = testing::fresh_database().await.unwrap();
+    let f = Fixture::with_access(db.clone(), &[], Some(workspace(true))).await;
+    let mut l = Loans::setup(f).await;
+    let review = l.review(Some(OTHER), "1h").await;
+    assert_eq!(l.confirm(CREATE, &review).await.status(), 303);
+    let active = l.list().await;
+    l.link(active[0]["id"].as_str().unwrap()).await;
+
+    l.f.change_access(db, &[OWNER, OTHER], workspace(false))
+        .await;
+
+    assert_access_stopped(&l, active[0]["id"].as_str().unwrap()).await;
+}
+
+// Each invocation uses the connection left by a separate synthetic enrollment.
+fn cli_connection(f: &Fixture, email: &str, machine: &str) -> std::path::PathBuf {
+    let home = f._root.path().join(machine);
+    let dir = home.join(".claudectl/server");
+    std::fs::create_dir_all(&dir).unwrap();
+    let connection = json!({"server": f.origin, "user_id": f.user_id(email), "token_file":dir.join("machine.json")});
+    vault::create_secret(
+        &dir.join("connection.json"),
+        connection.to_string().as_bytes(),
+    )
+    .unwrap();
+    vault::create_secret(
+        &dir.join("machine.json"),
+        json!(machine).to_string().as_bytes(),
+    )
+    .unwrap();
+    home
+}
+
+fn cli(home: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_claudectl"))
+        .env_clear()
+        .env("HOME", home)
+        .env("CLAUDECTL_ALLOW_INSECURE_LOOPBACK", "1")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_cli_lends_to_a_teammate_and_their_cli_can_return_it() {
+    let l = workspace_loans(true, &[]).await;
+    let owner = cli_connection(&l.f, OWNER, MACHINE);
+    let borrower = cli_connection(&l.f, OTHER, "other-machine");
+
+    let receipt = cli(
+        &owner,
+        &["loans", "lend", "work", "--to", OTHER, "--for", "2h"],
+    );
+    let incoming: Value =
+        serde_json::from_str(&cli(&borrower, &["loans", "list", "--json"])).unwrap();
+    assert!(
+        incoming[0]["login"]["choices"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    l.f.seed(&l.f.user_id(OTHER), "mine").await;
+    cli(
+        &borrower,
+        &["loans", "link", incoming[0]["id"].as_str().unwrap(), "mine"],
+    );
+    let accounts = cli(&borrower, &["server", "accounts", "--json"]);
+    cli(
+        &borrower,
+        &["loans", "end", incoming[0]["id"].as_str().unwrap()],
+    );
+
+    assert!(receipt.contains("claudectl run alex/work") && accounts.contains("alex/work"));
+    assert!(!owner.join(".claudectl/server/loans").exists());
+    assert!(l.list().await.is_empty());
 }

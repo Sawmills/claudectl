@@ -1,0 +1,511 @@
+//! Workspace offers are public to members. Requests stay private to the two
+//! participants. Only confirming a reviewed loan can approve a request.
+use super::*;
+use crate::server::{
+    audit,
+    enrollment::Browser,
+    store::{EnrollmentRow, ListedOffer, OfferChange, User, WORKSPACE_OFFER},
+    vault,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Serialize, Deserialize)]
+struct Offer {
+    id: String,
+    domain: String,
+    owner: String,
+    account: String,
+    incarnation: String,
+    requests: BTreeMap<String, Request>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Request {
+    pub id: String,
+    pub created: i64,
+    pub status: Status,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+pub(super) enum Status {
+    Pending,
+    Approved,
+    // Legacy status-only replies never created a loan.
+    Handled,
+    Declined,
+}
+
+/// Only the owner sees incoming requests. A member sees only their own.
+pub(super) struct Card {
+    pub id: String,
+    pub alias: String,
+    pub email: String,
+    pub role: Role,
+}
+pub(super) enum Role {
+    Owner(Vec<(String, Request)>),
+    Member(Option<Request>),
+}
+
+pub(super) enum Control {
+    Open(String),
+    Close(String),
+    Unavailable,
+}
+
+fn changed(server: &Server) -> HttpError {
+    server.error(StatusCode::CONFLICT, "offer_changed")
+}
+fn missing(server: &Server) -> HttpError {
+    server.error(StatusCode::NOT_FOUND, "offer_unavailable")
+}
+
+fn decode(
+    server: &Server,
+    domain: &str,
+    listing: &ListedOffer,
+) -> Result<Option<Offer>, HttpError> {
+    let offer: Offer = server
+        .unseal(&listing.row.sealed)
+        .map_err(|_| server.loan_store_error())?;
+    if Some(&offer.id) != listing.row.lookup.as_ref() || offer.account != listing.account {
+        return Err(server.loan_store_error());
+    }
+    // A recreated alias, a different owner or a changed workspace cannot inherit an offer.
+    if offer.incarnation != listing.incarnation
+        || offer.owner != listing.owner
+        || !offer.domain.eq_ignore_ascii_case(domain)
+        || server
+            .workspace_member(&listing.owner, &listing.email)
+            .is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(offer))
+}
+
+pub(super) async fn cards(server: &Server, browser: &Browser) -> Result<Vec<Card>, HttpError> {
+    let Some(workspace) = server.workspace_member(&browser.user, &browser.email) else {
+        return Ok(vec![]);
+    };
+    let listings = server
+        .store()
+        .offers(&workspace.domain, None)
+        .await
+        .map_err(|_| server.loan_store_error())?;
+    let mut offers = Vec::new();
+    for listing in listings {
+        if let Some(offer) = decode(server, &workspace.domain, &listing)? {
+            offers.push((offer, listing));
+        }
+    }
+    // Requests follow stable subjects, including when a member changes email.
+    let ids: Vec<_> = offers
+        .iter()
+        .filter(|(offer, _)| offer.owner == browser.user)
+        .flat_map(|(offer, _)| &offer.requests)
+        .filter(|(_, r)| r.status == Status::Pending)
+        .map(|(id, _)| id.as_str())
+        .collect();
+    let emails = if ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        server
+            .store()
+            .enabled_emails(&ids)
+            .await
+            .map_err(|_| server.loan_store_error())?
+    };
+    let mut cards = vec![];
+    for (mut offer, listing) in offers {
+        let role = if offer.owner == browser.user {
+            let mut pending: Vec<_> = offer
+                .requests
+                .into_iter()
+                .filter(|(_, r)| r.status == Status::Pending)
+                .filter_map(|(user, request)| {
+                    let email = emails.get(&user)?;
+                    server.workspace_member(&user, email)?;
+                    Some((email.clone(), request))
+                })
+                .collect();
+            pending.sort_by_key(|(_, r)| r.created);
+            Role::Owner(pending)
+        } else {
+            Role::Member(offer.requests.remove(&browser.user))
+        };
+        cards.push(Card {
+            id: offer.id,
+            alias: listing.alias,
+            email: listing.email,
+            role,
+        });
+    }
+    cards.sort_by(|a, b| a.email.cmp(&b.email).then(a.alias.cmp(&b.alias)));
+    Ok(cards)
+}
+
+/// A stale Manage tab must not reopen a closed offer or target a replacement.
+fn version(incarnation: &str, prior: Option<&EnrollmentRow>) -> String {
+    let last = prior.and_then(|r| r.lookup.as_deref()).unwrap_or_default();
+    vault::digest(format!("workspace-offer\0{incarnation}\0{last}").as_bytes())
+}
+
+async fn own_listing(
+    server: &Server,
+    browser: &Browser,
+    account: &str,
+) -> Result<(String, Option<EnrollmentRow>), HttpError> {
+    let account = server
+        .store()
+        .account(&browser.user, account)
+        .await
+        .map_err(|_| server.loan_store_error())?
+        .ok_or_else(|| missing(server))?;
+    let prior = server
+        .store()
+        .enrollment(
+            WORKSPACE_OFFER,
+            &account.id,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await
+        .map_err(|_| server.loan_store_error())?;
+    Ok((account.incarnation, prior))
+}
+
+pub(super) async fn control(server: &Server, browser: &Browser, account: &str) -> Option<Control> {
+    let workspace = server.workspace_member(&browser.user, &browser.email)?;
+    let Ok((incarnation, prior)) = own_listing(server, browser, account).await else {
+        return Some(Control::Unavailable);
+    };
+    if let Some(row) = &prior
+        && !row.consumed
+    {
+        let Ok(offer) = server.unseal::<Offer>(&row.sealed) else {
+            return Some(Control::Unavailable);
+        };
+        if offer.account == account
+            && offer.incarnation == incarnation
+            && offer.owner == browser.user
+            && offer.domain.eq_ignore_ascii_case(&workspace.domain)
+            && row.lookup.as_ref() == Some(&offer.id)
+        {
+            return Some(Control::Close(offer.id));
+        }
+    }
+    Some(Control::Open(version(&incarnation, prior.as_ref())))
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum Action {
+    Open,
+    Close,
+    Request,
+    Withdraw,
+    Decline,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FormData {
+    csrf: String,
+    action: Action,
+    target: String,
+    version: Option<String>,
+    request: Option<String>,
+}
+
+pub(super) async fn change(
+    State(server): Shared,
+    headers: HeaderMap,
+    Form(input): Form<FormData>,
+) -> Response {
+    let browser = match loans::verified(&server, &headers, &input.csrf).await {
+        Ok(browser) => browser,
+        Err(response) => return *response,
+    };
+    match apply(&server, &headers, &browser, input).await {
+        Ok(done) => after(done),
+        Err(error) => enrollment::dashboard_error(error),
+    }
+}
+
+async fn apply(
+    server: &Server,
+    headers: &HeaderMap,
+    browser: &Browser,
+    input: FormData,
+) -> Result<&'static str, HttpError> {
+    let workspace = server
+        .workspace_member(&browser.user, &browser.email)
+        .ok_or_else(|| missing(server))?;
+    let (mut offer, prior, email) = if matches!(input.action, Action::Open) {
+        let (incarnation, prior) = own_listing(server, browser, &input.target).await?;
+        if input.version.as_deref() != Some(&version(&incarnation, prior.as_ref())) {
+            return Err(changed(server));
+        }
+        if let Some(row) = &prior
+            && !row.consumed
+        {
+            let old: Offer = server
+                .unseal(&row.sealed)
+                .map_err(|_| server.loan_store_error())?;
+            if old.incarnation == incarnation && old.domain.eq_ignore_ascii_case(&workspace.domain)
+            {
+                return Err(changed(server));
+            }
+        }
+        (
+            Offer {
+                id: vault::secret()[..24].into(),
+                domain: workspace.domain.clone(),
+                owner: browser.user.clone(),
+                account: input.target.clone(),
+                incarnation,
+                requests: BTreeMap::new(),
+            },
+            prior,
+            browser.email.clone(),
+        )
+    } else {
+        let (offer, listing) = listing(server, &workspace.domain, &input.target).await?;
+        (offer, Some(listing.row), listing.email)
+    };
+    let owner = offer.owner == browser.user;
+    let mut target = offer.id.clone();
+    let operation = match input.action {
+        Action::Open => "offer_opened",
+        Action::Close if owner => {
+            offer.requests.clear();
+            "offer_closed"
+        }
+        Action::Request if !owner => {
+            if offer.requests.contains_key(&browser.user) {
+                return Err(changed(server));
+            }
+            target = vault::secret()[..24].into();
+            offer.requests.insert(
+                browser.user.clone(),
+                Request {
+                    id: target.clone(),
+                    created: chrono::Utc::now().timestamp(),
+                    status: Status::Pending,
+                },
+            );
+            "access_requested"
+        }
+        Action::Withdraw if !owner => {
+            target = input.request.ok_or_else(|| missing(server))?;
+            if !offer
+                .requests
+                .get(&browser.user)
+                .is_some_and(|r| r.id == target)
+            {
+                return Err(missing(server));
+            }
+            offer.requests.remove(&browser.user);
+            "request_removed"
+        }
+        Action::Decline if owner => {
+            target = input.request.ok_or_else(|| missing(server))?;
+            let request = offer
+                .requests
+                .values_mut()
+                .find(|r| r.id == target && r.status == Status::Pending)
+                .ok_or_else(|| missing(server))?;
+            request.status = Status::Declined;
+            "request_declined"
+        }
+        _ => return Err(missing(server)),
+    };
+    let update = update(
+        server,
+        browser,
+        &offer,
+        operation,
+        &target,
+        matches!(input.action, Action::Close),
+    )?;
+    server.check_loan_session(headers, browser).await?;
+    let wrote = server
+        .store()
+        .change_offer(OfferChange {
+            account: &offer.account,
+            incarnation: &offer.incarnation,
+            owner: &offer.owner,
+            email: &email,
+            member: &browser.user,
+            member_email: &browser.email,
+            expected: prior.as_ref().map(|r| r.sealed.as_slice()),
+            row: &update.row,
+            audit: &update.audit,
+        })
+        .await
+        .map_err(|e| {
+            let reason = if e.is::<audit::AuditUnavailable>() {
+                "audit_unavailable"
+            } else {
+                "loan_store_unavailable"
+            };
+            server.error(StatusCode::SERVICE_UNAVAILABLE, reason)
+        })?;
+    if !wrote {
+        return Err(changed(server));
+    }
+    update.log();
+    Ok(operation)
+}
+
+async fn listing(
+    server: &Server,
+    domain: &str,
+    id: &str,
+) -> Result<(Offer, ListedOffer), HttpError> {
+    let mut listings = server
+        .store()
+        .offers(domain, Some(id))
+        .await
+        .map_err(|_| server.loan_store_error())?;
+    if listings.len() != 1 {
+        return Err(missing(server));
+    }
+    let listing = listings.pop().expect("one listing");
+    let offer = decode(server, domain, &listing)?.ok_or_else(|| missing(server))?;
+    Ok((offer, listing))
+}
+
+/// The confirmation form cannot choose a different destination or source.
+#[derive(Serialize, Deserialize)]
+pub(super) struct RequestRef {
+    pub offer: String,
+    pub request: String,
+}
+
+pub(super) struct Pending {
+    offer: Offer,
+    prior: EnrollmentRow,
+    pub alias: String,
+    pub recipient: User,
+}
+
+impl RequestRef {
+    pub async fn pending(&self, server: &Server, browser: &Browser) -> Result<Pending, HttpError> {
+        let workspace = server
+            .workspace_member(&browser.user, &browser.email)
+            .ok_or_else(|| missing(server))?;
+        let (offer, listing) = listing(server, &workspace.domain, &self.offer).await?;
+        if offer.owner != browser.user {
+            return Err(missing(server));
+        }
+        let (user, _) = offer
+            .requests
+            .iter()
+            .find(|(_, r)| r.id == self.request && r.status == Status::Pending)
+            .ok_or_else(|| changed(server))?;
+        let recipient = server.loan_recipient(user, &browser.user).await?;
+        server
+            .workspace_member(&recipient.id, &recipient.email)
+            .ok_or_else(|| missing(server))?;
+        Ok(Pending {
+            offer,
+            prior: listing.row,
+            alias: listing.alias,
+            recipient,
+        })
+    }
+}
+
+impl Pending {
+    pub fn selection(&self) -> String {
+        loans::selection_id(&self.offer.account, &self.offer.incarnation)
+    }
+
+    pub fn approve(mut self, server: &Server, browser: &Browser) -> Result<Approval, HttpError> {
+        let request = self
+            .offer
+            .requests
+            .get_mut(&self.recipient.id)
+            .ok_or_else(|| changed(server))?;
+        request.status = Status::Approved;
+        let target = request.id.clone();
+        let update = update(
+            server,
+            browser,
+            &self.offer,
+            "request_approved",
+            &target,
+            false,
+        )?;
+        Ok(Approval {
+            pending: self,
+            update,
+        })
+    }
+}
+
+pub(super) struct Approval {
+    pending: Pending,
+    pub update: Update,
+}
+
+impl Approval {
+    pub fn change<'a>(&'a self, browser: &'a Browser) -> OfferChange<'a> {
+        let pending = &self.pending;
+        OfferChange {
+            account: &pending.offer.account,
+            incarnation: &pending.offer.incarnation,
+            owner: &pending.offer.owner,
+            email: &browser.email,
+            member: &pending.recipient.id,
+            member_email: &pending.recipient.email,
+            expected: Some(&pending.prior.sealed),
+            row: &self.update.row,
+            audit: &self.update.audit,
+        }
+    }
+}
+
+pub(super) struct Update {
+    row: EnrollmentRow,
+    audit: Vec<u8>,
+    event: serde_json::Value,
+}
+
+impl Update {
+    pub fn log(&self) {
+        eprintln!("{}", serde_json::json!({"audit": self.event}));
+    }
+}
+
+fn update(
+    server: &Server,
+    browser: &Browser,
+    offer: &Offer,
+    operation: &'static str,
+    target: &str,
+    closed: bool,
+) -> Result<Update, HttpError> {
+    let row = EnrollmentRow {
+        lookup: Some(offer.id.clone()),
+        sealed: server.seal(offer).map_err(|_| server.loan_store_error())?,
+        expires_at: i64::MAX,
+        consumed: closed,
+    };
+    let actor = format!("dashboard:{}", browser.email);
+    let event = audit::line(&audit::Event {
+        operation,
+        machine: "dashboard",
+        account: &offer.account,
+        result: "ok",
+        rotated: None,
+        target: Some(target),
+        reason: None,
+        actor: Some(&actor),
+    })
+    .map_err(|_| server.loan_store_error())?;
+    let audit = server.seal(&event).map_err(|_| server.loan_store_error())?;
+    Ok(Update { row, audit, event })
+}

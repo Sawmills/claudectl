@@ -2,7 +2,8 @@
 //! file store, one short transaction for PostgreSQL. No step spans a provider call.
 //! Payloads arrive sealed by the caller; the store sees only routing columns.
 //!
-//! Every read of user data is scoped by the company user in the query itself. Deletes keep
+//! Private reads are scoped by company user. An opt-in workspace directory reads
+//! active loan rows and display metadata only, never account grants. Deletes keep
 //! their markers: a deletion log, admission markers, and cancelled flows stay; only sealed
 //! secret payloads are erased.
 use anyhow::Result;
@@ -195,6 +196,33 @@ pub struct MachineSummary {
 pub const SEEN_EVERY_MS: i64 = 300_000;
 pub(super) const PERSONAL_LOAN: &str = "personal_loan";
 pub(super) const LOAN_REVIEW: &str = "dashboard_loan_review";
+pub(super) const WORKSPACE_OFFER: &str = "workspace_offer";
+
+/// A listing is independent from any loan or provider credential. The sealed
+/// payload belongs to exactly one incarnation of the owner's account.
+pub(super) struct ListedOffer {
+    pub account: String,
+    pub incarnation: String,
+    pub alias: String,
+    pub owner: String,
+    pub email: String,
+    pub row: EnrollmentRow,
+}
+
+/// Compare and replace a single listing and its requests, with the audit event
+/// in the same transaction. Closing leaves a marker for stale form detection.
+pub(super) struct OfferChange<'a> {
+    pub account: &'a str,
+    pub incarnation: &'a str,
+    pub owner: &'a str,
+    pub email: &'a str,
+    /// The requester on approval, otherwise the person submitting the change.
+    pub member: &'a str,
+    pub member_email: &'a str,
+    pub expected: Option<&'a [u8]>,
+    pub row: &'a EnrollmentRow,
+    pub audit: &'a [u8],
+}
 
 pub(super) enum LoanEnd {
     Inactive,
@@ -217,6 +245,26 @@ pub struct EnrollmentRow {
     pub sealed: Vec<u8>,
     pub expires_at: i64,
     pub consumed: bool,
+}
+
+/// Internal identifiers from a validated, unsealed loan. Never sent to the renderer.
+pub(super) struct LoanSource {
+    pub workspace: Option<String>,
+    pub key: String,
+    pub owner: String,
+    pub borrower: Option<String>,
+    pub account: String,
+    pub incarnation: String,
+    pub machine: String,
+    pub issuer_hash: String,
+}
+
+/// The entire read-only projection of a loan for other Workspace members.
+pub(super) struct WorkspaceLoan {
+    pub alias: String,
+    pub lender: String,
+    pub borrower: Option<String>,
+    pub expires_at: Option<i64>,
 }
 
 pub enum Store {
@@ -381,6 +429,13 @@ impl Store {
     pub async fn user(&self, id: &str) -> Result<Option<User>> {
         dispatch!(self, user(id))
     }
+    /// Resolve the current addresses of requesters without loading the user directory.
+    pub(super) async fn enabled_emails(
+        &self,
+        ids: &[&str],
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        dispatch!(self, enabled_emails(ids))
+    }
     /// An email can match more than one subject (e.g. SSO and manual enrollment).
     pub async fn users_by_email(&self, email: &str) -> Result<Vec<User>> {
         dispatch!(self, users_by_email(email))
@@ -431,14 +486,28 @@ impl Store {
     pub async fn put_enrollment(&self, kind: &str, key: &str, row: &EnrollmentRow) -> Result<()> {
         dispatch!(self, put_enrollment(kind, key, row))
     }
-    /// Publish the grant and its success event in the same commit.
+    /// Publish the grant, any pending request transition and their audit events
+    /// in the same commit. A competing request change returns false.
     pub(super) async fn publish_loan(
         &self,
         key: &str,
         row: &EnrollmentRow,
         audit: &[u8],
-    ) -> Result<()> {
-        dispatch!(self, publish_loan(key, row, audit))
+        approval: Option<(&Machine, OfferChange<'_>)>,
+    ) -> Result<bool> {
+        dispatch!(self, publish_loan(key, row, audit, approval))
+    }
+    /// Bind once, atomically with the audit event. Concurrent return wins
+    /// against an outstanding choice and no link can revive a consumed row.
+    pub(super) async fn link_loan(
+        &self,
+        key: &str,
+        expected: &[u8],
+        sealed: &[u8],
+        now: i64,
+        audit: &[u8],
+    ) -> Result<bool> {
+        dispatch!(self, link_loan(key, expected, sealed, now, audit))
     }
     /// Consume once and retain the winning actor's sealed end event.
     pub(super) async fn end_loan(&self, key: &str, now: i64, audit: &[u8]) -> Result<LoanEnd> {
@@ -474,6 +543,32 @@ impl Store {
         now: i64,
     ) -> Result<Vec<(String, EnrollmentRow)>> {
         dispatch!(self, active_loans(kind, user, incoming_only, now))
+    }
+    pub(super) async fn workspace_loan_rows(
+        &self,
+        domain: &str,
+        now: i64,
+    ) -> Result<Vec<(String, EnrollmentRow)>> {
+        dispatch!(self, workspace_loan_rows(domain, now))
+    }
+    /// Original input position and display data. A missing row must not shift
+    /// the identity or policy used to validate the next loan.
+    pub(super) async fn workspace_loan_details(
+        &self,
+        sources: &[LoanSource],
+        now: i64,
+    ) -> Result<Vec<(usize, WorkspaceLoan)>> {
+        dispatch!(self, workspace_loan_details(sources, now))
+    }
+    pub(super) async fn offers(
+        &self,
+        domain: &str,
+        offer: Option<&str>,
+    ) -> Result<Vec<ListedOffer>> {
+        dispatch!(self, offers(domain, offer))
+    }
+    pub(super) async fn change_offer(&self, change: OfferChange<'_>) -> Result<bool> {
+        dispatch!(self, change_offer(change))
     }
     pub async fn enrollment(
         &self,

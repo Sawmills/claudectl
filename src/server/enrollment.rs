@@ -23,7 +23,7 @@ use openidconnect::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use vault::secret;
 
 // Keep provider extension claims inside the library's signature, issuer, and nonce checks.
@@ -82,7 +82,41 @@ struct Configuration {
     #[serde(default)]
     allowed_hosted_domains: Option<Vec<String>>,
 }
+
+fn email_domain(email: &str) -> Option<&str> {
+    let (local, domain) = email.split_once('@')?;
+    (!local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && !email.chars().any(|c| c.is_whitespace() || c.is_control()))
+    .then_some(domain)
+}
+
 impl Configuration {
+    // The account chooser's domain hint is not authorization. Both signed
+    // claims must be restricted to the same single domain for workspace access.
+    fn validate_workspace(&self, domain: &str) -> Result<()> {
+        let exact = |domains: &[String]| matches!(domains, [d] if d.eq_ignore_ascii_case(domain));
+        if domain.len() > 253
+            || !domain.contains('.')
+            || domain.split('.').any(|component| {
+                component.is_empty()
+                    || component.len() > 63
+                    || component.starts_with('-')
+                    || component.ends_with('-')
+                    || !component
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+            || !exact(&self.allowed_domains)
+            || !self.hosted_domains().is_some_and(exact)
+        {
+            bail!(
+                "workspace access requires one matching email and hosted domain in the SSO config"
+            );
+        }
+        Ok(())
+    }
     /// The company email of a verified sign-in, or `None`. The email must be verified and in
     /// an allowed domain; for Google the ID token's `hd` (Workspace) claim must also match,
     /// so a personal or External-audience account with a matching address is refused.
@@ -93,7 +127,7 @@ impl Configuration {
         hd: Option<&str>,
     ) -> Option<&'a str> {
         let email = email.filter(|_| verified == Some(true))?;
-        let (_, domain) = email.rsplit_once('@')?;
+        let domain = email_domain(email)?;
         if !self
             .allowed_domains
             .iter()
@@ -168,13 +202,28 @@ struct Approval {
 
 pub struct Sso {
     config: Configuration,
+    workspace: Option<app::Workspace>,
     public_url: String,
     http: reqwest::Client,
     client_secret: String,
 }
 impl Sso {
-    pub async fn load(path: &Path, public_url: &str) -> Result<Self> {
-        let config: Configuration = serde_json::from_slice(&std::fs::read(path)?)?;
+    pub(super) fn workspace_enabled(&self) -> bool {
+        self.workspace.is_some()
+    }
+
+    pub(super) fn workspace(&self, email: &str) -> Option<&app::Workspace> {
+        let domain = email_domain(email)?;
+        self.workspace
+            .as_ref()
+            .filter(|w| w.domain.eq_ignore_ascii_case(domain))
+    }
+    pub async fn load(options: app::Sso) -> Result<Self> {
+        let config: Configuration = serde_json::from_slice(&std::fs::read(options.config)?)?;
+        let public_url = options.public_url.as_str();
+        if let Some(workspace) = &options.workspace {
+            config.validate_workspace(&workspace.domain)?;
+        }
         if config.allowed_domains.is_empty()
             || config
                 .allowed_domains
@@ -202,6 +251,7 @@ impl Sso {
             .build()?;
         let result = Self {
             config,
+            workspace: options.workspace,
             public_url: public_url.trim_end_matches('/').into(),
             http,
             client_secret,
@@ -431,6 +481,16 @@ fn dashboard_error_page(error: HttpError, fallback_link: &str) -> Response {
         "login_incomplete_grant_retained" => (
             "Claude sign-in needs another check",
             "Open Accounts to check whether the account was saved. If it still needs a sign-in, try again.",
+            BACK_TO_ACCOUNTS,
+        ),
+        "offer_changed" | "offer_unavailable" => (
+            "This offer or request has changed",
+            "Check the latest offers and requests in Accounts before trying again.",
+            BACK_TO_ACCOUNTS,
+        ),
+        "loan_login_changed" => (
+            "This login or approval changed",
+            "Check Your loans and select your own active Claude login in the same organization.",
             BACK_TO_ACCOUNTS,
         ),
         "loan_user_ambiguous" => (
@@ -890,15 +950,15 @@ async fn identify(
                 claims.additional_claims().hd.as_deref(),
             )
             .ok_or_else(refused)?;
-        if !server.allowed(email) {
+        let user = vault::digest(
+            format!("{}\0{}", sso.config.issuer, claims.subject().as_str()).as_bytes(),
+        );
+        if !server.allowed_identity(&user, email) {
             return Ok(Err((
                 server.error(StatusCode::FORBIDDEN, "user_not_allowed"),
                 email.to_owned(),
             )));
         }
-        let user = vault::digest(
-            format!("{}\0{}", sso.config.issuer, claims.subject().as_str()).as_bytes(),
-        );
         Ok(Ok((user, email.to_owned())))
     };
     match inner.await {
@@ -1010,6 +1070,9 @@ async fn approve(State(server): Shared, Form(input): Form<Approve>) -> Result<Re
     let approval: Approval = server
         .unseal(&row.sealed)
         .map_err(|_| server.unavailable())?;
+    if !server.allowed_identity(&approval.user, &approval.email) {
+        return Err(server.error(StatusCode::FORBIDDEN, "user_not_allowed"));
+    }
     let device_row = store
         .enrollment("device", &approval.device, now())
         .await
@@ -1144,8 +1207,8 @@ pub(super) async fn browser_session(
         .user(&session.user)
         .await
         .map_err(|_| server.unavailable())?
-        .is_some_and(|u| u.enabled);
-    if !enabled || !server.allowed(&session.email) {
+        .is_some_and(|u| u.enabled && u.email.eq_ignore_ascii_case(&session.email));
+    if !enabled || !server.allowed_identity(&session.user, &session.email) {
         return Err(server.error(StatusCode::FORBIDDEN, "user_disabled"));
     }
     Ok(Some(Browser {
@@ -1277,6 +1340,41 @@ mod tests {
             allowed_domains: vec!["sawmills.ai".into()],
             allowed_hosted_domains: hosted,
         }
+    }
+
+    #[test]
+    fn workspace_requires_one_exact_email_and_signed_hosted_domain() {
+        let mut config = google(None);
+        assert!(config.validate_workspace("SAWMILLS.AI").is_ok());
+        for domain in [
+            "",
+            "*",
+            "*.sawmills.ai",
+            "test.sawmills.ai",
+            "sawmills.ai.",
+            "@sawmills.ai",
+            "sawmills.ai ",
+        ] {
+            assert!(config.validate_workspace(domain).is_err());
+        }
+        for email in [
+            "@sawmills.ai",
+            "x@y@sawmills.ai",
+            " x@sawmills.ai",
+            "x@\nsawmills.ai",
+        ] {
+            assert_eq!(
+                config.company_email(Some(email), Some(true), Some("sawmills.ai")),
+                None
+            );
+        }
+        config.issuer = "https://issuer.example".into();
+        assert!(config.validate_workspace("sawmills.ai").is_err());
+        config.allowed_hosted_domains = Some(vec!["example.org".into()]);
+        assert!(config.validate_workspace("sawmills.ai").is_err());
+        config.allowed_hosted_domains = Some(vec!["sawmills.ai".into()]);
+        config.allowed_domains.push("other.org".into());
+        assert!(config.validate_workspace("sawmills.ai").is_err());
     }
 
     #[test]

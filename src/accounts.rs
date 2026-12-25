@@ -170,6 +170,11 @@ pub fn capacity_reason(c: &Candidate) -> Option<String> {
 
 /// Why an account cannot be picked automatically. Named choices keep the capacity rules.
 pub fn selection_reason(c: &Candidate) -> Option<String> {
+    // Only linked server aliases contain a slash. They share the underlying
+    // login's usage, so they must never create a second automatic candidate.
+    if c.name.contains('/') {
+        return Some("linked alias requires explicit selection".into());
+    }
     if let Some(reason) = capacity_reason(c) {
         return Some(reason);
     }

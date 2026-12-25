@@ -34,6 +34,10 @@ async fn lend(f: &Fixture, mac: &str, account: &str, seconds: u64) -> (String, S
 }
 
 async fn admit(f: &Fixture, mac: &str, alias: &str, admission: &str) -> String {
+    admit_as(f, mac, alias, admission, "second").await
+}
+
+async fn admit_as(f: &Fixture, mac: &str, alias: &str, admission: &str, token: &str) -> String {
     let user = devices_user(f, mac).await;
     f.server
         .engine()
@@ -42,8 +46,8 @@ async fn admit(f: &Fixture, mac: &str, alias: &str, admission: &str) -> String {
             alias,
             admission,
             claudectl::server::engine::Grant {
-                access_token: "second".into(),
-                refresh_token: "second-refresh".into(),
+                access_token: token.into(),
+                refresh_token: format!("{token}-refresh"),
                 expires_at: chrono::Utc::now().timestamp_millis() + 3_600_000,
                 scopes: vec!["user:inference".into(), "user:profile".into()],
             },
@@ -52,6 +56,25 @@ async fn admit(f: &Fixture, mac: &str, alias: &str, admission: &str) -> String {
         .await
         .unwrap()
         .account_id
+}
+
+const LINK: &str = "/v2/anthropic/loans/link";
+
+async fn link(f: &Fixture, mac: &str, id: &str) {
+    let rows = f.call(Method::GET, LOANS, Some(mac), None).await.1;
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["id"] == id)
+        .unwrap();
+    let choices = row["login"]["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 1);
+    let request = json!({"id":id, "selection":choices[0]["selection"]});
+    assert_eq!(
+        f.call(Method::POST, LINK, Some(mac), Some(request)).await.0,
+        200
+    );
 }
 
 #[tokio::test]
@@ -308,20 +331,24 @@ async fn end_during_refresh(named: bool) {
     let (_, mac) = f.register(AMIR, "mac").await;
     f.synthetic.token_seconds.store(2, Ordering::SeqCst);
     release.notify_one();
-    let account = f.migrate(&mac).await;
+    // In both modes the expiring grant must belong to the actual runner.
+    let (_, recipient) = f.register(OTHER, "recipient").await;
+    let expiring = f.migrate(if named { &recipient } else { &mac }).await;
     f.synthetic.refresh_started.notified().await;
+    let account = if named {
+        admit(&f, &mac, "team", "owner").await
+    } else {
+        expiring
+    };
     let (id, token, requested) = if named {
-        let (_, recipient) = f.register(OTHER, "recipient").await;
+        let mut approval = targeted(&account, OTHER);
+        approval["identity"]["account_uuid"] = json!("b");
         let (status, body) = f
-            .call(
-                Method::POST,
-                LOANS,
-                Some(&mac),
-                Some(targeted(&account, OTHER)),
-            )
+            .call(Method::POST, LOANS, Some(&mac), Some(approval))
             .await;
         assert_eq!(status, 200);
         let id = body["loan"]["id"].as_str().unwrap();
+        link(&f, &recipient, id).await;
         (id.to_owned(), recipient, format!("loan-{id}"))
     } else {
         let (id, token) = lend(&f, &mac, &account, 60).await;
@@ -466,18 +493,47 @@ async fn named_loans_use_the_other_login_and_never_share_a_bearer() {
         f.call(Method::GET, ACCOUNTS, Some(&stranger), None).await.1,
         json!([])
     );
+    assert_eq!(
+        f.call(
+            Method::POST,
+            TOKEN,
+            borrower,
+            Some(json!({"account_id":public_id}))
+        )
+        .await
+        .0,
+        401
+    );
+    assert_eq!(
+        f.call(
+            Method::GET,
+            &format!("/v2/anthropic/usage?account_id={public_id}"),
+            borrower,
+            None
+        )
+        .await
+        .0,
+        401
+    );
+    assert!(
+        f.call(Method::GET, LOANS, owner, None).await.1[0]
+            .get("login")
+            .is_none()
+    );
+    link(&f, &second, id).await;
     let accounts = f.call(Method::GET, ACCOUNTS, borrower, None).await.1;
     assert_eq!(accounts.as_array().unwrap().len(), 2);
     assert_eq!(accounts[0]["account_id"], own_work);
     assert_eq!(accounts[1]["alias"], "amir/work");
     assert_eq!(accounts[1]["account_id"], public_id);
-    assert_eq!(accounts[1]["identity"]["account_uuid"], "a");
+    assert_eq!(accounts[1]["identity"]["account_uuid"], "b");
     let observe = json!({"account_id":public_id, "observe":true});
     let (code, access) = f
         .call(Method::POST, TOKEN, Some(&peer), Some(observe.clone()))
         .await;
     assert_eq!(code, 200, "{access}");
-    assert_eq!(access["access_token"], "successor");
+    assert_eq!(access["access_token"], "second");
+    assert_eq!(access["identity"]["account_uuid"], "b");
     assert_eq!(access["account_id"], public_id);
     assert_eq!(access["user_id"], other_id);
     assert!(access.get("refresh_token").is_none());
@@ -611,6 +667,8 @@ async fn loans_have_no_day_or_recipient_cap_and_keep_independent_lifetimes() {
         .await;
     assert_eq!(code, 200, "{unlimited}");
     assert_eq!(unlimited["loan"]["to"], THIRD);
+    admit(&f, &third, "mine", "third-login").await;
+    link(&f, &third, unlimited["loan"]["id"].as_str().unwrap()).await;
     assert_eq!(unlimited["loan"].get("expires_at"), Some(&Value::Null));
     let (file_id, token) = lend(&f, &mac, &account, 86401).await;
     let all = f.call(Method::GET, LOANS, owner, None).await.1;
@@ -633,7 +691,7 @@ async fn loans_have_no_day_or_recipient_cap_and_keep_independent_lifetimes() {
         json!([])
     );
     assert_eq!(
-        f.call(Method::GET, ACCOUNTS, Some(&third), None).await.1[0]["alias"],
+        f.call(Method::GET, ACCOUNTS, Some(&third), None).await.1[1]["alias"],
         "amir/work"
     );
     assert_eq!(
@@ -659,6 +717,7 @@ async fn lenders_with_the_same_email_publish_distinct_account_names() {
     );
     let first_account = f.migrate(&first).await;
     let second_account = admit(&f, &second, "work", "second").await;
+    admit_as(&f, &recipient, "mine", "recipient", "third").await;
     let mut expected = Vec::new();
     for (machine, account, uuid) in [(&first, first_account, "a"), (&second, second_account, "b")] {
         let mut request = targeted(&account, OTHER);
@@ -669,6 +728,7 @@ async fn lenders_with_the_same_email_publish_distinct_account_names() {
         assert_eq!(code, 200, "{issued}");
         let name = format!("{}/work", devices_user(&f, machine).await);
         assert_eq!(issued["loan"]["borrowed_as"], name);
+        link(&f, &recipient, issued["loan"]["id"].as_str().unwrap()).await;
         expected.push(name);
     }
     expected.sort();
@@ -680,7 +740,8 @@ async fn lenders_with_the_same_email_publish_distinct_account_names() {
         .iter()
         .map(|a| a["alias"].as_str().unwrap())
         .collect();
-    assert_eq!(aliases, expected);
+    assert_eq!(aliases[0], "mine");
+    assert_eq!(aliases[1..], expected);
 }
 
 #[tokio::test]
@@ -715,6 +776,8 @@ async fn named_loans_require_a_unique_allowed_login_and_bind_to_its_id() {
     let (status, result) = issue(&second_id).await;
     assert_eq!(status, 200);
     let id = result["loan"]["id"].as_str().unwrap();
+    admit(&f, &second, "mine", "borrower").await;
+    link(&f, &second, id).await;
     let access = || {
         f.call(
             Method::POST,
@@ -778,8 +841,15 @@ async fn unlimited_named_loans_follow_neither_recreated_accounts_nor_revoked_mac
     let issue = || f.call(Method::POST, LOANS, owner, Some(targeted(&account, OTHER)));
     let (status, grant) = issue().await;
     assert_eq!(status, 200);
+    admit_as(&f, &second, "mine", "borrower", "third").await;
+    link(&f, &second, grant["loan"]["id"].as_str().unwrap()).await;
     let handle = format!("loan-{}", grant["loan"]["id"].as_str().unwrap());
-    let catalog = || f.call(Method::GET, ACCOUNTS, Some(&peer), None);
+    let catalog = || async {
+        let (status, mut accounts) = f.call(Method::GET, ACCOUNTS, Some(&peer), None).await;
+        let rows = accounts.as_array_mut().unwrap();
+        assert_eq!(rows.remove(0)["alias"], "mine");
+        (status, accounts)
+    };
     let access = |handle: &str| {
         f.call(
             Method::POST,
@@ -802,6 +872,7 @@ async fn unlimited_named_loans_follow_neither_recreated_accounts_nor_revoked_mac
     assert_eq!(catalog().await.1[0]["account_id"], handle);
     let (status, second_loan) = issue().await;
     assert_eq!(status, 200);
+    link(&f, &peer, second_loan["loan"]["id"].as_str().unwrap()).await;
     // Several grants are independently revocable, without duplicating a catalog entry.
     assert_eq!(catalog().await.1.as_array().unwrap().len(), 1);
     assert_eq!(
@@ -843,10 +914,165 @@ async fn unlimited_named_loans_follow_neither_recreated_accounts_nor_revoked_mac
     new_grant["identity"]["account_uuid"] = json!("b");
     let (status, body) = f.call(Method::POST, LOANS, owner, Some(new_grant)).await;
     assert_eq!(status, 200);
+    link(&f, &peer, body["loan"]["id"].as_str().unwrap()).await;
     let new_handle = format!("loan-{}", body["loan"]["id"].as_str().unwrap());
     assert_eq!(access(&new_handle).await.0, 200);
     assert_ne!(access(&handle).await.0, 200);
     store.revoke_machine(&issuer, None).await.unwrap();
     assert_ne!(access(&new_handle).await.0, 200);
     assert_eq!(catalog().await.1, json!([]));
+}
+
+#[tokio::test]
+async fn links_require_a_distinct_own_identity_in_the_same_organization_and_pin_its_incarnation() {
+    let f = Fixture::with_users(None, None, vec![AMIR.into(), OTHER.into()]).await;
+    let (_, owner) = f.register(AMIR, "owner").await;
+    let (_, member) = f.register(OTHER, "member").await;
+    let source = f.migrate(&owner).await;
+    let (_, issued) = f
+        .call(
+            Method::POST,
+            LOANS,
+            Some(&owner),
+            Some(targeted(&source, OTHER)),
+        )
+        .await;
+    let id = issued["loan"]["id"].as_str().unwrap();
+    let handle = format!("loan-{id}");
+    let access = || {
+        f.call(
+            Method::POST,
+            TOKEN,
+            Some(&member),
+            Some(json!({"account_id":handle})),
+        )
+    };
+    let submit = |who, selection: String| {
+        f.call(
+            Method::POST,
+            LINK,
+            Some(who),
+            Some(json!({"id":id, "selection":selection})),
+        )
+    };
+    assert_eq!(access().await.0, 401);
+    let external = admit_as(&f, &member, "other-org", "outside", "external").await;
+    let user = devices_user(&f, &member).await;
+    let row = f
+        .server
+        .store()
+        .account(&user, &external)
+        .await
+        .unwrap()
+        .unwrap();
+    let choice = format!(
+        "{external}.{}",
+        claudectl::server::vault::digest(row.incarnation.as_bytes())
+    );
+    assert_eq!(submit(&member, choice).await.0, 409);
+    let list = || f.call(Method::GET, LOANS, Some(&member), None);
+    assert_eq!(list().await.1[0]["login"]["choices"], json!([]));
+    let own = admit_as(&f, &member, "mine", "personal", "third").await;
+    let choice = list().await.1[0]["login"]["choices"][0]["selection"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(submit(&owner, choice.clone()).await.0, 404);
+    let (a, b) = tokio::join!(
+        submit(&member, choice.clone()),
+        submit(&member, choice.clone())
+    );
+    let mut statuses = [a.0, b.0];
+    statuses.sort();
+    assert_eq!(statuses, [200, 409]);
+    assert_eq!(access().await.1["access_token"], "third");
+    assert_eq!(
+        f.call(
+            Method::DELETE,
+            &format!("{ACCOUNTS}/{own}"),
+            Some(&member),
+            None
+        )
+        .await
+        .0,
+        204
+    );
+    assert_eq!(
+        admit_as(&f, &member, "mine", "replacement", "third").await,
+        own
+    );
+    assert_eq!(access().await.0, 401);
+    assert_eq!(list().await.1[0]["login"]["state"], "unavailable");
+    assert_eq!(submit(&member, choice).await.0, 409);
+    assert_eq!(
+        f.call(
+            Method::GET,
+            &format!("/v2/anthropic/usage?account_id={handle}"),
+            Some(&member),
+            None
+        )
+        .await
+        .0,
+        401
+    );
+}
+
+#[tokio::test]
+async fn overlapping_links_to_different_logins_never_silently_pick_one() {
+    let f = Fixture::with_users(None, None, vec![AMIR.into(), OTHER.into()]).await;
+    let (_, owner) = f.register(AMIR, "owner").await;
+    let (_, member) = f.register(OTHER, "member").await;
+    let source = f.migrate(&owner).await;
+    admit_as(&f, &member, "one", "one", "second").await;
+    admit_as(&f, &member, "two", "two", "third").await;
+    let loans = || f.call(Method::GET, LOANS, Some(&member), None);
+    for name in ["one", "two"] {
+        let (code, issued) = f
+            .call(
+                Method::POST,
+                LOANS,
+                Some(&owner),
+                Some(targeted(&source, OTHER)),
+            )
+            .await;
+        assert_eq!(code, 200);
+        let id = &issued["loan"]["id"];
+        let rows = loans().await.1;
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["id"] == *id)
+            .unwrap();
+        let choice = row["login"]["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["alias"] == name)
+            .unwrap();
+        let request = json!({"id":id,"selection":choice["selection"]});
+        assert_eq!(
+            f.call(Method::POST, LINK, Some(&member), Some(request))
+                .await
+                .0,
+            200
+        );
+    }
+    let rows = loans().await.1;
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .all(|l| l["login"]["state"] == "conflict")
+    );
+    let catalog = || f.call(Method::GET, ACCOUNTS, Some(&member), None);
+    assert_eq!(catalog().await.1.as_array().unwrap().len(), 2);
+    let end = json!({"id":rows[0]["id"]});
+    assert_eq!(
+        f.call(Method::POST, END, Some(&member), Some(end)).await.0,
+        200
+    );
+    let remaining = catalog().await.1;
+    assert_eq!(remaining[2]["alias"], "amir/work");
+    assert_eq!(remaining[2]["account_id"], rows[1]["account_id"]);
 }

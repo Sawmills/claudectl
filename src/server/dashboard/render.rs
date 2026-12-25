@@ -1,21 +1,27 @@
 //! The browser projection for the claudectl account server. It receives only the
 //! secret-free snapshot; rendering never mutates accounts.
 mod loans;
+mod offers;
 use super::enrollment::escape;
 use crate::accounts::Window;
 use crate::central::loans::{Summary, borrowed_id};
-pub(super) use loans::{lend_page, review_loan};
+pub(super) use loans::{lend_page, request_page, review_loan};
 
 const WORDMARK_ICON: &str = r#"<svg class="wordmark-icon" viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="2.5" stroke="currentColor" stroke-width="1.4"/><path d="M4.75 6.25L7 8.25L4.75 10.25M8.5 10.25H11.25" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 const CHEVRON_ICON: &str = r#"<svg class="chev" viewBox="0 0 12 12" width="12" height="12" fill="none" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 const BACK_ICON: &str = r#"<svg viewBox="0 0 14 14" width="14" height="14" fill="none" aria-hidden="true"><path d="M8.75 3.5L5.25 7L8.75 10.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 
 pub(super) struct Snapshot {
+    pub public_url: String,
     pub email: String,
     pub server_time: i64,
     pub accounts: Vec<Account>,
     pub machines: Vec<Machine>,
     pub loans: Option<Vec<Summary>>,
+    pub show_login_loans: bool,
+    /// Absent when the operator has not opted in; a failed read is distinct from zero loans.
+    pub workspace_loans: Option<Result<Vec<crate::server::store::WorkspaceLoan>, ()>>,
+    pub offers: Result<Vec<super::offers::Card>, ()>,
     /// This session's form token, for the action forms.
     pub csrf: String,
     /// The action that just finished, from the redirect after it.
@@ -68,10 +74,10 @@ impl Account {
             return ("bad", "Login needs attention".into());
         }
         if self.migration == "pending" {
-            // The borrower cannot finish the owner's migration. Keep this
-            // account out of recommendations without showing owner details.
+            // A linked login's migration is managed on its own row. Keep this
+            // alias out of recommendations until the migration is complete.
             if borrowed_id(&self.id).is_some() {
-                return ("pending", "Waiting for owner".into());
+                return ("pending", "Check your linked login".into());
             }
             return ("pending", "Migration pending".into());
         }
@@ -190,7 +196,18 @@ fn window(w: Option<&Window>, label: &str, now: i64) -> String {
         r#"<span class="cell-label" aria-hidden="true">{label}</span><div class="usage {severity} {unknown}"><div class="usage-top"><span class="usage-value">{value}</span></div>{meter}<div class="usage-reset">{time}</div></div>"#
     )
 }
-fn answer(accounts: &[Account], names: &[String], now: i64) -> String {
+fn answer(snapshot: &Snapshot, names: &[String]) -> String {
+    let accounts = &snapshot.accounts;
+    let now = snapshot.server_time;
+    if accounts.is_empty() && snapshot.workspace_loans.is_some() {
+        return format!(
+            r##"<div class="panel hero-empty"><h1 id="answer-title">Borrow an account</h1>
+                <p>Ask an owner to lend directly to <strong translate="no">{}</strong> or <a href="#offers">see accounts open for requests</a>.
+                After approval, link your own Claude login in the same organization under <a href="#loans">Your loans</a>. Your own usage limits apply.</p>
+                <p class="hint">You can also <a href="/accounts/add">add your own account</a>.</p></div>"##,
+            escape(&snapshot.email)
+        );
+    }
     if accounts.is_empty() {
         return format!(
             r#"<div class="panel hero-empty"><h1 id="answer-title">No server accounts yet</h1><p>Move the Claude accounts saved on a connected machine to this server. Run it on a machine you connected with this Google account.</p>{}<p class="hint">Machines an operator registered on the server host belong to a separate server user, so their accounts do not show here.</p></div>"#,
@@ -200,12 +217,11 @@ fn answer(accounts: &[Account], names: &[String], now: i64) -> String {
             )
         );
     }
-    // Count included capacity; automatic selection also reserves weekly headroom.
-    let room = accounts
-        .iter()
-        .filter(|a| a.has_room() && !a.billed)
-        .count();
-    let billed_room = accounts.iter().filter(|a| a.has_room() && a.billed).count();
+    // The linked alias and its login use the same provider quota.
+    let owned = accounts.iter().filter(|a| borrowed_id(&a.id).is_none());
+    let account_count = owned.clone().count();
+    let room = owned.clone().filter(|a| a.has_room() && !a.billed).count();
+    let billed_room = owned.filter(|a| a.has_room() && a.billed).count();
     let more = match billed_room {
         0 => String::new(),
         n => format!(" ({n} more may bill)"),
@@ -224,7 +240,7 @@ fn answer(accounts: &[Account], names: &[String], now: i64) -> String {
     };
     let summary_bar = format!(
         r#"<div class="hero-meta"><span>{room} of {} accounts have room{more}</span>{resets_stat}</div><p class="hero-foot">Usage as the server last observed it; this page refreshes every 60 seconds.</p>"#,
-        accounts.len()
+        account_count
     );
     let candidates: Vec<_> = accounts.iter().map(Account::candidate).collect();
     let Some(best) = crate::accounts::best(&candidates) else {
@@ -410,7 +426,7 @@ fn ledger(snapshot: &Snapshot, names: &[String], now: i64) -> String {
         };
         let (label, actions) = if let Some(id) = borrowed_id(&a.id) {
             (
-                r#"<span class="loan-label">Borrowed</span>"#.to_string(),
+                r#"<span class="loan-label">Linked alias</span>"#.to_string(),
                 format!(r##"<a class="button small ghost" href="#loan-{id}">View loan</a>"##),
             )
         } else {
@@ -450,7 +466,10 @@ fn ledger(snapshot: &Snapshot, names: &[String], now: i64) -> String {
     };
     format!(
         r##"<section class="section" aria-labelledby="accounts-title"><div class="section-head"><h2 id="accounts-title">Accounts <span class="count">{}</span></h2><div class="row-actions"><a class="button small ghost" href="#loans">Loans</a><a class="button small" href="/accounts/add">Add account</a></div></div><div class="panel ledger-panel"><table class="ledger" role="table" aria-labelledby="accounts-title"><thead role="rowgroup"><tr role="row"><th scope="col" class="col-account">Account</th><th scope="col" class="col-usage">5-hour window</th><th scope="col" class="col-usage">7-day window</th>{fable_head}{resets_head}<th scope="col" class="col-state">State</th><th scope="col" class="col-actions">Actions</th></tr></thead><tbody role="rowgroup">{rows}</tbody></table></div></section>"##,
-        accounts.len(),
+        accounts
+            .iter()
+            .filter(|a| borrowed_id(&a.id).is_none())
+            .count(),
     )
 }
 /// A one-button POST form with this session's token.
@@ -505,7 +524,7 @@ fn machines(snapshot: &Snapshot) -> String {
         )
     };
     let empty = if count == 0 {
-        r#"<p class="machines-empty">No connected machines. Run <code translate="no">claudectl server connect</code> on a machine to add it.</p>"#
+        r##"<p class="machines-empty">No connected machines. <a href="#connect-command">Connect a machine</a> to use server accounts.</p>"##
     } else {
         ""
     };
@@ -536,7 +555,7 @@ pub(super) fn overview(snapshot: &Snapshot) -> String {
         include_str!("accounts.html"),
         email = escape(&snapshot.email),
         has_accounts = !snapshot.accounts.is_empty(),
-        answer = done + &answer(&snapshot.accounts, &names, snapshot.server_time),
+        answer = done + &answer(snapshot, &names),
         ledger = ledger(snapshot, &names, snapshot.server_time),
         loans = loans::section(snapshot),
         machines = machines(snapshot)
@@ -574,7 +593,20 @@ pub(super) fn manage_page(
     id: &str,
     csrf: &str,
     machines: usize,
+    offer: Option<super::offers::Control>,
+    show_login_loans: bool,
 ) -> String {
+    let (loan_help, loan_action) = if show_login_loans {
+        (
+            "Offer an alias to someone with their own Claude login in this organization, or create a private job file.",
+            "Lend account",
+        )
+    } else {
+        (
+            "Create a private file for one of your own jobs. You keep access.",
+            "Create job file",
+        )
+    };
     let who = match machines {
         1 => "1 connected machine uses".to_string(),
         n => format!("{n} connected machines use"),
@@ -583,7 +615,8 @@ pub(super) fn manage_page(
         email,
         &escape(alias),
         &format!(
-            r#"<div class="action-block"><h2>Renew sign-in</h2><p>Sign in to Claude with this account again. Use it when its login needs attention.</p><form class="form" method="post" action="/accounts/renew">{csrf}<input type="hidden" name="account" value="{id}"><button class="button" type="submit">Renew the sign-in</button></form></div><div class="action-block"><h2>Personal loans</h2><p>Lend this account to another login you control or to a job. You keep access.</p><a class="button loan-link" href="/accounts/loans/new?account={id}">Lend account</a></div><div class="action-block danger-zone"><h2>Remove account</h2><p>{who} the accounts of this server. After the removal, running sessions on this account stop at their next token renewal.</p><form class="form" method="post" action="/accounts/remove">{csrf}<input type="hidden" name="account" value="{id}"><label for="confirm">Type <strong translate="no">{alias}</strong> to remove it</label><input id="confirm" name="confirm" required autocomplete="off" spellcheck="false"><button class="button danger" type="submit">Remove the account</button></form></div>"#,
+            r#"<div class="action-block"><h2>Renew sign-in</h2><p>Sign in to Claude with this account again. Use it when its login needs attention.</p><form class="form" method="post" action="/accounts/renew">{csrf}<input type="hidden" name="account" value="{id}"><button class="button" type="submit">Renew the sign-in</button></form></div>{offer}<div class="action-block"><h2>Loans</h2><p>{loan_help}</p><a class="button loan-link" href="/accounts/loans/new?account={id}">{loan_action}</a></div><div class="action-block danger-zone"><h2>Remove account</h2><p>{who} the accounts of this server. After the removal, running sessions on this account stop at their next token renewal.</p><form class="form" method="post" action="/accounts/remove">{csrf}<input type="hidden" name="account" value="{id}"><label for="confirm">Type <strong translate="no">{alias}</strong> to remove it</label><input id="confirm" name="confirm" required autocomplete="off" spellcheck="false"><button class="button danger" type="submit">Remove the account</button></form></div>"#,
+            offer = offers::manage(offer, id, csrf),
             csrf = csrf_field(csrf),
             id = escape(id),
             alias = escape(alias),
@@ -664,11 +697,15 @@ mod tests {
     }
     fn snapshot(accounts: Vec<Account>, machines: Vec<Machine>) -> Snapshot {
         Snapshot {
+            public_url: "https://accounts.example.com".into(),
             email: "amir@sawmills.ai".into(),
             server_time: NOW,
             accounts,
             machines,
             loans: Some(vec![]),
+            show_login_loans: true,
+            workspace_loans: None,
+            offers: Ok(vec![]),
             csrf: "form-token".into(),
             done: None,
             browser_resets: false,
@@ -702,12 +739,27 @@ mod tests {
     }
 
     #[test]
+    fn aliases_do_not_double_capacity_or_become_automatic_candidates() {
+        let mut linked = account("alex/work", Some(1.0), Some(1.0));
+        linked.id = "loan-0123456789abcdef01234567".into();
+        let html = overview(&snapshot(
+            vec![linked, account("mine", Some(1.0), Some(1.0))],
+            vec![],
+        ));
+        assert!(html.contains("1 of 1 accounts have room"));
+        assert!(html.contains("Use mine") && !html.contains("Use alex/work"));
+    }
+
+    #[test]
     fn borrower_sees_no_owner_migration_details_or_pending_recommendation() {
         let mut borrowed = account("alex/work", Some(1.0), Some(2.0));
         borrowed.id = "loan-0123456789abcdef01234567".into();
         borrowed.migration = "pending".into();
-        let html = overview(&snapshot(vec![borrowed], vec![]));
-        assert!(html.contains("Waiting for owner"));
+        let html = overview(&snapshot(
+            vec![borrowed, account("mine", None, None)],
+            vec![],
+        ));
+        assert!(html.contains("Check your linked login"));
         assert!(!html.contains("Migration pending"));
         assert!(!html.contains("Use alex/work"));
         assert!(html.contains("0 of 1 accounts have room"));

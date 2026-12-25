@@ -34,6 +34,13 @@ mod loans;
 pub struct Sso {
     pub config: PathBuf,
     pub public_url: String,
+    pub workspace: Option<Workspace>,
+}
+
+/// Explicit opt-in, independent of the exact-address list and local issuance.
+pub struct Workspace {
+    pub domain: String,
+    pub show_loans: bool,
 }
 
 /// Where server state lives.
@@ -48,7 +55,7 @@ pub enum StoreConfig {
 pub struct Config {
     pub store: StoreConfig,
     pub key: PathBuf,
-    /// Company email addresses that may use this server. Nobody else gets access.
+    /// Individually permitted addresses, including any operator-enrolled users.
     pub allowed_users: Vec<String>,
     pub sso: Option<Sso>,
     /// Legacy launch configuration; ignored by the unauthenticated `/metrics` route.
@@ -205,17 +212,21 @@ pub fn allowed_user(allowed: &[String], email: &str) -> bool {
 impl Server {
     pub async fn open(config: Config) -> Result<Arc<Self>> {
         if config.allowed_users.is_empty()
-            || config
-                .allowed_users
-                .iter()
-                .any(|u| !u.contains('@') || u.trim() != u)
+            && config.sso.as_ref().is_none_or(|s| s.workspace.is_none())
+        {
+            bail!("at least one allowed company email or SSO workspace is required");
+        }
+        if config
+            .allowed_users
+            .iter()
+            .any(|u| !u.contains('@') || u.trim() != u)
         {
             bail!("at least one allowed company email is required");
         }
         let store = open_store(&config.store, &config.key).await?;
         let engine = Engine::with_store(store, &config.key, config.endpoints)?;
         let sso = match config.sso {
-            Some(sso) => Some(enrollment::Sso::load(&sso.config, &sso.public_url).await?),
+            Some(sso) => Some(enrollment::Sso::load(sso).await?),
             None => None,
         };
         Ok(Arc::new(Self {
@@ -297,6 +308,19 @@ impl Server {
     pub(super) fn allowed(&self, email: &str) -> bool {
         allowed_user(&self.allowed, email)
     }
+    /// SSO membership never admits a manually registered machine by email suffix.
+    pub(super) fn allowed_identity(&self, id: &str, email: &str) -> bool {
+        self.allowed(email)
+            || (self
+                .sso
+                .as_ref()
+                .is_some_and(|sso| sso.workspace(email).is_some())
+                && id != user_id(email))
+    }
+
+    pub(super) fn loan_workspace(&self, email: &str) -> Option<&Workspace> {
+        self.sso.as_ref()?.workspace(email).filter(|w| w.show_loans)
+    }
     fn bearer<'h>(&self, headers: &'h HeaderMap) -> Result<&'h str, HttpError> {
         headers
             .get("authorization")
@@ -340,7 +364,12 @@ impl Server {
                 status: StatusCode::FORBIDDEN,
                 reason: "user_disabled",
             })?;
-        if !self.allowed(&user.email) {
+        let allowed = if machine.id == "shared-service-account" {
+            self.allowed(&user.email)
+        } else {
+            self.allowed_identity(&user.id, &user.email)
+        };
+        if !allowed {
             return Err(HttpError {
                 status: StatusCode::FORBIDDEN,
                 reason: "user_not_allowed",
@@ -741,6 +770,8 @@ struct Token {
     /// Watch for a new revision without refreshing a usable token (SAW-12610).
     #[serde(default)]
     observe: bool,
+    #[serde(default)]
+    own_login: bool,
 }
 async fn token(
     State(server): Shared,
@@ -751,6 +782,9 @@ async fn token(
     let requested = input.as_ref().ok().map(|value| value.account_id.as_str());
     let machine = server.account_caller(&headers, requested).await?;
     let input = body(&server, input)?;
+    if input.own_login && !machine.linked {
+        return Err(server.error(StatusCode::FORBIDDEN, "loan_login_changed"));
+    }
     if machine.account.is_some() && input.previous_revision.is_some() {
         return Err(server.error(StatusCode::FORBIDDEN, "loan_cannot_force_refresh"));
     }
@@ -795,8 +829,19 @@ async fn token(
         })
         .await?;
     authorized?;
-    if let Some(recipient) = machine.borrowed_by {
-        access.user_id = recipient;
+    if machine.linked {
+        // An alias changes only the selector. The engine must have issued
+        // credentials for the authenticated user's own provider identity.
+        if access.user_id != machine.user
+            || !machine.account.as_ref().is_some_and(|row| {
+                row.user == access.user_id
+                    && row.id == access.account_id
+                    && row.account_uuid == access.identity.account_uuid
+                    && row.organization_uuid == access.identity.organization_uuid
+            })
+        {
+            return Err(server.error(StatusCode::FORBIDDEN, "loan_login_changed"));
+        }
         access.account_id = input.account_id;
     }
     Ok(private(access))
@@ -904,6 +949,8 @@ struct UsageQuery {
     account_id: String,
     #[serde(default)]
     cached: bool,
+    #[serde(default)]
+    own_login: bool,
 }
 async fn usage(
     State(server): Shared,
@@ -914,6 +961,9 @@ async fn usage(
     let machine = server
         .account_caller(&headers, Some(&input.account_id))
         .await?;
+    if input.own_login && !machine.linked {
+        return Err(server.error(StatusCode::FORBIDDEN, "loan_login_changed"));
+    }
     let account = machine.source_id(&input.account_id);
     let result = server
         .read_usage(&machine, account, input.cached, deadline)
@@ -1039,6 +1089,7 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/v1/devices", get(machines))
         .route("/v1/devices/revoke", post(revoke_machine))
         .route("/v2/anthropic/loans", get(loans::list).post(loans::lend))
+        .route("/v2/anthropic/loans/link", post(loans::link))
         .route("/v2/anthropic/loans/end", post(loans::end))
         .route("/v2/anthropic/accounts", get(accounts))
         .route("/v2/anthropic/resets", get(resets))

@@ -929,6 +929,21 @@ impl PostgresStore {
                 enabled: r.get(2),
             }))
     }
+    pub(super) async fn enabled_emails(
+        &self,
+        ids: &[&str],
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        let client = self.pool.get().await?;
+        Ok(client
+            .query(
+                "SELECT id, email FROM users WHERE id = ANY($1) AND enabled",
+                &[&ids],
+            )
+            .await?
+            .into_iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect())
+    }
     pub async fn users_by_email(&self, email: &str) -> Result<Vec<User>> {
         let client = self.pool.get().await?;
         Ok(client
@@ -1075,9 +1090,22 @@ impl PostgresStore {
         key: &str,
         row: &EnrollmentRow,
         audit: &[u8],
-    ) -> Result<()> {
+        approval: Option<(&Machine, OfferChange<'_>)>,
+    ) -> Result<bool> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
+        if let Some((issuer, change)) = approval {
+            let active = tx
+                .query_opt(
+                    "SELECT 1 FROM machines WHERE id = $1 AND user_id = $2
+                 AND token_hash = $3 AND NOT revoked FOR SHARE",
+                    &[&issuer.id, &change.owner, &issuer.token_hash],
+                )
+                .await?;
+            if active.is_none() || !Self::apply_offer(&tx, change).await? {
+                return Ok(false);
+            }
+        }
         let inserted = tx
             .execute(
                 "INSERT INTO enrollment (kind, key, lookup, sealed, expires_at)
@@ -1098,7 +1126,36 @@ impl PostgresStore {
             .context(crate::server::audit::AuditUnavailable)?;
         anyhow::ensure!(recorded == 1, crate::server::audit::AuditUnavailable);
         tx.commit().await?;
-        Ok(())
+        Ok(true)
+    }
+    pub(super) async fn link_loan(
+        &self,
+        key: &str,
+        expected: &[u8],
+        sealed: &[u8],
+        now: i64,
+        audit: &[u8],
+    ) -> Result<bool> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        if tx
+            .execute(
+                "UPDATE enrollment SET sealed = $4 WHERE kind = $1 AND key = $2
+             AND consumed_at IS NULL AND sealed = $3 AND expires_at > $5",
+                &[&PERSONAL_LOAN, &key, &expected, &sealed, &now],
+            )
+            .await?
+            != 1
+        {
+            return Ok(false);
+        }
+        let recorded = tx
+            .execute("INSERT INTO audit_events (sealed) VALUES ($1)", &[&audit])
+            .await
+            .context(crate::server::audit::AuditUnavailable)?;
+        anyhow::ensure!(recorded == 1, crate::server::audit::AuditUnavailable);
+        tx.commit().await?;
+        Ok(true)
     }
     pub(super) async fn end_loan(&self, key: &str, now: i64, audit: &[u8]) -> Result<LoanEnd> {
         let mut client = self.pool.get().await?;
@@ -1225,6 +1282,162 @@ impl PostgresStore {
             })
             .collect())
     }
+    pub(super) async fn workspace_loan_rows(
+        &self,
+        domain: &str,
+        now: i64,
+    ) -> Result<Vec<(String, EnrollmentRow)>> {
+        let client = self.pool.get().await?;
+        Ok(client
+            .query(
+                "SELECT e.key, e.lookup, e.sealed, e.expires_at FROM enrollment e
+             JOIN users u ON u.id = e.lookup AND u.enabled
+             WHERE e.kind = $1 AND e.consumed_at IS NULL AND e.expires_at > $2
+               AND lower(split_part(u.email, '@', 2)) = lower($3)",
+                &[&PERSONAL_LOAN, &now, &domain],
+            )
+            .await?
+            .into_iter()
+            .map(|r| {
+                (
+                    r.get(0),
+                    EnrollmentRow {
+                        lookup: r.get(1),
+                        sealed: r.get(2),
+                        expires_at: r.get(3),
+                        consumed: false,
+                    },
+                )
+            })
+            .collect())
+    }
+
+    /// Recheck the active grant, both users, issuing machine and incarnation
+    /// together. One batched read, no provider credentials or usage payloads.
+    pub(super) async fn workspace_loan_details(
+        &self,
+        sources: &[LoanSource],
+        now: i64,
+    ) -> Result<Vec<(usize, WorkspaceLoan)>> {
+        let client = self.pool.get().await?;
+        let keys: Vec<_> = sources.iter().map(|s| &s.key).collect();
+        let owners: Vec<_> = sources.iter().map(|s| &s.owner).collect();
+        let borrowers: Vec<_> = sources.iter().map(|s| &s.borrower).collect();
+        let accounts: Vec<_> = sources.iter().map(|s| &s.account).collect();
+        let incarnations: Vec<_> = sources.iter().map(|s| &s.incarnation).collect();
+        let machines: Vec<_> = sources.iter().map(|s| &s.machine).collect();
+        let hashes: Vec<_> = sources.iter().map(|s| &s.issuer_hash).collect();
+        Ok(client.query(
+            "SELECT a.alias, lender.email, borrower.email, e.expires_at, s.idx
+             FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[])
+               WITH ORDINALITY AS s(key, owner_id, borrower_id, account_id, incarnation, machine_id, issuer_hash, idx)
+             JOIN enrollment e ON e.kind = $8 AND e.key = s.key AND e.lookup = s.owner_id
+             JOIN users lender ON lender.id = s.owner_id AND lender.enabled
+             LEFT JOIN users borrower ON borrower.id = s.borrower_id
+             JOIN machines m ON m.id = s.machine_id AND m.user_id = s.owner_id
+               AND m.token_hash = s.issuer_hash AND NOT m.revoked
+             JOIN accounts a ON a.account_id = s.account_id AND a.incarnation = s.incarnation
+               AND a.user_id = s.owner_id AND NOT a.deleted
+             WHERE e.consumed_at IS NULL AND e.expires_at > $9
+               AND (s.borrower_id IS NULL OR borrower.enabled)",
+            &[&keys, &owners, &borrowers, &accounts, &incarnations, &machines, &hashes, &PERSONAL_LOAN, &now],
+        ).await?.into_iter().map(|r| {
+            let expiry: i64 = r.get(3);
+            ((r.get::<_, i64>(4) - 1) as usize, WorkspaceLoan { alias: r.get(0), lender: r.get(1), borrower: r.get(2),
+                expires_at: (expiry != i64::MAX).then_some(expiry) })
+        }).collect())
+    }
+
+    pub(super) async fn offers(
+        &self,
+        domain: &str,
+        offer: Option<&str>,
+    ) -> Result<Vec<ListedOffer>> {
+        let client = self.pool.get().await?;
+        Ok(client.query(
+            "SELECT a.account_id, a.incarnation, a.alias, u.id, u.email, e.lookup, e.sealed
+             FROM enrollment e JOIN accounts a ON e.key = a.account_id AND NOT a.deleted
+             JOIN users u ON u.id = a.user_id AND u.enabled
+             WHERE e.kind = $1 AND e.consumed_at IS NULL AND lower(split_part(u.email, '@', 2)) = lower($2)
+               AND ($3::text IS NULL OR e.lookup = $3)",
+            &[&WORKSPACE_OFFER, &domain, &offer],
+        ).await?.into_iter().map(|r| ListedOffer {
+            account: r.get(0), incarnation: r.get(1), alias: r.get(2), owner: r.get(3), email: r.get(4),
+            row: EnrollmentRow { lookup: r.get(5), sealed: r.get(6), expires_at: i64::MAX, consumed: false },
+        }).collect())
+    }
+
+    pub(super) async fn change_offer(&self, c: OfferChange<'_>) -> Result<bool> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let changed = Self::apply_offer(&tx, c).await?;
+        tx.commit().await?;
+        Ok(changed)
+    }
+
+    async fn apply_offer(tx: &tokio_postgres::Transaction<'_>, c: OfferChange<'_>) -> Result<bool> {
+        // The offer cannot be published after removal, replacement or a user disable.
+        if tx
+            .query_opt(
+                "SELECT 1 FROM accounts a
+             JOIN users u ON u.id = a.user_id AND u.enabled AND lower(u.email) = lower($4)
+             JOIN users participant ON participant.id = $5 AND participant.enabled AND lower(participant.email) = lower($6)
+             WHERE a.account_id = $1 AND a.incarnation = $2 AND a.user_id = $3 AND NOT a.deleted
+             FOR SHARE OF a, u, participant",
+                &[
+                    &c.account,
+                    &c.incarnation,
+                    &c.owner,
+                    &c.email,
+                    &c.member,
+                    &c.member_email,
+                ],
+            )
+            .await?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let wrote = if let Some(old) = c.expected {
+            tx.execute(
+                "UPDATE enrollment SET lookup = $3, sealed = $4,
+                   consumed_at = CASE WHEN $5 THEN (extract(epoch FROM now()) * 1000)::bigint END
+                 WHERE kind = $1 AND key = $2 AND sealed = $6",
+                &[
+                    &WORKSPACE_OFFER,
+                    &c.account,
+                    &c.row.lookup,
+                    &c.row.sealed,
+                    &c.row.consumed,
+                    &old,
+                ],
+            )
+            .await?
+        } else {
+            tx.execute(
+                "INSERT INTO enrollment (kind, key, lookup, sealed, expires_at)
+                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (kind, key) DO NOTHING",
+                &[
+                    &WORKSPACE_OFFER,
+                    &c.account,
+                    &c.row.lookup,
+                    &c.row.sealed,
+                    &c.row.expires_at,
+                ],
+            )
+            .await?
+        };
+        if wrote != 1 {
+            return Ok(false);
+        }
+        let recorded = tx
+            .execute("INSERT INTO audit_events (sealed) VALUES ($1)", &[&c.audit])
+            .await
+            .context(crate::server::audit::AuditUnavailable)?;
+        anyhow::ensure!(recorded == 1, crate::server::audit::AuditUnavailable);
+        Ok(true)
+    }
+
     pub async fn enrollment(
         &self,
         kind: &str,

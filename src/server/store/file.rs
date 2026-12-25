@@ -480,6 +480,16 @@ impl FileStore {
     pub fn user(&self, id: &str) -> Result<Option<User>> {
         Ok(self.read(|t| t.users.iter().find(|u| u.id == id).cloned()))
     }
+    pub(super) fn enabled_emails(&self, ids: &[&str]) -> Result<BTreeMap<String, String>> {
+        let ids: BTreeSet<_> = ids.iter().copied().collect();
+        Ok(self.read(|t| {
+            t.users
+                .iter()
+                .filter(|u| u.enabled && ids.contains(u.id.as_str()))
+                .map(|u| (u.id.clone(), u.email.clone()))
+                .collect()
+        }))
+    }
     pub fn users_by_email(&self, email: &str) -> Result<Vec<User>> {
         Ok(self.read(|t| {
             t.users
@@ -618,18 +628,50 @@ impl FileStore {
             t.enrollment.insert(slot(kind, key), row.clone());
         })
     }
-    pub(super) fn publish_loan(&self, key: &str, row: &EnrollmentRow, audit: &[u8]) -> Result<()> {
-        let inserted = self.transact(|t| {
+    pub(super) fn publish_loan(
+        &self,
+        key: &str,
+        row: &EnrollmentRow,
+        audit: &[u8],
+        approval: Option<(&Machine, OfferChange<'_>)>,
+    ) -> Result<bool> {
+        self.transact(|t| {
             let slot = slot(PERSONAL_LOAN, key);
             if t.enrollment.contains_key(&slot) {
-                return (false, false);
+                return (Err(anyhow::anyhow!("duplicate loan")), false);
+            }
+            if let Some((issuer, change)) = approval {
+                let active = t.machines.iter().any(|m| {
+                    m.id == issuer.id
+                        && m.user == change.owner
+                        && m.token_hash == issuer.token_hash
+                        && !m.revoked
+                });
+                if !active || !Self::apply_offer(t, change) {
+                    return (Ok(false), false);
+                }
             }
             t.enrollment.insert(slot, row.clone());
             t.audit.push(audit.to_vec());
-            (true, true)
-        })?;
-        anyhow::ensure!(inserted, "duplicate loan");
-        Ok(())
+            (Ok(true), true)
+        })?
+    }
+    pub(super) fn link_loan(
+        &self,
+        key: &str,
+        expected: &[u8],
+        sealed: &[u8],
+        now: i64,
+        audit: &[u8],
+    ) -> Result<bool> {
+        self.transact(|t| match t.enrollment.get_mut(&slot(PERSONAL_LOAN, key)) {
+            Some(row) if !row.consumed && row.expires_at > now && row.sealed == expected => {
+                row.sealed = sealed.to_vec();
+                t.audit.push(audit.to_vec());
+                (true, true)
+            }
+            _ => (false, false),
+        })
     }
     pub(super) fn end_loan(&self, key: &str, now: i64, audit: &[u8]) -> Result<LoanEnd> {
         self.transact(|t| match t.enrollment.get_mut(&slot(PERSONAL_LOAN, key)) {
@@ -704,6 +746,152 @@ impl FileStore {
                 .collect()
         }))
     }
+    pub(super) fn workspace_loan_rows(
+        &self,
+        domain: &str,
+        now: i64,
+    ) -> Result<Vec<(String, EnrollmentRow)>> {
+        let prefix = slot(PERSONAL_LOAN, "");
+        Ok(self.read(|t| {
+            let owners: BTreeSet<_> = t
+                .users
+                .iter()
+                .filter(|u| {
+                    u.enabled
+                        && u.email
+                            .split_once('@')
+                            .is_some_and(|(_, d)| d.eq_ignore_ascii_case(domain))
+                })
+                .map(|u| &u.id)
+                .collect();
+            t.enrollment
+                .range(prefix.clone()..)
+                .take_while(|(name, _)| name.starts_with(&prefix))
+                .filter(|(_, row)| {
+                    !row.consumed
+                        && row.expires_at > now
+                        && row.lookup.as_ref().is_some_and(|id| owners.contains(id))
+                })
+                .map(|(name, row)| (name[prefix.len()..].to_owned(), row.clone()))
+                .collect()
+        }))
+    }
+
+    pub(super) fn workspace_loan_details(
+        &self,
+        sources: &[LoanSource],
+        now: i64,
+    ) -> Result<Vec<(usize, WorkspaceLoan)>> {
+        Ok(self.read(|t| {
+            let users: BTreeMap<_, _> = t
+                .users
+                .iter()
+                .filter(|u| u.enabled)
+                .map(|u| (&u.id, &u.email))
+                .collect();
+            let machines: BTreeMap<_, _> = t
+                .machines
+                .iter()
+                .filter(|m| !m.revoked)
+                .map(|m| (&m.id, m))
+                .collect();
+            sources
+                .iter()
+                .enumerate()
+                .filter_map(|(index, s)| {
+                    let row = t.enrollment.get(&slot(PERSONAL_LOAN, &s.key))?;
+                    let account = t.accounts.get(&s.account)?;
+                    let machine = machines.get(&s.machine)?;
+                    if row.consumed
+                        || row.expires_at <= now
+                        || row.lookup.as_ref() != Some(&s.owner)
+                        || account.user != s.owner
+                        || account.incarnation != s.incarnation
+                        || machine.user != s.owner
+                        || machine.token_hash != s.issuer_hash
+                    {
+                        return None;
+                    }
+                    Some((
+                        index,
+                        WorkspaceLoan {
+                            alias: account.alias.clone(),
+                            lender: users.get(&s.owner)?.to_string(),
+                            borrower: match &s.borrower {
+                                Some(id) => Some(users.get(id)?.to_string()),
+                                None => None,
+                            },
+                            expires_at: (row.expires_at != i64::MAX).then_some(row.expires_at),
+                        },
+                    ))
+                })
+                .collect()
+        }))
+    }
+    pub(super) fn offers(&self, domain: &str, offer: Option<&str>) -> Result<Vec<ListedOffer>> {
+        let prefix = slot(WORKSPACE_OFFER, "");
+        Ok(self.read(|t| {
+            let owners: BTreeMap<_, _> = t
+                .users
+                .iter()
+                .filter(|u| {
+                    u.enabled
+                        && u.email
+                            .split_once('@')
+                            .is_some_and(|(_, d)| d.eq_ignore_ascii_case(domain))
+                })
+                .map(|u| (&u.id, &u.email))
+                .collect();
+            t.enrollment
+                .range(prefix.clone()..)
+                .take_while(|(name, _)| name.starts_with(&prefix))
+                .filter(|(_, r)| {
+                    !r.consumed && offer.is_none_or(|id| r.lookup.as_deref() == Some(id))
+                })
+                .filter_map(|(name, row)| {
+                    let a = t.accounts.get(name.strip_prefix(&prefix)?)?;
+                    Some(ListedOffer {
+                        account: a.id.clone(),
+                        incarnation: a.incarnation.clone(),
+                        alias: a.alias.clone(),
+                        owner: a.user.clone(),
+                        email: owners.get(&a.user)?.to_string(),
+                        row: row.clone(),
+                    })
+                })
+                .collect()
+        }))
+    }
+
+    pub(super) fn change_offer(&self, change: OfferChange<'_>) -> Result<bool> {
+        self.transact(|t| {
+            let changed = Self::apply_offer(t, change);
+            (changed, changed)
+        })
+    }
+
+    fn apply_offer(t: &mut Tables, change: OfferChange<'_>) -> bool {
+        let key = slot(WORKSPACE_OFFER, change.account);
+        let enabled = |id: &str, email: &str| {
+            t.users
+                .iter()
+                .any(|u| u.id == id && u.enabled && u.email.eq_ignore_ascii_case(email))
+        };
+        if !enabled(change.owner, change.email)
+            || !enabled(change.member, change.member_email)
+            || !t
+                .accounts
+                .get(change.account)
+                .is_some_and(|a| a.user == change.owner && a.incarnation == change.incarnation)
+            || t.enrollment.get(&key).map(|r| r.sealed.as_slice()) != change.expected
+        {
+            return false;
+        }
+        t.enrollment.insert(key, change.row.clone());
+        t.audit.push(change.audit.to_vec());
+        true
+    }
+
     pub fn enrollment(&self, kind: &str, key: &str, now: i64) -> Result<Option<EnrollmentRow>> {
         Ok(self.read(|t| {
             t.enrollment

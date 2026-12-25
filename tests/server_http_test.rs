@@ -58,8 +58,13 @@ async fn provider(
                 if profile.identity_down.load(Ordering::SeqCst) {
                     return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
                 }
-                let uuid = if headers.get("authorization").is_some_and(|h| h == "Bearer second") { "b" } else { "a" };
-                Ok(Json(json!({"account":{"uuid":uuid},"organization":{"uuid":"o"}})))
+                let (uuid, org) = match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                    Some("Bearer second") => ("b", "o"),
+                    Some("Bearer third") => ("c", "o"),
+                    Some("Bearer external") => ("d", "another-org"),
+                    _ => ("a", "o"),
+                };
+                Ok(Json(json!({"account":{"uuid":uuid},"organization":{"uuid":org}})))
             }),
         )
         .route(
