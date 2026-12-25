@@ -552,6 +552,14 @@ impl FileStore {
             (wrote, wrote)
         })
     }
+    pub(super) fn loan_issuer(&self, user: &str, id: &str) -> Result<Option<Machine>> {
+        Ok(self.read(|t| {
+            t.machines
+                .iter()
+                .find(|m| m.user == user && m.id == id && !m.revoked)
+                .cloned()
+        }))
+    }
     pub fn machine_by_token(&self, token_hash: &str) -> Result<Option<Machine>> {
         Ok(self.read(|t| {
             t.machines

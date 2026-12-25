@@ -190,7 +190,12 @@ kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server audit 
   `claudectl-server users` if an email is ambiguous. The target is a company login,
   which can differ from the email used for Claude.
   Loans last until revoked by default. Test with `--for 5m` for a short rollout check.
-  `loan_create` and `loan_end` audit events identify the machine and loan ID. Named
+  `loan_create` and `loan_end` audit events identify the machine and loan ID.
+  Changes from **Accounts → Loans** also record `dashboard:<email>` as the
+  actor. For creation the machine is the owner's selected enrollment. For return
+  or revocation from a browser the machine is `dashboard`. A review is sealed,
+  bound to the signed-in session and valid once for five minutes across replicas.
+  Never request or log the contents of a job file. Named
   token issues record the recipient machine and loan ID. File loan issues use
   `loan-<id>` as the machine. Either enrolled login can run `claudectl loans list`
   and `claudectl loans end LOAN_ID`. End every overlapping grant for a full cutoff

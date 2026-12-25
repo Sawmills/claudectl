@@ -1,7 +1,10 @@
 //! The browser projection for the claudectl account server. It receives only the
 //! secret-free snapshot; rendering never mutates accounts.
+mod loans;
 use super::enrollment::escape;
 use crate::accounts::Window;
+use crate::central::loans::{Summary, borrowed_id};
+pub(super) use loans::{lend_page, review_loan};
 
 const WORDMARK_ICON: &str = r#"<svg class="wordmark-icon" viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="2.5" stroke="currentColor" stroke-width="1.4"/><path d="M4.75 6.25L7 8.25L4.75 10.25M8.5 10.25H11.25" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 const CHEVRON_ICON: &str = r#"<svg class="chev" viewBox="0 0 12 12" width="12" height="12" fill="none" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
@@ -12,6 +15,7 @@ pub(super) struct Snapshot {
     pub server_time: i64,
     pub accounts: Vec<Account>,
     pub machines: Vec<Machine>,
+    pub loans: Option<Vec<Summary>>,
     /// This session's form token, for the action forms.
     pub csrf: String,
     /// The action that just finished, from the redirect after it.
@@ -97,6 +101,9 @@ impl Account {
     }
     /// A migration note only when it asks for something.
     fn migration(&self) -> &'static str {
+        if borrowed_id(&self.id).is_some() {
+            return "";
+        }
         match self.migration.as_str() {
             "pending" => "Migration pending",
             "unrotated" => "Migrated · old copies still valid",
@@ -348,6 +355,10 @@ fn ledger(snapshot: &Snapshot, names: &[String], now: i64) -> String {
             .fold(0.0_f64, f64::max);
         (rank, (highest * 100.0) as i64, names[i].clone())
     });
+    let mut outgoing = std::collections::HashMap::new();
+    for loan in snapshot.loans.iter().flatten().filter(|l| !l.borrowed) {
+        *outgoing.entry(loan.account_id.as_str()).or_insert(0) += 1;
+    }
     let mut rows = String::new();
     for i in order {
         let a = &accounts[i];
@@ -392,14 +403,34 @@ fn ledger(snapshot: &Snapshot, names: &[String], now: i64) -> String {
             (false, true) => "stale",
             (false, false) => "",
         };
-        let reset_btn = reset_control(snapshot, a, &names[i], &offers, now);
+        let (label, actions) = if let Some(id) = borrowed_id(&a.id) {
+            (
+                r#"<span class="loan-label">Borrowed</span>"#.to_string(),
+                format!(r##"<a class="button small ghost" href="#loan-{id}">View loan</a>"##),
+            )
+        } else {
+            let reset_btn = reset_control(snapshot, a, &names[i], &offers, now);
+            let label = match outgoing.get(a.id.as_str()) {
+                Some(n) => format!(
+                    r##"<a class="loan-label" href="#loans">{n} active loan{}</a>"##,
+                    if *n == 1 { "" } else { "s" }
+                ),
+                None => String::new(),
+            };
+            (
+                label,
+                format!(
+                    r#"{reset_btn}<a class="button small ghost" href="/accounts/manage?account={}">Manage</a>"#,
+                    escape(&a.id)
+                ),
+            )
+        };
         rows += &format!(
-            r#"<tr role="row" class="{row_class}"><td role="cell" class="cell-account"><div class="account-cell"><div class="account-title"><strong translate="no">{}</strong>{next_badge}</div>{note}</div></td><td role="cell" class="cell-usage">{}</td><td role="cell" class="cell-usage">{}</td>{fable}{resets_col}<td role="cell" class="cell-state"><div class="status"><span class="state {class}">{state}</span><span class="status-detail">{}</span></div></td><td role="cell" class="cell-actions"><div class="row-actions">{reset_btn}<a class="button small ghost" href="/accounts/manage?account={}">Manage</a></div></td></tr>"#,
+            r#"<tr role="row" class="{row_class}"><td role="cell" class="cell-account"><div class="account-cell"><div class="account-title"><strong translate="no">{}</strong>{next_badge}</div>{label}{note}</div></td><td role="cell" class="cell-usage">{}</td><td role="cell" class="cell-usage">{}</td>{fable}{resets_col}<td role="cell" class="cell-state"><div class="status"><span class="state {class}">{state}</span><span class="status-detail">{}</span></div></td><td role="cell" class="cell-actions"><div class="row-actions">{actions}</div></td></tr>"#,
             escape(&names[i]),
             window(a.window("5h"), "5-hour", now),
             window(a.window("week"), "7-day", now),
             observed(a, now),
-            escape(&a.id),
         );
     }
     let fable_head = if show_fable {
@@ -413,8 +444,8 @@ fn ledger(snapshot: &Snapshot, names: &[String], now: i64) -> String {
         ""
     };
     format!(
-        r#"<section class="section" aria-labelledby="accounts-title"><div class="section-head"><h2 id="accounts-title">Accounts <span class="count">{}</span></h2><a class="button small" href="/accounts/add">Add account</a></div><div class="panel ledger-panel"><table class="ledger" role="table" aria-labelledby="accounts-title"><thead role="rowgroup"><tr role="row"><th scope="col" class="col-account">Account</th><th scope="col" class="col-usage">5-hour window</th><th scope="col" class="col-usage">7-day window</th>{fable_head}{resets_head}<th scope="col" class="col-state">State</th><th scope="col" class="col-actions">Actions</th></tr></thead><tbody role="rowgroup">{rows}</tbody></table></div></section>"#,
-        accounts.len()
+        r##"<section class="section" aria-labelledby="accounts-title"><div class="section-head"><h2 id="accounts-title">Accounts <span class="count">{}</span></h2><div class="row-actions"><a class="button small ghost" href="#loans">Loans</a><a class="button small" href="/accounts/add">Add account</a></div></div><div class="panel ledger-panel"><table class="ledger" role="table" aria-labelledby="accounts-title"><thead role="rowgroup"><tr role="row"><th scope="col" class="col-account">Account</th><th scope="col" class="col-usage">5-hour window</th><th scope="col" class="col-usage">7-day window</th>{fable_head}{resets_head}<th scope="col" class="col-state">State</th><th scope="col" class="col-actions">Actions</th></tr></thead><tbody role="rowgroup">{rows}</tbody></table></div></section>"##,
+        accounts.len(),
     )
 }
 /// A one-button POST form with this session's token.
@@ -480,13 +511,18 @@ fn machines(snapshot: &Snapshot) -> String {
 
 pub(super) fn overview(snapshot: &Snapshot) -> String {
     // The same short names as the CLI: the domain goes when all accounts share it.
-    let names = crate::accounts::short_names(
+    let mut names = crate::accounts::short_names(
         &snapshot
             .accounts
             .iter()
             .map(|a| a.alias.as_str())
             .collect::<Vec<_>>(),
     );
+    for (account, name) in snapshot.accounts.iter().zip(&mut names) {
+        if borrowed_id(&account.id).is_some() {
+            name.clone_from(&account.alias);
+        }
+    }
     let done = match snapshot.done {
         Some(done) => format!(r#"<p class="flash" role="status">{done}</p>"#),
         None => String::new(),
@@ -497,6 +533,7 @@ pub(super) fn overview(snapshot: &Snapshot) -> String {
         has_accounts = !snapshot.accounts.is_empty(),
         answer = done + &answer(&snapshot.accounts, &names, snapshot.server_time),
         ledger = ledger(snapshot, &names, snapshot.server_time),
+        loans = loans::section(snapshot),
         machines = machines(snapshot)
     )
 }
@@ -525,7 +562,7 @@ pub(super) fn add_page(email: &str, csrf: &str) -> String {
         ),
     )
 }
-/// One account: Renew (a new Claude sign-in) and Remove (type the exact name).
+/// Manage one owned account. Borrowed accounts never reach this page.
 pub(super) fn manage_page(
     email: &str,
     alias: &str,
@@ -541,7 +578,7 @@ pub(super) fn manage_page(
         email,
         &escape(alias),
         &format!(
-            r#"<div class="action-block"><h2>Renew sign-in</h2><p>Sign in to Claude with this account again. Use it when its login needs attention.</p><form class="form" method="post" action="/accounts/renew">{csrf}<input type="hidden" name="account" value="{id}"><button class="button" type="submit">Renew the sign-in</button></form></div><div class="action-block danger-zone"><h2>Remove account</h2><p>{who} the accounts of this server. After the removal, running sessions on this account stop at their next token renewal.</p><form class="form" method="post" action="/accounts/remove">{csrf}<input type="hidden" name="account" value="{id}"><label for="confirm">Type <strong translate="no">{alias}</strong> to remove it</label><input id="confirm" name="confirm" required autocomplete="off" spellcheck="false"><button class="button danger" type="submit">Remove the account</button></form></div>"#,
+            r#"<div class="action-block"><h2>Renew sign-in</h2><p>Sign in to Claude with this account again. Use it when its login needs attention.</p><form class="form" method="post" action="/accounts/renew">{csrf}<input type="hidden" name="account" value="{id}"><button class="button" type="submit">Renew the sign-in</button></form></div><div class="action-block"><h2>Personal loans</h2><p>Lend this account to another login you control or to a job. You keep access.</p><a class="button loan-link" href="/accounts/loans/new?account={id}">Lend account</a></div><div class="action-block danger-zone"><h2>Remove account</h2><p>{who} the accounts of this server. After the removal, running sessions on this account stop at their next token renewal.</p><form class="form" method="post" action="/accounts/remove">{csrf}<input type="hidden" name="account" value="{id}"><label for="confirm">Type <strong translate="no">{alias}</strong> to remove it</label><input id="confirm" name="confirm" required autocomplete="off" spellcheck="false"><button class="button danger" type="submit">Remove the account</button></form></div>"#,
             csrf = csrf_field(csrf),
             id = escape(id),
             alias = escape(alias),
@@ -626,6 +663,7 @@ mod tests {
             server_time: NOW,
             accounts,
             machines,
+            loans: Some(vec![]),
             csrf: "form-token".into(),
             done: None,
             browser_resets: false,

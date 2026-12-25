@@ -35,6 +35,34 @@ give access to another company login you control on the same server or provide a
 private credential for a job. The owning login keeps access. The refresh grant
 stays in the original vault.
 
+#### Manage loans in the dashboard
+
+Sign in to `/accounts` and choose **Loans → Lend account**. To start with a
+specific account, choose **Manage → Lend account** on its row.
+
+1. Choose **Another login** and enter its company email or user ID, or choose
+   **Job file** for a private download. A second login must already be enabled
+   and allowed on this server.
+2. Choose one of your accounts and a connected issuing machine. Revoking that
+   machine invalidates every loan issued through it. Keep `unlimited` or enter a
+   duration such as `2h` or `30d`.
+3. Choose **Review loan** and check the recipient, account, machine and duration.
+   Confirm within five minutes. Creating, revoking and returning loans require
+   a company sign-in within the last ten minutes. If asked to sign in again,
+   return to **Loans** to restart the action.
+4. For a job, select **Create and download file**. Save the file in a private
+   directory outside source control. Browsers may give downloads wider
+   permissions than the CLI accepts. Run `chmod 600 path/to/file.token` with the
+   actual path, then follow [the job instructions](#lend-to-a-job-with-a-private-file).
+   The file is available only once. If the download fails, check **Loans** and
+   revoke the undelivered loan before creating another.
+
+**Loans** shows the same active grants as `claudectl loans list`. Check the ID
+when several loans cover the same account. Choose **Revoke** as the lender or
+**Return** as the borrower and confirm. The borrower also sees the account once
+in **Accounts**, marked **Borrowed**, with its cached usage and a link to the
+loan's run command. The dashboard does not poll Claude for these readings.
+
 #### Lend to another login
 
 Both logins must be enabled and allowed on the server. Connect each login once in

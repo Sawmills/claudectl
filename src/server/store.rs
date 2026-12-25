@@ -372,6 +372,14 @@ impl Store {
     pub async fn machines(&self, user: &str) -> Result<Vec<MachineSummary>> {
         dispatch!(self, machines(user))
     }
+    /// Bind a browser-issued loan to one of the owner's active enrollments.
+    /// The verifier stays server-side, separate from machine listings.
+    pub(super) async fn loan_issuer(&self, user: &str, id: &str) -> Result<Option<Machine>> {
+        if id == "shared-service-account" {
+            return Ok(None);
+        }
+        dispatch!(self, loan_issuer(user, id))
+    }
     /// Record that an active machine was seen at `now`, unless it was within
     /// `SEEN_EVERY_MS`: true only when this call wrote.
     pub async fn seen_machine(&self, id: &str, now: i64) -> Result<bool> {

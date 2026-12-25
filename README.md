@@ -189,6 +189,11 @@ A reset requires fresh usage data and a usable offer (an exhausted window includ
 
 ### Use One Claude Account Across Your Logins and Jobs
 
+Open **Accounts → Loans → Lend account** in the server dashboard. Choose
+**Another login** or **Job file**, review the details and confirm. The same
+loans appear in the CLI and dashboard. Owners can revoke loans and borrowers
+can return them.
+
 ```sh
 claudectl loans lend work --to alternate@example.com
 claudectl loans lend work --for 2h
@@ -212,7 +217,7 @@ claudectl server revoke MACHINE_ID               # Stop a machine from obtaining
 claudectl server migrate --all --exclusive-owner # Fenced migration of saved profiles to the server
 ```
 
-You can also manage accounts, usage, resets, and devices from the account server's browser dashboard. See the [Account Server Guide](docs/account-server.md).
+You can also manage accounts, usage, loans, resets, and devices from the account server's browser dashboard. See the [Account Server Guide](docs/account-server.md).
 
 ### Unattended Jobs, Lanes, and Pinned Execution
 

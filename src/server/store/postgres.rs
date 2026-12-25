@@ -981,6 +981,18 @@ impl PostgresStore {
             .await?
             == 1)
     }
+    pub(super) async fn loan_issuer(&self, user: &str, id: &str) -> Result<Option<Machine>> {
+        let client = self.pool.get().await?;
+        Ok(client
+            .query_opt(
+                "SELECT id, user_id, token_hash, revoked, last_seen_at FROM machines
+                 WHERE user_id = $1 AND id = $2 AND NOT revoked",
+                &[&user, &id],
+            )
+            .await?
+            .as_ref()
+            .map(machine_row))
+    }
     pub async fn machine_by_token(&self, token_hash: &str) -> Result<Option<Machine>> {
         let client = self.pool.get().await?;
         Ok(client

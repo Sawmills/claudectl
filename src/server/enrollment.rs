@@ -146,13 +146,13 @@ struct Session {
     user: String,
     email: String,
     /// When the person signed in (ms). Missing on sessions from before SAW-12695: they count
-    /// as old, so Remove and Revoke ask for a new sign-in.
+    /// as old, so destructive actions and loan changes ask for a new sign-in.
     #[serde(default)]
     signed_in_at: Option<i64>,
 }
-/// Remove and Revoke need a sign-in this recent (ms).
+/// Destructive actions and loan changes need a sign-in this recent (ms).
 pub(super) const REAUTH_MS: i64 = 600_000;
-/// Whether a sign-in at `signed_in_at` is recent enough for Remove and Revoke.
+/// Whether a sign-in at `signed_in_at` is recent enough for sensitive actions.
 pub(super) fn recent_sign_in(signed_in_at: Option<i64>, now: i64) -> bool {
     // The replica that saw the sign-in may run up to a minute ahead of this one.
     signed_in_at.is_some_and(|at| at - now <= 60_000 && now - at <= REAUTH_MS)
@@ -431,6 +431,36 @@ fn dashboard_error_page(error: HttpError, fallback_link: &str) -> Response {
         "login_incomplete_grant_retained" => (
             "Claude sign-in needs another check",
             "Open Accounts to check whether the account was saved. If it still needs a sign-in, try again.",
+            BACK_TO_ACCOUNTS,
+        ),
+        "loan_user_ambiguous" => (
+            "Several logins use this email",
+            "Use the exact company user ID for the login you want to lend to.",
+            BACK_TO_ACCOUNTS,
+        ),
+        "loan_user_unavailable" | "loan_same_user" | "invalid_loan_destination" => (
+            "Check the other login",
+            "Enter a different enabled login on this server. Use the exact company email or user ID.",
+            BACK_TO_ACCOUNTS,
+        ),
+        "invalid_loan_duration" => (
+            "Check the duration",
+            "Enter a positive duration such as 30m, 2h, 30d or 2w. Use unlimited to keep the loan until you end it.",
+            BACK_TO_ACCOUNTS,
+        ),
+        "loan_requires_enrolled_machine" => (
+            "Choose a connected machine",
+            "The loan needs an active machine on your login. Connect one and start again.",
+            BACK_TO_ACCOUNTS,
+        ),
+        "loan_account_changed" | "loan_review_expired" => (
+            "Review this loan again",
+            "The details changed or the review expired. Each review works once for five minutes. Check your active loans before trying again.",
+            BACK_TO_ACCOUNTS,
+        ),
+        "loan_not_found" => (
+            "Loan unavailable",
+            "Check your active loans. This loan may have ended or expired.",
             BACK_TO_ACCOUNTS,
         ),
         _ => (

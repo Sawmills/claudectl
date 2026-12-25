@@ -1286,7 +1286,8 @@ progress.meter.warn::-moz-progress-bar {
   font-size: var(--t-sm);
   font-weight: 500;
 }
-.form input {
+.form input,
+.form select {
   width: 100%;
   min-height: 36px;
   padding: 6px 12px;
@@ -1296,7 +1297,8 @@ progress.meter.warn::-moz-progress-bar {
   color: var(--ink);
   font: inherit;
 }
-.form input:focus-visible {
+.form input:focus-visible,
+.form select:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
   background: var(--surface);
@@ -1309,8 +1311,125 @@ progress.meter.warn::-moz-progress-bar {
   margin-bottom: var(--s4);
 }
 
+/* Personal loans */
+.loans,
+.loan-row {
+  scroll-margin-top: var(--s4);
+}
+.loan-row {
+  display: grid;
+  grid-template-columns:
+    minmax(0, 1fr) minmax(0, 1.3fr) minmax(12rem, 0.85fr)
+    auto;
+  align-items: center;
+  gap: var(--s2) var(--s4);
+  padding: var(--s4);
+  font-size: var(--t-sm);
+  overflow-wrap: anywhere;
+}
+.loan-row + .loan-row,
+.loan-list + .loan-empty {
+  border-top: 1px solid var(--line);
+}
+.loan-row:target {
+  background: var(--accent-row);
+  box-shadow: inset 3px 0 var(--accent);
+}
+.loan-account,
+.loan-party,
+.loan-term {
+  display: grid;
+  gap: 2px;
+}
+.loan-account strong {
+  font-size: var(--t-base);
+}
+.loan-label {
+  color: var(--accent);
+  font-weight: 500;
+  font-size: var(--t-xs);
+  justify-self: start;
+}
+.loan-empty {
+  padding: var(--s4);
+  color: var(--ink-2);
+  font-size: var(--t-sm);
+}
+.loan-extra {
+  grid-column: 1 / -1;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--s2) var(--s4);
+}
+.loan-extra .command {
+  max-width: 50%;
+}
+.loan-id,
+.loan-note,
+.loan-review small {
+  color: var(--ink-3);
+  font-size: var(--t-xs);
+}
+.loan-id summary {
+  cursor: pointer;
+}
+.loan-id p {
+  margin-block: var(--s1);
+}
+.loan-link,
+.loan-type {
+  margin-top: var(--s3);
+}
+.loan-type {
+  display: inline-flex;
+  border-radius: var(--radius);
+  background: var(--sunken);
+  padding: 3px;
+}
+.loan-type a {
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  color: var(--ink-2);
+  font-size: var(--t-sm);
+  font-weight: 500;
+  text-decoration: none;
+}
+.loan-type a[aria-current] {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-sm);
+}
+.loan-form {
+  grid-template-columns: minmax(0, 1fr);
+  max-width: none;
+}
+.loan-form label:not(:first-of-type),
+.loan-form .button,
+.action-page > .loan-hint {
+  margin-top: var(--s2);
+}
+.loan-review {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--s3) var(--s4);
+  padding-block: var(--s4);
+  margin-bottom: var(--s4);
+  border-block: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.loan-review dt {
+  color: var(--ink-2);
+}
+.loan-review small {
+  display: block;
+  margin-top: var(--s1);
+}
+
 /* Empty state rules */
-.section:not(:has(tbody tr)):not(:has(details)):not(:has(.machines-empty)) {
+.section:not(.loans):not(:has(tbody tr)):not(:has(details)):not(
+    :has(.machines-empty)
+  ) {
   display: none;
 }
 table:has(> tbody:empty) {
@@ -1336,6 +1455,34 @@ table:has(> tbody:empty) {
 }
 
 @media (max-width: 860px) {
+  .loan-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+  }
+  .loan-party,
+  .loan-term {
+    grid-column: 1 / -1;
+  }
+  .loan-term {
+    display: flex;
+    align-items: baseline;
+    gap: var(--s2);
+  }
+  .loan-row > .confirm-menu {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .loan-row > .confirm-menu[open] {
+    grid-column: 1 / -1;
+    grid-row: auto;
+  }
+  .loan-extra {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .loan-extra .command {
+    max-width: 100%;
+  }
   .ledger,
   .ledger tbody,
   .ledger tr,

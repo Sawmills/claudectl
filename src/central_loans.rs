@@ -68,9 +68,9 @@ pub enum Command {
 }
 
 #[derive(Clone, Copy)]
-pub struct Lifetime(Option<u64>);
+pub struct Lifetime(pub(crate) Option<u64>);
 
-fn duration(input: &str) -> Result<Lifetime, String> {
+pub(crate) fn duration(input: &str) -> Result<Lifetime, String> {
     let input = input.trim();
     if matches!(input, "unlimited" | "never" | "forever") {
         return Ok(Lifetime(None));
