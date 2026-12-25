@@ -1,11 +1,44 @@
 # claudectl account server: staging runbook
 
 Staging covers Amir's own Claude subscription accounts (SAW-12454). The checked-in
-manifest allows a single company login. [Personal loans](account-server.md#personal-loans)
-support the owner's jobs and additional enrolled logins on the same server.
+manifest allows a single company login. [Account loans](account-server.md#account-loans)
+support approved aliases for other users and private files for the owner’s jobs.
 
 See the [account server guide](account-server.md) for commands, session behavior,
 and migration.
+
+## Workspace loans
+
+For two specific people, repeat `--allow-user EMAIL` for each person on every
+replica. They can lend directly without enabling a directory. To allow lending
+throughout one workspace, upgrade every replica first and configure `serve`
+consistently. Add `--allow-workspace-domain example.com --show-workspace-loans`
+to the existing command with `--sso-config`, using your exact workspace domain.
+Keep the existing storage, key, listener and public URL options.
+
+- `--allow-workspace-domain` admits verified SSO users in exactly one domain.
+  The SSO config must restrict both `allowed_domains` and `allowed_hosted_domains`
+  to that domain. Google defaults the hosted domain list to `allowed_domains`.
+  Sign-in requires a verified email and a matching signed `hd` claim. Manual
+  users and shared service credentials still require `--allow-user`.
+- `--show-workspace-loans` enables members to lend to one another, publish
+  offers and request accounts. **It also exposes active loan metadata** to
+  signed-in members, including account aliases, participants' emails, job file
+  labels and expiry. Membership alone gives no access to another user's account.
+- A workspace loan requires the same enabled workspace on every use. Turning
+  the feature off suspends those grants. Re-enabling it can restore unexpired
+  loans. End grants explicitly for a permanent cutoff. Loans made between two
+  explicitly allowed logins continue to require both individual permissions.
+- For a named loan, each participant needs their own provider account in
+  the same Claude organization. The borrower uses their own quota. Approval
+  alone cannot provide a seat or access to another user's credentials.
+- Verify with two company logins and a short approval. Confirm that approval
+  alone adds no alias to the recipient's `claudectl server accounts`. Choose
+  **Use my login** under **Your loans** and confirm that the alias and the
+  borrower's own login show the same provider identity. Return the loan and
+  verify that only the alias disappears. Approval writes `request_approved`
+  and `loan_create` together. Linking writes `loan_link` atomically with the
+  selected login. Listing, requesting, declining and closing never link a login.
 
 ## Components
 
@@ -183,14 +216,18 @@ kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server revoke
 kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server audit --key-file /keys/vault-key
 ```
 
-- **Personal loans.** Upgrade every server replica and the CLI before issuing loans.
+- **Account loans.** Upgrade every server replica and the CLI before issuing loans.
   No schema migration is needed. The enrollment store holds encrypted loan records.
-  For each additional login, repeat `--allow-user EMAIL` on every replica and connect
+  End existing named loans before an upgrade. Earlier grants cannot be linked or
+  used on the new server. The participants can still end them. Avoid mixed
+  versions because older replicas still honor grants from the previous version
+  and cannot interpret the new approvals.
+  For individual access, repeat `--allow-user EMAIL` on every replica and connect
   that login once before lending to it. Verify the exact identity with
   `claudectl-server users` if an email is ambiguous. The target is a company login,
   which can differ from the email used for Claude.
   Loans last until revoked by default. Test with `--for 5m` for a short rollout check.
-  `loan_create` and `loan_end` audit events identify the machine and loan ID.
+  `loan_create`, `loan_link` and `loan_end` audit events identify the machine and loan ID.
   Changes from **Accounts → Loans** also record `dashboard:<email>` as the
   actor. For creation the machine is the owner's selected enrollment. For return
   or revocation from a browser the machine is `dashboard`. A review is sealed,

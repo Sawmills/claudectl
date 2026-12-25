@@ -3,8 +3,9 @@
 A company server holds Claude refresh credentials. Each enrolled machine receives
 only access tokens. Claude-only users install `claudectl` and Claude Code; they do
 not need Codex or an OpenAI account. The server is the `claudectl-server` binary in
-this repository, built with `--features server`. It serves only the company emails
-given with `--allow-user`; the staging deployment allows one person.
+this repository, built with `--features server`. Operators can admit individual emails with
+`--allow-user` or verified members of one SSO workspace. The staging manifest
+allows one person.
 
 ## Commands
 
@@ -28,29 +29,43 @@ claudectl server disconnect
 `accounts`, `status` and `devices` print tables; add `--json` for the raw JSON.
 `claudectl status` (without `server`) shows local and server accounts in one table.
 
-### Personal loans
+<a id="personal-loans"></a>
 
-Each loan covers one Claude account. **By default it never expires.** A loan can
-give access to another company login you control on the same server or provide a
-private credential for a job. The owning login keeps access. The refresh grant
-stays in the original vault.
+### Account loans
+
+A named loan approves a time-limited or revocable alias, such as `alex/work`.
+The borrower explicitly links a different Claude account they already control
+in the same provider organization. The server checks the organization and
+account IDs verified at Claude sign-in. Matching company email domains alone
+are insufficient. The borrower uses their own credentials, usage data and
+provider limits. Approval grants neither a new seat nor the owner's quota.
+
+A separate **Job file** option is for the owner's unattended jobs.
+
+Both users must be enabled. The operator can list both emails explicitly, or
+[enable lending for one verified workspace](account-server-runbook.md#workspace-loans).
+Direct loans last until ended unless you set a duration.
 
 #### Manage loans in the dashboard
 
-Sign in to `/accounts` and choose **Loans → Lend account**. To start with a
+Sign in to `/accounts` and choose **Lend account** under **Loans** or **Your loans**. To start with a
 specific account, choose **Manage → Lend account** on its row.
 
-1. Choose **Another login** and enter its company email or user ID, or choose
-   **Job file** for a private download. A second login must already be enabled
-   and allowed on this server.
+1. Choose **Another login** and enter the borrower's company email or user ID.
+   Ask them to sign in to this server first. For a job, choose **Job file**.
 2. Choose one of your accounts and a connected issuing machine. Revoking that
    machine invalidates every loan issued through it. Keep `unlimited` or enter a
    duration such as `2h` or `30d`.
 3. Choose **Review loan** and check the recipient, account, machine and duration.
-   Confirm within five minutes. Creating, revoking and returning loans require
+   Confirm within five minutes. Creating, linking, revoking and returning loans require
    a company sign-in within the last ten minutes. If asked to sign in again,
    return to **Loans** to restart the action.
-4. For a job, select **Create and download file**. Save the file in a private
+4. For another login, the recipient opens **Your loans** (or **Loans**),
+   chooses an eligible login and selects **Use my login**. If none appears,
+   add or renew a Claude login in the same organization. Only the recipient
+   sees their login choices. A link is permanent for this loan. To change it,
+   end the loan and request a new one.
+5. For a job, select **Create and download file**. Save the file in a private
    directory outside source control. Browsers may give downloads wider
    permissions than the CLI accepts. Run `chmod 600 path/to/file.token` with the
    actual path, then follow [the job instructions](#lend-to-a-job-with-a-private-file).
@@ -59,49 +74,72 @@ specific account, choose **Manage → Lend account** on its row.
 
 **Loans** shows the same active grants as `claudectl loans list`. Check the ID
 when several loans cover the same account. Choose **Revoke** as the lender or
-**Return** as the borrower and confirm. The borrower also sees the account once
-in **Accounts**, marked **Borrowed**, with its cached usage and a link to the
-loan's run command. The dashboard does not poll Claude for these readings.
+**Return** as the borrower and confirm. A linked alias appears in **Accounts**
+with the linked login's cached usage. Automatic selection and the dashboard
+capacity count include the underlying login only once.
 
-#### Lend to another login
+#### Request an account from a workspace member
 
-Both logins must be enabled and allowed on the server. Connect each login once in
-its own environment. From the owning login, run
+When workspace loans are enabled, **Open for requests** shows only the accounts
+owners choose to list. Direct lending works without listing an account.
+
+1. The owner chooses **Manage → Open for requests** on one account. Everyone
+   in the workspace sees the alias and owner's email.
+2. The borrower selects **Request access**. The request is visible to the owner
+   and requester. The borrower can withdraw it until approval.
+3. The owner selects **Lend account** next to that request, chooses an issuing
+   machine and duration (initially `2h`), then selects **Review loan**. Check the
+   account and exact borrower before confirming **Lend account**. The owner
+   can also decline the request.
+4. The borrower opens **Your loans**, chooses a matching login and clicks
+   **Use my login**. This makes the alias available on their enrolled machines.
+   If needed, use the connection command on that page and sign in as the same user.
+5. **Last request approved** stays visible after the loan ends. Check **Your
+   loans** for current access. Choose **Dismiss reply** to request again.
+   Closing the offer or dismissing a reply leaves existing loans in place.
+   To end access, use **Revoke** or **Return** on the loan.
+
+**Workspace loans** shows active account aliases, lender and borrower emails
+(or **Job file**) and expiry to everyone in that workspace. This includes direct
+loans between members. The directory gives viewers no additional account access.
+A loan to an address outside the workspace stays out of the directory.
+
+#### Lend to another user from the CLI
+
+Connect each user once in their own environment. The owner runs
 
 ```sh
-claudectl loans lend work --to alternate@example.com
+claudectl loans lend work --to teammate@example.com --for 2h
 claudectl loans list
 ```
 
 Use an exact company email or a company user ID from `claudectl-server users`.
 The server matches email without regard to case. If several identities use the
 same email, specify the ID. Each grant is bound to that identity. The command
-prints the name to use from the second login. For example, if the owner is
-`alex@example.com`, the second login can run
+prints the approved name. For example, if the owner is `alex@example.com`
+and the recipient already has a login called `team` in that Claude organization,
+the recipient runs
 
 ```sh
+claudectl loans list
+claudectl loans link LOAN_ID team
 claudectl server accounts
 claudectl status alex/work
 claudectl run alex/work
 claudectl use alex/work
 ```
 
-Use the printed name if the server needs a user ID to disambiguate the owner.
-The borrowed account appears on the recipient's enrolled machines and participates
-in normal account selection. It uses that login's existing machine credential.
-No file is issued, and `--to` and `--out` cannot be combined. Shared service
-credentials do not inherit incoming loans.
-
-Repeat `lend` for more accounts or logins. There is no cap on concurrent loans.
-Overlapping grants for the same account appear once in the recipient's catalog.
-Each has its own ID. End all of them to remove access to that account. The
-recipient can read usage and run Claude. Only the owner can lend the account,
-force credential rotation, renew it, apply a reset or remove it.
+Use the exact login name and ID from the list. The alias is available only
+after linking. Only explicitly naming an alias selects it. If several loans
+for the same alias point to the same login, it appears once. If they point
+to different logins, return the conflicting loans before running the alias.
+Use the underlying login for management actions. Shared service credentials
+do not inherit aliases. Named loans never issue a credential file.
 
 #### Set an expiry or end a loan
 
 ```sh
-claudectl loans lend work --to alternate@example.com --for 30d
+claudectl loans lend work --to teammate@example.com --for 30d
 claudectl loans list --json
 claudectl loans end LOAN_ID
 ```
@@ -113,15 +151,18 @@ Timed loans accept a positive number of seconds, minutes, hours, days or weeks
 keep their original deadline. Loan duration does not change provider usage limits.
 
 Either enrolled login can list and end its loans. In JSON, `borrowed: true` marks
-an incoming loan. `claudectl server loans` accepts the same commands. If a creation
+an incoming loan. Its `login.state` is `choose`, `linked`, `conflict` or
+`unavailable`. Only an active linked alias appears in the catalog.
+`claudectl server loans` accepts the same commands. If a creation
 response is lost, check `claudectl loans list` before retrying.
 
 The server checks both logins, the issuing machine and the original account before
 issuing tokens. Revoking the issuing machine or removing the original account
-invalidates the loan. Recreating an alias does not restore it. Disabling a login
+invalidates the loan. Removing the linked login disables the alias. Recreating
+either account under the same name does not reconnect it. Disabling a login
 blocks access while it is disabled.
 
-**Expiry and revocation stop new token issuance.** They cannot recall an already
+**Expiry and revocation stop new issuance through the loan.** The borrower retains their own login. They cannot recall an already
 issued Claude access token or terminate a running job. Stop the job separately for an
 immediate cutoff.
 
@@ -834,8 +875,10 @@ claudectl-server audit --key-file /keys/vault-key
   holder refreshes, and every write a refresh makes checks the lease. Another replica waits
   up to 35 s for the new token and then answers 503 `refresh_in_progress`; machines retry.
   A provider response is kept before it is parsed, so a stop never forces a replay.
-- **Access.** A request needs an enrolled machine token, an enabled company user, and an
-  email on the allow list. A network listener needs an HTTPS origin and company SSO. With
+- **Access.** A machine needs an enrolled token and an enabled company user
+  admitted by email or by verified workspace membership. Manual enrollment and
+  shared service accounts still require explicit emails. A network listener
+  needs an HTTPS origin and company SSO. With
   the Google issuer, the signed `hd` claim must match `allowed_hosted_domains` (default:
   `allowed_domains`), and `email_verified` must be true. Users key on issuer and subject.
   Enrollment state lives in the store and is consumed once, so any replica can serve it.
@@ -865,7 +908,7 @@ claudectl-server audit --key-file /keys/vault-key
   `dashboard_login_start` or `dashboard_login_complete`. The `reason` field
   identifies the failure, and the dashboard shows how to recover.
   Dashboard actions (`account_remove`, `machine_revoke`, `account_reset`, `loan_create`,
-  `loan_end`) and every Google sign-in that the
+  `loan_link`, `loan_end`) and every Google sign-in that the
   provider answered (`dashboard_sign_in`, `enroll_sign_in`) also write one line, with the
   person as `actor` (`dashboard:<email>` or `enrollment:<email>`; a refusal names the person
   only once the email is a verified company email, as for `user_not_allowed`) and, for a refused
