@@ -444,8 +444,8 @@ impl Store {
     pub(super) async fn end_loan(&self, key: &str, now: i64, audit: &[u8]) -> Result<LoanEnd> {
         dispatch!(self, end_loan(key, now, audit))
     }
-    /// Review forms are disposable. Reclaim expired and used reviews with the
-    /// next insert, leaving grants, audit records and sign-in state alone.
+    /// Retire completed and expired reviews with the next insert. Keep their
+    /// keys, deadlines and consumption markers, erasing only the sealed payload.
     pub(super) async fn put_loan_review(
         &self,
         key: &str,

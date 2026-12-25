@@ -195,8 +195,9 @@ kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server audit 
   actor. For creation the machine is the owner's selected enrollment. For return
   or revocation from a browser the machine is `dashboard`. A review is sealed,
   bound to the signed-in session and valid once for five minutes across replicas.
-  Preparing a new review clears used and expired review records (up to 64 per
-  write in PostgreSQL). This leaves loans and audit records intact.
+  Preparing a new review erases the sealed contents of used and expired reviews
+  (up to 64 per write in PostgreSQL). Each row keeps its key, expiry and
+  consumption marker. This leaves loans and audit records intact.
   The server commits each new loan and its audit event together. If PostgreSQL
   rejects an audit insert when a loan ends, the server records the sealed event
   in the enrollment table as `loan_end_audit` in the same transaction as the

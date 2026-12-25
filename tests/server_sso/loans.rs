@@ -459,7 +459,7 @@ async fn a_postgres_audit_outage_blocks_new_loans_but_preserves_revocation_and_i
 }
 
 #[tokio::test]
-async fn preparing_a_review_prunes_only_consumed_and_expired_loan_reviews() {
+async fn preparing_a_review_keeps_markers_for_consumed_and_expired_reviews() {
     use claudectl::server::store::EnrollmentRow;
 
     const KIND: &str = "dashboard_loan_review";
@@ -474,7 +474,7 @@ async fn preparing_a_review_prunes_only_consumed_and_expired_loan_reviews() {
         expires_at: 1,
         consumed: false,
     };
-    for kind in [KIND, "session", "personal_loan"] {
+    for kind in [KIND, "session", "personal_loan", "loan_end_audit"] {
         store.put_enrollment(kind, "old", &row).await.unwrap();
     }
     let used = EnrollmentRow {
@@ -491,12 +491,27 @@ async fn preparing_a_review_prunes_only_consumed_and_expired_loan_reviews() {
     );
 
     let latest = l.review(Some(OTHER), "30m").await;
-    // Reading at time zero distinguishes removal from expiry filtering.
-    for key in ["old", "used"] {
-        assert!(store.enrollment(KIND, key, 0).await.unwrap().is_none());
+    // Read before the original expiry to distinguish a tombstone from a
+    // missing row. Even a stale clock must not make the old review usable.
+    for (key, expiry) in [("old", 1), ("used", i64::MAX)] {
+        let marker = store.enrollment(KIND, key, 0).await.unwrap().unwrap();
+        assert!(marker.consumed);
+        assert!(marker.sealed.is_empty());
+        assert_eq!(marker.expires_at, expiry);
+        assert_eq!(marker.lookup.as_deref(), Some("retired"));
+        assert!(
+            store
+                .consume_enrollment(KIND, key, 0)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
-    for kind in ["session", "personal_loan"] {
-        assert!(store.enrollment(kind, "old", 0).await.unwrap().is_some());
+    for kind in ["session", "personal_loan", "loan_end_audit"] {
+        let untouched = store.enrollment(kind, "old", 0).await.unwrap().unwrap();
+        assert!(!untouched.consumed);
+        assert_eq!(untouched.sealed, vec![1]);
+        assert_eq!(untouched.expires_at, 1);
     }
     assert_eq!(l.confirm(CREATE, &first).await.status(), 409);
     for review in [&active, &latest] {

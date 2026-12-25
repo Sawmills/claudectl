@@ -643,12 +643,26 @@ impl FileStore {
     }
     pub(super) fn put_loan_review(&self, key: &str, row: &EnrollmentRow, now: i64) -> Result<()> {
         let prefix = slot(LOAN_REVIEW, "");
-        self.write(|t| {
-            t.enrollment.retain(|name, r| {
-                !name.starts_with(&prefix) || (!r.consumed && r.expires_at > now)
-            });
-            t.enrollment.insert(slot(LOAN_REVIEW, key), row.clone());
-        })
+        let inserted = self.transact(|t| {
+            let slot = slot(LOAN_REVIEW, key);
+            if t.enrollment.contains_key(&slot) {
+                return (false, false);
+            }
+            for (name, r) in t.enrollment.range_mut(prefix.clone()..) {
+                if !name.starts_with(&prefix) {
+                    break;
+                }
+                if r.lookup.is_none() && (r.consumed || r.expires_at <= now) {
+                    r.consumed = true;
+                    r.sealed.clear();
+                    r.lookup = Some("retired".into());
+                }
+            }
+            t.enrollment.insert(slot, row.clone());
+            (true, true)
+        })?;
+        anyhow::ensure!(inserted, "duplicate loan review");
+        Ok(())
     }
     pub fn find_enrollment(
         &self,
@@ -678,7 +692,8 @@ impl FileStore {
         let recipient = format!("{user}:");
         Ok(self.read(|t| {
             t.enrollment
-                .iter()
+                .range(prefix.clone()..)
+                .take_while(|(name, _)| name.starts_with(&prefix))
                 .filter_map(|(name, row)| {
                     let key = name.strip_prefix(&prefix)?;
                     let involved = key.starts_with(&recipient)

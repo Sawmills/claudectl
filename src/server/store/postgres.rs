@@ -1147,17 +1147,19 @@ impl PostgresStore {
         now: i64,
     ) -> Result<()> {
         let client = self.pool.get().await?;
-        // Bound cleanup per write. Another replica may be confirming or
-        // reclaiming a review already, so leave locked rows to the next pass.
+        // The (kind, lookup) index separates unretired reviews from markers.
+        // Leave locked rows to the next pass. Like account removal, preserve
+        // the key and timestamps and erase only the sealed payload.
         client
             .execute(
                 "WITH stale AS (
-                     SELECT key FROM enrollment WHERE kind = $1
+                     SELECT key FROM enrollment WHERE kind = $1 AND lookup IS NULL
                        AND (expires_at <= $5 OR consumed_at IS NOT NULL)
                      LIMIT 64 FOR UPDATE SKIP LOCKED
-                 ), pruned AS (
-                     DELETE FROM enrollment e USING stale s
-                     WHERE e.kind = $1 AND e.key = s.key
+                 ), retired AS (
+                     UPDATE enrollment e SET sealed = ''::BYTEA, lookup = 'retired',
+                         consumed_at = COALESCE(e.consumed_at, $5)
+                     FROM stale s WHERE e.kind = $1 AND e.lookup IS NULL AND e.key = s.key
                  )
                  INSERT INTO enrollment (kind, key, sealed, expires_at) VALUES ($1, $2, $3, $4)",
                 &[&LOAN_REVIEW, &key, &row.sealed, &row.expires_at, &now],
