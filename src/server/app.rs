@@ -559,7 +559,9 @@ async fn accounts(State(server): Shared, headers: HeaderMap) -> Result<Response,
     }
     .map_err(|e| server.engine_error(&e, "registry_unavailable"))?;
     if include_loans {
-        accounts.extend(server.borrowed_accounts(&machine.user).await?);
+        for borrowed in server.loan_listing(&machine.user, true).await?.borrowed {
+            accounts.push(borrowed.account(&server)?);
+        }
     }
     Ok(private(accounts))
 }

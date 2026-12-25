@@ -4,9 +4,7 @@
 use super::*;
 use crate::central::loans::{PREFIX, Summary, borrowed_id, deadline};
 use crate::server::fs::validate_alias;
-use store::{EnrollmentRow, StoredAccount, User};
-
-const KIND: &str = "personal_loan";
+use store::{EnrollmentRow, LoanEnd, PERSONAL_LOAN as KIND, StoredAccount, User};
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -23,7 +21,7 @@ struct Loan {
     issuer_hash: String,
     incarnation: String,
     key: String,
-    // A recipient can discover a loan without a secret. Publish only after audit.
+    // Older servers staged named grants before audit. Never expose a staged row.
     #[serde(default)]
     pending: bool,
 }
@@ -35,6 +33,74 @@ impl Loan {
 
     fn incoming(&self, user: &str) -> bool {
         self.summary.to_user_id.as_deref() == Some(user)
+    }
+}
+
+/// A loan catalog includes every grant, but one entry per borrowed account.
+/// Only the server uses the source identifiers to look up cached usage.
+pub(in crate::server) struct LoanListing {
+    pub summaries: Vec<Summary>,
+    pub borrowed: Vec<Borrowed>,
+}
+
+pub(in crate::server) struct Borrowed {
+    row: StoredAccount,
+    alias: String,
+    id: String,
+}
+
+impl Borrowed {
+    pub(in crate::server) fn id(&self) -> &str {
+        &self.id
+    }
+
+    // Listing or ending loans does not need to open the lender's grant.
+    pub(super) fn account(self, server: &Server) -> Result<engine::Account, HttpError> {
+        let mut account = server
+            .engine
+            .account_summary(self.row)
+            .map_err(|e| server.engine_error(&e, "registry_unavailable"))?;
+        account.alias = self.alias;
+        account.account_id = format!("loan-{}", self.id);
+        Ok(account)
+    }
+
+    /// Read only the selected account's cached usage. Recheck the original
+    /// grant after the read so a return or a replacement account wins.
+    pub(in crate::server) async fn dashboard(
+        self,
+        server: &Server,
+        user: &str,
+    ) -> Result<Option<(engine::Account, engine::Usage)>, HttpError> {
+        let usage = server
+            .engine
+            .usage(&self.row.user, &self.row.id, true)
+            .await
+            .unwrap_or_else(|_| {
+                server.error(StatusCode::SERVICE_UNAVAILABLE, "usage_unavailable");
+                Default::default()
+            });
+        let key = recipient_key(user, &self.id);
+        let Some(row) = server
+            .store()
+            .enrollment(KIND, &key, now())
+            .await
+            .map_err(|_| server.loan_store_error())?
+            .filter(|row| !row.consumed)
+        else {
+            return Ok(None);
+        };
+        let loan = server.decode_loan(&key, &row)?;
+        if loan.pending
+            || !loan.incoming(user)
+            || loan.incarnation != self.row.incarnation
+            || loan.user != self.row.user
+            || loan.summary.account_id != self.row.id
+            || server.source(&loan, true).await?.is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some((self.account(server)?, usage)))
     }
 }
 
@@ -54,7 +120,7 @@ impl Caller {
 }
 
 impl Server {
-    fn loan_store_error(&self) -> HttpError {
+    pub(in crate::server) fn loan_store_error(&self) -> HttpError {
         self.error(StatusCode::SERVICE_UNAVAILABLE, "loan_store_unavailable")
     }
 
@@ -88,7 +154,11 @@ impl Server {
         Ok(machine)
     }
 
-    async fn recipient(&self, to: &str, owner: &str) -> Result<User, HttpError> {
+    pub(in crate::server) async fn loan_recipient(
+        &self,
+        to: &str,
+        owner: &str,
+    ) -> Result<User, HttpError> {
         let missing = || self.error(StatusCode::NOT_FOUND, "loan_user_unavailable");
         let user = if to.contains('@') {
             if !self.allowed(to) {
@@ -229,59 +299,80 @@ impl Server {
         Ok(loans)
     }
 
-    pub(super) async fn borrowed_accounts(
+    pub(in crate::server) async fn loan_listing(
         &self,
         user: &str,
-    ) -> Result<Vec<engine::Account>, HttpError> {
-        let mut grants = self.participant_loans(user, true).await?;
-        // Overlapping grants for one account have independent IDs and revocation.
-        // Show one catalog entry and prefer the longest-lived grant.
+        incoming_only: bool,
+    ) -> Result<LoanListing, HttpError> {
+        let mut grants = self.participant_loans(user, incoming_only).await?;
+        // Prefer the longest-lived grant for the account selector. Each grant
+        // remains independently visible and revocable in the loan list.
         grants.sort_by(|a, b| {
             b.expires_at()
                 .cmp(&a.expires_at())
                 .then(a.summary.id.cmp(&b.summary.id))
         });
         let mut accounts = BTreeMap::new();
+        let mut summaries = Vec::new();
         for loan in grants {
-            if accounts.contains_key(&loan.summary.account_id) {
+            if incoming_only && accounts.contains_key(&loan.summary.account_id) {
                 continue;
             }
             let Some(row) = self.source(&loan, true).await? else {
                 continue;
             };
-            let mut account = self
-                .engine
-                .account_summary(row)
-                .map_err(|e| self.engine_error(&e, "registry_unavailable"))?;
-            account.alias = loan
-                .summary
-                .borrowed_as
-                .ok_or_else(|| self.loan_store_error())?;
-            account.account_id = format!("loan-{}", loan.summary.id);
-            accounts.insert(loan.summary.account_id, account);
+            let incoming = loan.incoming(user);
+            let mut summary = loan.summary;
+            if incoming {
+                summary.borrowed = true;
+                summary.account_id = format!("loan-{}", summary.id);
+                summary.issued_by.clear();
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    accounts.entry(row.id.clone())
+                {
+                    entry.insert(Borrowed {
+                        row,
+                        alias: summary
+                            .borrowed_as
+                            .clone()
+                            .ok_or_else(|| self.loan_store_error())?,
+                        id: summary.id.clone(),
+                    });
+                }
+            }
+            summaries.push(summary);
         }
-        let mut accounts: Vec<_> = accounts.into_values().collect();
-        accounts.sort_by(|a, b| a.alias.cmp(&b.alias));
-        Ok(accounts)
+        let mut borrowed: Vec<_> = accounts.into_values().collect();
+        borrowed.sort_by(|a, b| a.alias.cmp(&b.alias));
+        summaries.sort_by_key(|loan| loan.expires_at.unwrap_or(i64::MAX));
+        Ok(LoanListing {
+            summaries,
+            borrowed,
+        })
     }
 
-    async fn loan_audit(
+    fn loan_audit(
         &self,
         operation: &'static str,
-        machine: &Machine,
+        machine: &str,
         loan: &Summary,
-    ) -> Result<(), HttpError> {
-        self.audit(&audit::Event {
+        actor: Option<&str>,
+    ) -> Result<(Value, Vec<u8>), HttpError> {
+        let line = audit::line(&audit::Event {
             operation,
-            machine: &machine.id,
+            machine,
             account: &loan.account_id,
             result: "ok",
             target: Some(&loan.id),
             rotated: None,
             reason: None,
-            actor: None,
+            actor,
         })
-        .await
+        .map_err(|_| self.error(StatusCode::SERVICE_UNAVAILABLE, "audit_unavailable"))?;
+        let sealed = self
+            .seal(&line)
+            .map_err(|_| self.error(StatusCode::SERVICE_UNAVAILABLE, "audit_unavailable"))?;
+        Ok((line, sealed))
     }
 }
 
@@ -301,13 +392,6 @@ pub(super) async fn lend(
 ) -> Result<Response, HttpError> {
     let owner = server.enrolled(&headers).await?;
     let input = body(&server, input)?;
-    let expires_at = input
-        .duration_seconds
-        .map(|seconds| {
-            deadline(seconds, now())
-                .ok_or_else(|| server.error(StatusCode::BAD_REQUEST, "invalid_loan_duration"))
-        })
-        .transpose()?;
     let account = server
         .store()
         .account(&owner.user, &input.account_id)
@@ -319,106 +403,162 @@ pub(super) async fn lend(
     {
         return Err(server.error(StatusCode::CONFLICT, "loan_account_changed"));
     }
-    let id = vault::secret()[..24].to_owned();
-    let mut summary = Summary {
-        id,
-        alias: account.alias,
-        account_id: account.id,
-        issued_by: owner.id.clone(),
-        expires_at,
-        from: None,
-        to: None,
-        to_user_id: None,
-        borrowed_as: None,
-        borrowed: false,
+    let recipient = match input.to {
+        Some(to) => Some(server.loan_recipient(&to, &owner.user).await?),
+        None => None,
     };
-    let (key, token) = if let Some(to) = input.to {
-        let recipient = server.recipient(&to, &owner.user).await?;
-        let lender = server
-            .store()
-            .user(&owner.user)
-            .await
-            .map_err(|_| server.loan_store_error())?
-            .ok_or_else(|| server.loan_store_error())?;
-        summary.borrowed_as = Some(server.borrowed_name(&lender, &summary.alias).await?);
-        summary.from = Some(lender.email);
-        summary.to = Some(recipient.email);
-        let key = recipient_key(&recipient.id, &summary.id);
-        summary.to_user_id = Some(recipient.id);
-        (key, None)
-    } else {
-        let token = format!("{PREFIX}{}", vault::secret());
-        (vault::digest(token.as_bytes()), Some(token))
-    };
-    let mut loan = Loan {
-        summary,
-        user: owner.user.clone(),
-        issuer_hash: owner.token_hash.clone(),
-        incarnation: account.incarnation,
-        key: key.clone(),
-        pending: token.is_none(),
-    };
-    let row = EnrollmentRow {
-        lookup: Some(owner.user.clone()),
-        sealed: server.seal(&loan).map_err(|_| server.loan_store_error())?,
-        expires_at: loan.expires_at(),
-        consumed: false,
-    };
-    server
-        .store()
-        .put_enrollment(KIND, &key, &row)
-        .await
-        .map_err(|_| server.loan_store_error())?;
-    let publish = async {
-        server
-            .loan_audit("loan_create", &owner, &loan.summary)
-            .await?;
-        server.enrolled(&headers).await?;
-        if loan.pending {
-            loan.pending = false;
-            let sealed = server.seal(&loan).map_err(|_| server.loan_store_error())?;
-            if !server
-                .store()
-                .swap_enrollment(KIND, &key, &row.sealed, &sealed)
-                .await
-                .map_err(|_| server.loan_store_error())?
-            {
-                return Err(server.loan_store_error());
-            }
-        }
-        Ok(())
-    }
-    .await;
-    if let Err(error) = publish {
-        let _ = server.store().consume_enrollment(KIND, &key, now()).await;
-        return Err(error);
-    }
-    let mut reply = json!({"loan":loan.summary});
+    let (summary, token) = server
+        .issue_loan(&owner, account, recipient, input.duration_seconds, None)
+        .await?;
+    let mut reply = json!({"loan":summary});
     if let Some(token) = token {
         reply["token"] = json!(token);
     }
     Ok(private(reply))
 }
 
+impl Server {
+    async fn check_loan_session(
+        &self,
+        headers: &HeaderMap,
+        browser: &enrollment::Browser,
+    ) -> Result<(), HttpError> {
+        enrollment::browser_session(self, headers)
+            .await?
+            .filter(|current| {
+                current.user == browser.user
+                    && current.csrf == browser.csrf
+                    && enrollment::recent_sign_in(current.signed_in_at, now())
+            })
+            .map(|_| ())
+            .ok_or_else(|| self.error(StatusCode::UNAUTHORIZED, "session_expired"))
+    }
+
+    pub(in crate::server) async fn issue_loan(
+        &self,
+        owner: &Machine,
+        account: StoredAccount,
+        recipient: Option<User>,
+        duration_seconds: Option<u64>,
+        browser: Option<(&HeaderMap, &enrollment::Browser)>,
+    ) -> Result<(Summary, Option<String>), HttpError> {
+        if account.user != owner.user || browser.is_some_and(|(_, b)| b.user != owner.user) {
+            return Err(self.error(StatusCode::NOT_FOUND, "account_not_found"));
+        }
+        let expires_at = duration_seconds
+            .map(|seconds| {
+                deadline(seconds, now())
+                    .ok_or_else(|| self.error(StatusCode::BAD_REQUEST, "invalid_loan_duration"))
+            })
+            .transpose()?;
+        let id = vault::secret()[..24].to_owned();
+        let mut summary = Summary {
+            id,
+            alias: account.alias,
+            account_id: account.id,
+            issued_by: owner.id.clone(),
+            expires_at,
+            from: None,
+            to: None,
+            to_user_id: None,
+            borrowed_as: None,
+            borrowed: false,
+        };
+        let (key, token) = if let Some(recipient) = recipient {
+            let lender = self
+                .store()
+                .user(&owner.user)
+                .await
+                .map_err(|_| self.loan_store_error())?
+                .ok_or_else(|| self.loan_store_error())?;
+            summary.borrowed_as = Some(self.borrowed_name(&lender, &summary.alias).await?);
+            summary.from = Some(lender.email);
+            summary.to = Some(recipient.email);
+            let key = recipient_key(&recipient.id, &summary.id);
+            summary.to_user_id = Some(recipient.id);
+            (key, None)
+        } else {
+            let token = format!("{PREFIX}{}", vault::secret());
+            (vault::digest(token.as_bytes()), Some(token))
+        };
+        let loan = Loan {
+            summary,
+            user: owner.user.clone(),
+            issuer_hash: owner.token_hash.clone(),
+            incarnation: account.incarnation,
+            key: key.clone(),
+            pending: false,
+        };
+        let row = EnrollmentRow {
+            lookup: Some(owner.user.clone()),
+            sealed: self.seal(&loan).map_err(|_| self.loan_store_error())?,
+            expires_at: loan.expires_at(),
+            consumed: false,
+        };
+        let actor = browser.map(|(_, b)| format!("dashboard:{}", b.email));
+        let (line, audit) =
+            self.loan_audit("loan_create", &owner.id, &loan.summary, actor.as_deref())?;
+        self.source(&loan, false)
+            .await?
+            .ok_or_else(|| self.error(StatusCode::CONFLICT, "loan_account_changed"))?;
+        if let Some((headers, b)) = browser {
+            self.check_loan_session(headers, b).await?;
+        }
+        self.store()
+            .publish_loan(&key, &row, &audit)
+            .await
+            .map_err(|e| self.engine_error(&e, "loan_store_unavailable"))?;
+        eprintln!("{}", json!({"audit": line}));
+        Ok((loan.summary, token))
+    }
+
+    pub(in crate::server) async fn end_loan(
+        &self,
+        user: &str,
+        id: &str,
+        machine: &str,
+        browser: Option<(&HeaderMap, &enrollment::Browser)>,
+    ) -> Result<(), HttpError> {
+        let missing = || self.error(StatusCode::NOT_FOUND, "loan_not_found");
+        let loan = self
+            .participant_loans(user, false)
+            .await?
+            .into_iter()
+            .find(|loan| loan.summary.id == id)
+            .ok_or_else(missing)?;
+        let actor = if let Some((headers, b)) = browser {
+            if b.user != user {
+                return Err(missing());
+            }
+            self.check_loan_session(headers, b).await?;
+            Some(format!("dashboard:{}", b.email))
+        } else {
+            None
+        };
+        let (line, audit) =
+            self.loan_audit("loan_end", machine, &loan.summary, actor.as_deref())?;
+        match self
+            .store()
+            .end_loan(&loan.key, now(), &audit)
+            .await
+            .map_err(|e| self.engine_error(&e, "loan_store_unavailable"))?
+        {
+            LoanEnd::Inactive => return Err(missing()),
+            LoanEnd::Recorded => {}
+            LoanEnd::Recovered => {
+                self.record_failure(StatusCode::SERVICE_UNAVAILABLE, "audit_unavailable")
+            }
+        }
+        eprintln!("{}", json!({"audit": line}));
+        Ok(())
+    }
+}
+
 pub(super) async fn list(State(server): Shared, headers: HeaderMap) -> Result<Response, HttpError> {
     let machine = server.enrolled(&headers).await?;
-    let loans = server.participant_loans(&machine.user, false).await?;
-    let mut active = Vec::new();
-    for loan in loans {
-        if server.source(&loan, true).await?.is_none() {
-            continue;
-        }
-        let incoming = loan.incoming(&machine.user);
-        let mut summary = loan.summary;
-        if incoming {
-            summary.borrowed = true;
-            summary.account_id = format!("loan-{}", summary.id);
-            summary.issued_by.clear();
-        }
-        active.push(summary);
-    }
-    active.sort_by_key(|loan| loan.expires_at.unwrap_or(i64::MAX));
-    Ok(private(active))
+    Ok(private(
+        server.loan_listing(&machine.user, false).await?.summaries,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -434,21 +574,8 @@ pub(super) async fn end(
 ) -> Result<Response, HttpError> {
     let machine = server.enrolled(&headers).await?;
     let id = body(&server, input)?.id;
-    let missing = || server.error(StatusCode::NOT_FOUND, "loan_not_found");
-    let loan = server
-        .participant_loans(&machine.user, false)
-        .await?
-        .into_iter()
-        .find(|loan| loan.summary.id == id)
-        .ok_or_else(missing)?;
     server
-        .store()
-        .consume_enrollment(KIND, &loan.key, now())
-        .await
-        .map_err(|_| server.loan_store_error())?
-        .ok_or_else(missing)?;
-    server
-        .loan_audit("loan_end", &machine, &loan.summary)
+        .end_loan(&machine.user, &id, &machine.id, None)
         .await?;
     Ok(private(json!({"id":id})))
 }

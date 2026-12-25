@@ -552,6 +552,14 @@ impl FileStore {
             (wrote, wrote)
         })
     }
+    pub(super) fn loan_issuer(&self, user: &str, id: &str) -> Result<Option<Machine>> {
+        Ok(self.read(|t| {
+            t.machines
+                .iter()
+                .find(|m| m.user == user && m.id == id && !m.revoked)
+                .cloned()
+        }))
+    }
     pub fn machine_by_token(&self, token_hash: &str) -> Result<Option<Machine>> {
         Ok(self.read(|t| {
             t.machines
@@ -610,6 +618,52 @@ impl FileStore {
             t.enrollment.insert(slot(kind, key), row.clone());
         })
     }
+    pub(super) fn publish_loan(&self, key: &str, row: &EnrollmentRow, audit: &[u8]) -> Result<()> {
+        let inserted = self.transact(|t| {
+            let slot = slot(PERSONAL_LOAN, key);
+            if t.enrollment.contains_key(&slot) {
+                return (false, false);
+            }
+            t.enrollment.insert(slot, row.clone());
+            t.audit.push(audit.to_vec());
+            (true, true)
+        })?;
+        anyhow::ensure!(inserted, "duplicate loan");
+        Ok(())
+    }
+    pub(super) fn end_loan(&self, key: &str, now: i64, audit: &[u8]) -> Result<LoanEnd> {
+        self.transact(|t| match t.enrollment.get_mut(&slot(PERSONAL_LOAN, key)) {
+            Some(row) if !row.consumed && row.expires_at > now => {
+                row.consumed = true;
+                t.audit.push(audit.to_vec());
+                (LoanEnd::Recorded, true)
+            }
+            _ => (LoanEnd::Inactive, false),
+        })
+    }
+    pub(super) fn put_loan_review(&self, key: &str, row: &EnrollmentRow, now: i64) -> Result<()> {
+        let prefix = slot(LOAN_REVIEW, "");
+        let inserted = self.transact(|t| {
+            let slot = slot(LOAN_REVIEW, key);
+            if t.enrollment.contains_key(&slot) {
+                return (false, false);
+            }
+            for (name, r) in t.enrollment.range_mut(prefix.clone()..) {
+                if !name.starts_with(&prefix) {
+                    break;
+                }
+                if r.lookup.is_none() && (r.consumed || r.expires_at <= now) {
+                    r.consumed = true;
+                    r.sealed.clear();
+                    r.lookup = Some("retired".into());
+                }
+            }
+            t.enrollment.insert(slot, row.clone());
+            (true, true)
+        })?;
+        anyhow::ensure!(inserted, "duplicate loan review");
+        Ok(())
+    }
     pub fn find_enrollment(
         &self,
         kind: &str,
@@ -638,7 +692,8 @@ impl FileStore {
         let recipient = format!("{user}:");
         Ok(self.read(|t| {
             t.enrollment
-                .iter()
+                .range(prefix.clone()..)
+                .take_while(|(name, _)| name.starts_with(&prefix))
                 .filter_map(|(name, row)| {
                     let key = name.strip_prefix(&prefix)?;
                     let involved = key.starts_with(&recipient)

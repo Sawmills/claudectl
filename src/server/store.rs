@@ -193,6 +193,21 @@ pub struct MachineSummary {
 }
 /// A machine's last-seen time is written at most this often (ms).
 pub const SEEN_EVERY_MS: i64 = 300_000;
+pub(super) const PERSONAL_LOAN: &str = "personal_loan";
+pub(super) const LOAN_REVIEW: &str = "dashboard_loan_review";
+
+pub(super) enum LoanEnd {
+    Inactive,
+    Recorded,
+    /// PostgreSQL recorded the sealed event alongside the cutoff after its
+    /// normal audit append failed. The operator log includes both sources.
+    Recovered,
+}
+
+pub(super) struct AuditRows {
+    pub sealed: Vec<Vec<u8>>,
+    pub has_recovered_ends: bool,
+}
 
 /// Encrypted enrollment state or a revocable loan. For a loan with no expiry
 /// the non-null storage deadline is i64::MAX. The sealed payload keeps None.
@@ -350,6 +365,15 @@ impl Store {
     pub async fn audit(&self) -> Result<Vec<Vec<u8>>> {
         dispatch!(self, audit())
     }
+    pub(super) async fn audit_rows(&self) -> Result<AuditRows> {
+        match self {
+            Store::File(s) => Ok(AuditRows {
+                sealed: s.audit()?,
+                has_recovered_ends: false,
+            }),
+            Store::Postgres(s) => s.audit_rows().await,
+        }
+    }
     /// Every user, for the operator.
     pub async fn users(&self) -> Result<Vec<User>> {
         dispatch!(self, users())
@@ -371,6 +395,14 @@ impl Store {
     /// The user's machines as (ID, revoked), without token hashes.
     pub async fn machines(&self, user: &str) -> Result<Vec<MachineSummary>> {
         dispatch!(self, machines(user))
+    }
+    /// Bind a browser-issued loan to one of the owner's active enrollments.
+    /// The verifier stays server-side, separate from machine listings.
+    pub(super) async fn loan_issuer(&self, user: &str, id: &str) -> Result<Option<Machine>> {
+        if id == "shared-service-account" {
+            return Ok(None);
+        }
+        dispatch!(self, loan_issuer(user, id))
     }
     /// Record that an active machine was seen at `now`, unless it was within
     /// `SEEN_EVERY_MS`: true only when this call wrote.
@@ -398,6 +430,29 @@ impl Store {
     }
     pub async fn put_enrollment(&self, kind: &str, key: &str, row: &EnrollmentRow) -> Result<()> {
         dispatch!(self, put_enrollment(kind, key, row))
+    }
+    /// Publish the grant and its success event in the same commit.
+    pub(super) async fn publish_loan(
+        &self,
+        key: &str,
+        row: &EnrollmentRow,
+        audit: &[u8],
+    ) -> Result<()> {
+        dispatch!(self, publish_loan(key, row, audit))
+    }
+    /// Consume once and retain the winning actor's sealed end event.
+    pub(super) async fn end_loan(&self, key: &str, now: i64, audit: &[u8]) -> Result<LoanEnd> {
+        dispatch!(self, end_loan(key, now, audit))
+    }
+    /// Retire completed and expired reviews with the next insert. Keep their
+    /// keys, deadlines and consumption markers, erasing only the sealed payload.
+    pub(super) async fn put_loan_review(
+        &self,
+        key: &str,
+        row: &EnrollmentRow,
+        now: i64,
+    ) -> Result<()> {
+        dispatch!(self, put_loan_review(key, row, now))
     }
     /// Find an unconsumed, unexpired row by its lookup value.
     pub async fn find_enrollment(

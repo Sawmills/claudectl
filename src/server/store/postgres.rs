@@ -885,13 +885,25 @@ impl PostgresStore {
         Ok(rows == 1)
     }
     pub async fn audit(&self) -> Result<Vec<Vec<u8>>> {
+        Ok(self.audit_rows().await?.sealed)
+    }
+    pub(super) async fn audit_rows(&self) -> Result<AuditRows> {
         let client = self.pool.get().await?;
-        Ok(client
-            .query("SELECT sealed FROM audit_events ORDER BY id", &[])
-            .await?
-            .iter()
-            .map(|r| r.get(0))
-            .collect())
+        // Read both sources in one snapshot, including when a grant is
+        // published and immediately revoked while the operator reads the log.
+        let rows = client
+            .query(
+                "SELECT sealed, false AS recovered, id AS sequence FROM audit_events
+                 UNION ALL
+                 SELECT sealed, true, consumed_at FROM enrollment WHERE kind = 'loan_end_audit'
+                 ORDER BY recovered, sequence",
+                &[],
+            )
+            .await?;
+        Ok(AuditRows {
+            has_recovered_ends: rows.last().is_some_and(|r| r.get(1)),
+            sealed: rows.iter().map(|r| r.get(0)).collect(),
+        })
     }
     pub async fn users(&self) -> Result<Vec<User>> {
         let client = self.pool.get().await?;
@@ -981,6 +993,18 @@ impl PostgresStore {
             .await?
             == 1)
     }
+    pub(super) async fn loan_issuer(&self, user: &str, id: &str) -> Result<Option<Machine>> {
+        let client = self.pool.get().await?;
+        Ok(client
+            .query_opt(
+                "SELECT id, user_id, token_hash, revoked, last_seen_at FROM machines
+                 WHERE user_id = $1 AND id = $2 AND NOT revoked",
+                &[&user, &id],
+            )
+            .await?
+            .as_ref()
+            .map(machine_row))
+    }
     pub async fn machine_by_token(&self, token_hash: &str) -> Result<Option<Machine>> {
         let client = self.pool.get().await?;
         Ok(client
@@ -1042,6 +1066,103 @@ impl PostgresStore {
             .execute(
                 "INSERT INTO enrollment (kind, key, lookup, sealed, expires_at) VALUES ($1, $2, $3, $4, $5)",
                 &[&kind, &key, &row.lookup, &row.sealed, &row.expires_at],
+            )
+            .await?;
+        Ok(())
+    }
+    pub(super) async fn publish_loan(
+        &self,
+        key: &str,
+        row: &EnrollmentRow,
+        audit: &[u8],
+    ) -> Result<()> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let inserted = tx
+            .execute(
+                "INSERT INTO enrollment (kind, key, lookup, sealed, expires_at)
+                 VALUES ($1, $2, $3, $4, $5)",
+                &[
+                    &PERSONAL_LOAN,
+                    &key,
+                    &row.lookup,
+                    &row.sealed,
+                    &row.expires_at,
+                ],
+            )
+            .await?;
+        anyhow::ensure!(inserted == 1, "loan was not published");
+        let recorded = tx
+            .execute("INSERT INTO audit_events (sealed) VALUES ($1)", &[&audit])
+            .await
+            .context(crate::server::audit::AuditUnavailable)?;
+        anyhow::ensure!(recorded == 1, crate::server::audit::AuditUnavailable);
+        tx.commit().await?;
+        Ok(())
+    }
+    pub(super) async fn end_loan(&self, key: &str, now: i64, audit: &[u8]) -> Result<LoanEnd> {
+        let mut client = self.pool.get().await?;
+        let mut tx = client.transaction().await?;
+        let ended = tx
+            .execute(
+                "UPDATE enrollment SET consumed_at = $3
+                 WHERE kind = $1 AND key = $2 AND consumed_at IS NULL AND expires_at > $3",
+                &[&PERSONAL_LOAN, &key, &now],
+            )
+            .await?;
+        if ended == 0 {
+            return Ok(LoanEnd::Inactive);
+        }
+        // A rejected audit append must not undo a revocation. Keep the row
+        // lock across the savepoint and commit exactly one sealed event.
+        let append = tx.transaction().await?;
+        let outcome = match append
+            .execute("INSERT INTO audit_events (sealed) VALUES ($1)", &[&audit])
+            .await
+        {
+            Ok(1) => {
+                append.commit().await?;
+                LoanEnd::Recorded
+            }
+            _ => {
+                append.rollback().await?;
+                let recorded = tx
+                    .execute(
+                        "INSERT INTO enrollment (kind, key, sealed, expires_at, consumed_at)
+                         VALUES ('loan_end_audit', $1, $2, $3, $4)",
+                        &[&key, &audit, &i64::MAX, &now],
+                    )
+                    .await?;
+                anyhow::ensure!(recorded == 1, crate::server::audit::AuditUnavailable);
+                LoanEnd::Recovered
+            }
+        };
+        tx.commit().await?;
+        Ok(outcome)
+    }
+    pub(super) async fn put_loan_review(
+        &self,
+        key: &str,
+        row: &EnrollmentRow,
+        now: i64,
+    ) -> Result<()> {
+        let client = self.pool.get().await?;
+        // The (kind, lookup) index separates unretired reviews from markers.
+        // Leave locked rows to the next pass. Like account removal, preserve
+        // the key and timestamps and erase only the sealed payload.
+        client
+            .execute(
+                "WITH stale AS (
+                     SELECT key FROM enrollment WHERE kind = $1 AND lookup IS NULL
+                       AND (expires_at <= $5 OR consumed_at IS NOT NULL)
+                     LIMIT 64 FOR UPDATE SKIP LOCKED
+                 ), retired AS (
+                     UPDATE enrollment e SET sealed = ''::BYTEA, lookup = 'retired',
+                         consumed_at = COALESCE(e.consumed_at, $5)
+                     FROM stale s WHERE e.kind = $1 AND e.lookup IS NULL AND e.key = s.key
+                 )
+                 INSERT INTO enrollment (kind, key, sealed, expires_at) VALUES ($1, $2, $3, $4)",
+                &[&LOAN_REVIEW, &key, &row.sealed, &row.expires_at, &now],
             )
             .await?;
         Ok(())

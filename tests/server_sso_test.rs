@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex};
 
 #[path = "server_sso/dashboard_login.rs"]
 mod dashboard_login;
+#[path = "server_sso/loans.rs"]
+mod loans;
 #[path = "server_sso/workspaces.rs"]
 mod workspaces;
 
@@ -257,6 +259,9 @@ impl Fixture {
         Self::with_database(claudectl::server::testing::fresh_database().await.unwrap()).await
     }
     async fn with_database(database: Option<String>) -> Self {
+        Self::with_logins(database, &["amir@sawmills.ai"]).await
+    }
+    async fn with_logins(database: Option<String>, logins: &[&str]) -> Self {
         let (issuer, issuer_task) = issuer().await;
         let root = tempfile::tempdir().unwrap();
         let (state, key) = (root.path().join("state"), root.path().join("key"));
@@ -285,7 +290,7 @@ impl Fixture {
         let server_config = app::Config {
             store,
             key,
-            allowed_users: vec!["amir@sawmills.ai".into()],
+            allowed_users: logins.iter().map(|email| email.to_string()).collect(),
             sso: Some(app::Sso {
                 config,
                 public_url: origin.clone(),

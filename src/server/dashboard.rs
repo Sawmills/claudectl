@@ -1,7 +1,7 @@
-//! Browser view for the signed-in company user: own accounts, cached usage, and own
+//! Browser view for the signed-in company user: owned and borrowed accounts, loans, cached usage, and own
 //! machines, plus the account actions (SAW-12695): Add and Renew (a new Claude sign-in with
 //! its code pasted here), Remove (type the exact name), and Revoke a machine. Every action is
-//! a same-origin POST with this session's form token; Remove and Revoke also need a sign-in
+//! a same-origin POST with this session's form token; Remove, Revoke and loan changes need a sign-in
 //! of the last 10 minutes. Credentials never enter a page, and the pasted code is never
 //! logged or shown again.
 use super::{
@@ -20,6 +20,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+mod loans;
 mod render;
 use render::{Account, Machine, Snapshot};
 
@@ -55,6 +56,8 @@ async fn landing(State(server): Shared, headers: HeaderMap) -> Response {
 /// What a finished action says on the next page (`/accounts?done=...`).
 fn done_text(done: Option<&str>) -> Option<&'static str> {
     Some(match done? {
+        "lent" => "Loan created. The other login can now use the account.",
+        "loan_ended" => "Loan ended. Previously issued tokens work until they expire.",
         "saved" => "Account saved.",
         "removed" => "Account removed.",
         "revoked" => "Machine revoked. Its access tokens stay valid until they expire.",
@@ -126,35 +129,33 @@ async fn snapshot(
             }
             None => Default::default(),
         };
-        let observed = windows(&usage);
-        let now_secs = chrono::Utc::now().timestamp();
-        let reset_grant = if server.browser_resets_enabled() {
-            reset_grant(&usage, observed.limit_reset_offers.as_ref())
-        } else {
-            None
-        };
-        let reset_offer_summary = reset_grant.as_ref().and_then(|_| {
-            usage
-                .reset_offers
-                .first()
-                .map(crate::limit_resets::OfferSummary::summary)
-        });
-        let usable_resets = usable_reset_count(&usage, now_secs);
-        accounts.push(Account {
-            id: account.account_id.clone(),
-            alias: account.alias,
-            available: account.available,
-            migration: account.migration.into(),
-            windows: observed.windows,
-            limit_reset_offers: observed.limit_reset_offers,
-            usable_resets,
-            reset_grant,
-            reset_offer_summary,
-            observed_at: usage.observed_at.map(|ms| ms / 1000),
-            usage_stale: observed.stale,
-            billed: observed.billed,
-        });
+        accounts.push(dashboard_account(
+            account,
+            usage,
+            server.browser_resets_enabled(),
+        ));
     }
+    // Only the selected account of a verified incoming grant is read. Never
+    // poll the lender, fetch their catalog, or offer their reset controls.
+    let loans = match server.loan_listing(&user, false).await {
+        Ok(mut listing) => {
+            for borrowed in listing.borrowed {
+                let id = borrowed.id().to_owned();
+                match borrowed.dashboard(server, &user).await {
+                    Ok(Some((account, usage))) => {
+                        accounts.push(dashboard_account(account, usage, false))
+                    }
+                    // Returned, revoked or replaced while we read usage.
+                    Ok(None) => listing.summaries.retain(|loan| loan.id != id),
+                    // The cached account failed to load. Keep the metadata so
+                    // the user can still return the loan.
+                    Err(_) => {}
+                }
+            }
+            Some(listing.summaries)
+        }
+        Err(_) => None,
+    };
     let machines = server
         .store()
         .machines(&user)
@@ -175,11 +176,56 @@ async fn snapshot(
         email,
         server_time: chrono::Utc::now().timestamp(),
         accounts,
+        loans,
         machines,
         csrf,
         done,
         browser_resets: server.browser_resets_enabled(),
     }))
+}
+
+fn dashboard_account(
+    account: super::engine::Account,
+    usage: super::engine::Usage,
+    browser_resets: bool,
+) -> Account {
+    let borrowed = crate::central::loans::borrowed_id(&account.account_id).is_some();
+    let observed = windows(&usage);
+    let now_secs = chrono::Utc::now().timestamp();
+    let reset_grant = if !borrowed && browser_resets {
+        reset_grant(&usage, observed.limit_reset_offers.as_ref())
+    } else {
+        None
+    };
+    let reset_offer_summary = reset_grant.as_ref().and_then(|_| {
+        usage
+            .reset_offers
+            .first()
+            .map(crate::limit_resets::OfferSummary::summary)
+    });
+    let usable_resets = if borrowed {
+        0
+    } else {
+        usable_reset_count(&usage, now_secs)
+    };
+    Account {
+        id: account.account_id,
+        alias: account.alias,
+        available: account.available,
+        migration: account.migration.into(),
+        windows: observed.windows,
+        limit_reset_offers: if borrowed {
+            None
+        } else {
+            observed.limit_reset_offers
+        },
+        usable_resets,
+        reset_grant,
+        reset_offer_summary,
+        observed_at: usage.observed_at.map(|ms| ms / 1000),
+        usage_stale: observed.stale,
+        billed: observed.billed,
+    }
 }
 
 /// The signed-in browser for an action, or the response to send instead: sign-in without
@@ -226,7 +272,7 @@ async fn own_account(
         .find(|a| a.account_id == id)
         .ok_or_else(|| Box::new(refuse(server, StatusCode::NOT_FOUND, "account_not_found")))
 }
-/// Remove and Revoke: a sign-in of the last 10 minutes, else a new sign-in first.
+/// Remove, Revoke and loan changes: a sign-in of the last 10 minutes, else a new sign-in first.
 fn fresh_sign_in(browser: &enrollment::Browser) -> Result<(), Box<Response>> {
     if enrollment::recent_sign_in(browser.signed_in_at, chrono::Utc::now().timestamp_millis()) {
         Ok(())
@@ -687,6 +733,10 @@ pub(super) fn routes(router: Router<Arc<Server>>) -> Router<Arc<Server>> {
         )
         .route("/accounts/add", get(add_form).post(add))
         .route("/accounts/manage", get(manage))
+        .route("/accounts/loans/new", get(loans::new))
+        .route("/accounts/loans/review", post(loans::review))
+        .route("/accounts/loans/create", post(loans::create))
+        .route("/accounts/loans/end", post(loans::end))
         .route("/accounts/renew", post(renew))
         .route("/accounts/reset", post(reset))
         .route("/accounts/login", post(finish_login))
@@ -1208,6 +1258,7 @@ mod preview {
                 a
             };
         let full = Snapshot {
+            loans: Some(vec![]),
             email: "amir@sawmills.ai".into(),
             server_time: now,
             accounts: vec![
@@ -1269,6 +1320,7 @@ mod preview {
             browser_resets: true,
         };
         let empty = Snapshot {
+            loans: Some(vec![]),
             email: full.email.clone(),
             server_time: now,
             accounts: vec![],

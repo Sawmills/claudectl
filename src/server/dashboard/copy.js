@@ -1,6 +1,18 @@
 // Copy commands, preserve disclosure state, and manage inline popovers.
 function bindControls() {
   "use strict";
+  // A file attachment leaves its review page open. Keep the download native
+  // and make the single-use confirmation clear without reading the response.
+  const download = document.querySelector("form[data-loan-download]");
+  if (download) {
+    download.addEventListener("submit", () => {
+      const submit = download.querySelector('button[type="submit"]');
+      submit.disabled = true;
+      submit.textContent = "Download requested";
+      download.querySelector('[role="status"]').hidden = false;
+    });
+  }
+
   const status = document.getElementById("copy-status");
   for (const button of document.querySelectorAll("[data-copy]")) {
     const label = button.textContent.trim();

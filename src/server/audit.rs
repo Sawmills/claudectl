@@ -84,7 +84,7 @@ pub async fn record_idempotent(
     Ok(())
 }
 
-fn line(event: &Event<'_>) -> Result<Value> {
+pub(super) fn line(event: &Event<'_>) -> Result<Value> {
     let mut line = serde_json::to_value(event)?;
     line["at"] = chrono::Utc::now().to_rfc3339().into();
     Ok(line)
@@ -92,9 +92,19 @@ fn line(event: &Event<'_>) -> Result<Value> {
 
 /// Decrypt every audit line, oldest first.
 pub async fn read(store: &Store, key: &Path) -> Result<Vec<Value>> {
-    let mut events = Vec::new();
-    for sealed in store.audit().await? {
+    let mut events: Vec<Value> = Vec::new();
+    let rows = store.audit_rows().await?;
+    for sealed in rows.sealed {
         events.push(serde_json::from_slice(&vault::decrypt(key, &sealed)?)?);
+    }
+    // The two tables have no shared sequence. Merge by the sealed event time
+    // only if a revocation needed the fallback path.
+    if rows.has_recovered_ends {
+        events.sort_by_cached_key(|event| {
+            event["at"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        });
     }
     Ok(events)
 }

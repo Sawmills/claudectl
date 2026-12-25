@@ -35,6 +35,34 @@ give access to another company login you control on the same server or provide a
 private credential for a job. The owning login keeps access. The refresh grant
 stays in the original vault.
 
+#### Manage loans in the dashboard
+
+Sign in to `/accounts` and choose **Loans → Lend account**. To start with a
+specific account, choose **Manage → Lend account** on its row.
+
+1. Choose **Another login** and enter its company email or user ID, or choose
+   **Job file** for a private download. A second login must already be enabled
+   and allowed on this server.
+2. Choose one of your accounts and a connected issuing machine. Revoking that
+   machine invalidates every loan issued through it. Keep `unlimited` or enter a
+   duration such as `2h` or `30d`.
+3. Choose **Review loan** and check the recipient, account, machine and duration.
+   Confirm within five minutes. Creating, revoking and returning loans require
+   a company sign-in within the last ten minutes. If asked to sign in again,
+   return to **Loans** to restart the action.
+4. For a job, select **Create and download file**. Save the file in a private
+   directory outside source control. Browsers may give downloads wider
+   permissions than the CLI accepts. Run `chmod 600 path/to/file.token` with the
+   actual path, then follow [the job instructions](#lend-to-a-job-with-a-private-file).
+   The file is available only once. If the download fails, check **Loans** and
+   revoke the undelivered loan before creating another.
+
+**Loans** shows the same active grants as `claudectl loans list`. Check the ID
+when several loans cover the same account. Choose **Revoke** as the lender or
+**Return** as the borrower and confirm. The borrower also sees the account once
+in **Accounts**, marked **Borrowed**, with its cached usage and a link to the
+loan's run command. The dashboard does not poll Claude for these readings.
+
 #### Lend to another login
 
 Both logins must be enabled and allowed on the server. Connect each login once in
@@ -836,7 +864,8 @@ claudectl-server audit --key-file /keys/vault-key
   When a dashboard Claude sign-in fails, stderr identifies the step as
   `dashboard_login_start` or `dashboard_login_complete`. The `reason` field
   identifies the failure, and the dashboard shows how to recover.
-  Dashboard actions (`account_remove`, `machine_revoke`, `account_reset`) and every Google sign-in that the
+  Dashboard actions (`account_remove`, `machine_revoke`, `account_reset`, `loan_create`,
+  `loan_end`) and every Google sign-in that the
   provider answered (`dashboard_sign_in`, `enroll_sign_in`) also write one line, with the
   person as `actor` (`dashboard:<email>` or `enrollment:<email>`; a refusal names the person
   only once the email is a verified company email, as for `user_not_allowed`) and, for a refused
@@ -844,7 +873,10 @@ claudectl-server audit --key-file /keys/vault-key
   `user_not_allowed`, `user_unavailable`, or `persistence_failed` when the user row could not
   be written). A bad or expired sign-in state, another browser's callback, or a provider
   that cannot be reached (`sso_unavailable`) is not audited (metric and log only). An audit write
-  failure fails the operation.
+  failure fails the operation. Loan creation commits with its audit event.
+  A return or revocation can still succeed if the primary audit insert fails.
+  In that case PostgreSQL saves the sealed event alongside the cutoff and
+  `claudectl-server audit` includes it in the log.
 - **Metrics.** `/metrics` accepts scrapes without a bearer and exports
   `claudectl_server_failed_requests_total{reason}` and
   `claudectl_server_last_failure_timestamp_seconds{reason}`. The staging overlay in
