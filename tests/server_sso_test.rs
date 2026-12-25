@@ -1059,7 +1059,7 @@ async fn a_signed_in_user_sees_only_own_accounts_and_machines() {
     f.seed("someone-else", "not-yours").await;
     let store = f.server.store();
     store
-        .record_user("someone-else", "other@sawmills.ai")
+        .record_user("someone-else", "other@sawmills.ai", None)
         .await
         .unwrap();
     claudectl::server::app::register(store, "other@sawmills.ai", "foreign-box")
@@ -1319,7 +1319,7 @@ async fn another_users_account_or_machine_is_not_found() {
     f.seed("someone-else", "not-yours").await;
     let store = f.server.store();
     store
-        .record_user("someone-else", "other@sawmills.ai")
+        .record_user("someone-else", "other@sawmills.ai", None)
         .await
         .unwrap();
     let (foreign, _) = claudectl::server::app::register(store, "other@sawmills.ai", "foreign-box")

@@ -52,6 +52,16 @@ impl Loan {
     fn incoming(&self, user: &str) -> bool {
         self.summary.to_user_id.as_deref() == Some(user)
     }
+
+    fn participant_summary(mut self, user: &str, login: Login) -> Summary {
+        if self.incoming(user) {
+            self.summary.borrowed = true;
+            self.summary.account_id = format!("loan-{}", self.summary.id);
+            self.summary.issued_by.clear();
+        }
+        self.summary.login = Some(login);
+        self.summary
+    }
 }
 
 /// A loan catalog includes every grant, but one entry per borrowed account.
@@ -173,15 +183,20 @@ impl Server {
         self.allowed(email) || self.loan_workspace(email).is_some()
     }
 
-    pub(in crate::server) fn workspace_member(&self, id: &str, email: &str) -> Option<&Workspace> {
-        self.loan_workspace(email).filter(|_| id != user_id(email))
+    pub(in crate::server) fn workspace_member(
+        &self,
+        email: &str,
+        provenance: Option<&str>,
+    ) -> Option<&Workspace> {
+        self.verified_workspace(email, provenance)
+            .filter(|w| w.show_loans)
     }
 
-    fn named_login(&self, id: &str, email: &str, workspace: Option<&str>) -> bool {
+    fn named_login(&self, user: &User, workspace: Option<&str>) -> bool {
         match workspace {
-            None => self.allowed(email),
+            None => self.allowed(&user.email),
             Some(domain) => self
-                .workspace_member(id, email)
+                .workspace_member(&user.email, user.workspace.as_deref())
                 .is_some_and(|w| w.domain.eq_ignore_ascii_case(domain)),
         }
     }
@@ -200,9 +215,9 @@ impl Server {
             return Ok(None);
         }
         let workspace = self
-            .workspace_member(&owner.id, &owner.email)
+            .workspace_member(&owner.email, owner.workspace.as_deref())
             .ok_or_else(missing)?;
-        if !self.named_login(&recipient.id, &recipient.email, Some(&workspace.domain)) {
+        if !self.named_login(recipient, Some(&workspace.domain)) {
             return Err(missing());
         }
         Ok(Some(workspace.domain.clone()))
@@ -225,7 +240,9 @@ impl Server {
         let owner = self.loan_user(owner).await?;
         let user = if to.contains('@') {
             let explicit = self.allowed(&owner.email) && self.allowed(to);
-            let workspace = self.workspace_member(&owner.id, &owner.email).is_some()
+            let workspace = self
+                .workspace_member(&owner.email, owner.workspace.as_deref())
+                .is_some()
                 && self.loan_workspace(to).is_some();
             if !explicit && !workspace {
                 return Err(missing());
@@ -247,20 +264,12 @@ impl Server {
     }
 
     async fn eligible_login(&self, user: &str, workspace: Option<&str>) -> Result<bool, HttpError> {
-        if workspace.is_none()
-            && !self
-                .sso
-                .as_ref()
-                .is_some_and(enrollment::Sso::workspace_enabled)
-        {
-            return Ok(true);
-        }
         Ok(self
             .store()
             .user(user)
             .await
             .map_err(|_| self.loan_store_error())?
-            .is_some_and(|u| u.enabled && self.named_login(&u.id, &u.email, workspace)))
+            .is_some_and(|u| u.enabled && self.named_login(&u, workspace)))
     }
 
     /// Capture the display name once. Authority always follows stable user IDs.
@@ -481,7 +490,7 @@ impl Server {
         &self,
         viewer: &enrollment::Browser,
     ) -> Option<Result<Vec<store::WorkspaceLoan>, HttpError>> {
-        let workspace = self.workspace_member(&viewer.user, &viewer.email)?;
+        let workspace = self.workspace_member(&viewer.email, viewer.workspace.as_deref())?;
         Some(self.visible_loans(&workspace.domain).await)
     }
 
@@ -513,20 +522,24 @@ impl Server {
         }
         let details = self
             .store()
-            .workspace_loan_details(&sources, now())
+            .workspace_loan_details(&sources, domain, now())
             .await
             .map_err(|_| self.loan_store_error())?;
         let mut loans = Vec::with_capacity(details.len());
         for (index, loan) in details {
             let source = sources.get(index).ok_or_else(|| self.loan_store_error())?;
-            let scope = source.workspace.as_deref();
+            // The store rechecked both users' verified domains in the same
+            // snapshot as the issuer and account. Explicit grants also need
+            // both addresses to remain on the allow list.
             let visible = self.loan_workspace(&loan.lender).is_some()
                 && match (&source.borrower, &loan.borrower) {
-                    (None, None) => self.allowed_identity(&source.owner, &loan.lender),
-                    (Some(id), Some(email)) => {
+                    (None, None) => true,
+                    (Some(_), Some(email)) => {
                         self.loan_workspace(email).is_some()
-                            && self.named_login(&source.owner, &loan.lender, scope)
-                            && self.named_login(id, email, scope)
+                            && match &source.workspace {
+                                Some(scope) => scope.eq_ignore_ascii_case(domain),
+                                None => self.allowed(&loan.lender) && self.allowed(email),
+                            }
                     }
                     _ => false,
                 };
@@ -571,14 +584,6 @@ impl Server {
         incoming_only: bool,
     ) -> Result<LoanListing, HttpError> {
         let mut grants = self.participant_loans(user, incoming_only).await?;
-        if grants.iter().any(|loan| loan.incoming(user)) {
-            let viewer = self.loan_user(user).await?;
-            grants.retain(|loan| {
-                !loan.incoming(user)
-                    || (viewer.enabled
-                        && self.named_login(&viewer.id, &viewer.email, loan.workspace.as_deref()))
-            });
-        }
         // Prefer the longest-lived grant for the account selector. Each grant
         // remains independently visible and revocable in the loan list.
         grants.sort_by(|a, b| {
@@ -591,9 +596,21 @@ impl Server {
         let mut logins = None;
         let mut conflicts = std::collections::BTreeSet::new();
         for loan in grants {
-            let Some(source) = self.source(&loan, true).await? else {
-                continue;
-            };
+            let source = self.source(&loan, true).await?;
+            if let Some(recipient) = &loan.summary.to_user_id {
+                let scope = loan.workspace.as_deref();
+                // A policy change suspends a grant. Participants still need
+                // its ID to end it, without projecting an account or choices.
+                if !self.eligible_login(recipient, scope).await?
+                    || (source.is_none() && !self.eligible_login(&loan.user, scope).await?)
+                {
+                    if !incoming_only {
+                        summaries.push(loan.participant_summary(user, Login::Unavailable));
+                    }
+                    continue;
+                }
+            }
+            let Some(source) = source else { continue };
             if !loan.incoming(user) {
                 summaries.push(loan.summary);
                 continue;
@@ -648,12 +665,7 @@ impl Server {
                 }
                 Login::Choose { choices }
             };
-            let mut summary = loan.summary;
-            summary.borrowed = true;
-            summary.account_id = format!("loan-{}", summary.id);
-            summary.issued_by.clear();
-            summary.login = Some(login);
-            summaries.push(summary);
+            summaries.push(loan.participant_summary(user, login));
         }
         if !conflicts.is_empty() {
             accounts.retain(|name, _| !conflicts.contains(name));
@@ -771,6 +783,7 @@ impl Server {
             .filter(|current| {
                 current.user == browser.user
                     && current.csrf == browser.csrf
+                    && current.workspace == browser.workspace
                     && enrollment::recent_sign_in(current.signed_in_at, now())
             })
             .map(|_| ())

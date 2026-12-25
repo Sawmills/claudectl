@@ -57,6 +57,18 @@ fn slot(a: &str, b: &str) -> String {
     format!("{a}\u{1f}{b}")
 }
 
+fn workspace_user(user: &User, domain: &str) -> bool {
+    user.enabled
+        && user
+            .workspace
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case(domain))
+        && user
+            .email
+            .split_once('@')
+            .is_some_and(|(_, d)| d.eq_ignore_ascii_case(domain))
+}
+
 impl FileStore {
     /// Create an empty store. Fails when one exists.
     pub fn create(state: &Path, key: &Path) -> Result<()> {
@@ -480,12 +492,16 @@ impl FileStore {
     pub fn user(&self, id: &str) -> Result<Option<User>> {
         Ok(self.read(|t| t.users.iter().find(|u| u.id == id).cloned()))
     }
-    pub(super) fn enabled_emails(&self, ids: &[&str]) -> Result<BTreeMap<String, String>> {
+    pub(super) fn enabled_emails(
+        &self,
+        ids: &[&str],
+        domain: &str,
+    ) -> Result<BTreeMap<String, String>> {
         let ids: BTreeSet<_> = ids.iter().copied().collect();
         Ok(self.read(|t| {
             t.users
                 .iter()
-                .filter(|u| u.enabled && ids.contains(u.id.as_str()))
+                .filter(|u| workspace_user(u, domain) && ids.contains(u.id.as_str()))
                 .map(|u| (u.id.clone(), u.email.clone()))
                 .collect()
         }))
@@ -499,18 +515,20 @@ impl FileStore {
                 .collect()
         }))
     }
-    pub fn record_user(&self, id: &str, email: &str) -> Result<bool> {
+    pub fn record_user(&self, id: &str, email: &str, workspace: Option<&str>) -> Result<bool> {
         self.transact(|t| {
             if let Some(user) = t.users.iter_mut().find(|u| u.id == id) {
                 if !user.enabled {
                     return (false, false);
                 }
                 user.email = email.into();
+                user.workspace = workspace.map(str::to_owned);
             } else {
                 t.users.push(User {
                     id: id.into(),
                     email: email.into(),
                     enabled: true,
+                    workspace: workspace.map(str::to_owned),
                 });
             }
             (true, true)
@@ -756,12 +774,7 @@ impl FileStore {
             let owners: BTreeSet<_> = t
                 .users
                 .iter()
-                .filter(|u| {
-                    u.enabled
-                        && u.email
-                            .split_once('@')
-                            .is_some_and(|(_, d)| d.eq_ignore_ascii_case(domain))
-                })
+                .filter(|u| workspace_user(u, domain))
                 .map(|u| &u.id)
                 .collect();
             t.enrollment
@@ -780,13 +793,14 @@ impl FileStore {
     pub(super) fn workspace_loan_details(
         &self,
         sources: &[LoanSource],
+        domain: &str,
         now: i64,
     ) -> Result<Vec<(usize, WorkspaceLoan)>> {
         Ok(self.read(|t| {
             let users: BTreeMap<_, _> = t
                 .users
                 .iter()
-                .filter(|u| u.enabled)
+                .filter(|u| workspace_user(u, domain))
                 .map(|u| (&u.id, &u.email))
                 .collect();
             let machines: BTreeMap<_, _> = t
@@ -834,12 +848,7 @@ impl FileStore {
             let owners: BTreeMap<_, _> = t
                 .users
                 .iter()
-                .filter(|u| {
-                    u.enabled
-                        && u.email
-                            .split_once('@')
-                            .is_some_and(|(_, d)| d.eq_ignore_ascii_case(domain))
-                })
+                .filter(|u| workspace_user(u, domain))
                 .map(|u| (&u.id, &u.email))
                 .collect();
             t.enrollment
@@ -856,8 +865,31 @@ impl FileStore {
                         alias: a.alias.clone(),
                         owner: a.user.clone(),
                         email: owners.get(&a.user)?.to_string(),
+                        requests: Vec::new(),
                         row: row.clone(),
                     })
+                })
+                .collect()
+        }))
+    }
+
+    pub(super) fn offer_requests(
+        &self,
+        inboxes: &[&str],
+        keys: &[String],
+    ) -> Result<Vec<(String, String, Vec<u8>)>> {
+        let prefix = slot(OFFER_REQUEST, "");
+        let inboxes: BTreeSet<_> = inboxes.iter().copied().collect();
+        let keys: BTreeSet<_> = keys.iter().map(String::as_str).collect();
+        Ok(self.read(|t| {
+            t.enrollment
+                .range(prefix.clone()..)
+                .take_while(|(name, _)| name.starts_with(&prefix))
+                .filter_map(|(name, row)| {
+                    let id = row.lookup.as_deref()?;
+                    let key = name.strip_prefix(&prefix)?;
+                    (!row.consumed && (inboxes.contains(id) || keys.contains(key)))
+                        .then(|| (id.to_owned(), key.to_owned(), row.sealed.clone()))
                 })
                 .collect()
         }))
@@ -873,9 +905,11 @@ impl FileStore {
     fn apply_offer(t: &mut Tables, change: OfferChange<'_>) -> bool {
         let key = slot(WORKSPACE_OFFER, change.account);
         let enabled = |id: &str, email: &str| {
-            t.users
-                .iter()
-                .any(|u| u.id == id && u.enabled && u.email.eq_ignore_ascii_case(email))
+            t.users.iter().any(|u| {
+                u.id == id
+                    && workspace_user(u, change.domain)
+                    && u.email.eq_ignore_ascii_case(email)
+            })
         };
         if !enabled(change.owner, change.email)
             || !enabled(change.member, change.member_email)
@@ -883,11 +917,66 @@ impl FileStore {
                 .accounts
                 .get(change.account)
                 .is_some_and(|a| a.user == change.owner && a.incarnation == change.incarnation)
-            || t.enrollment.get(&key).map(|r| r.sealed.as_slice()) != change.expected
+            || t.enrollment.get(&key) != change.prior
         {
             return false;
         }
-        t.enrollment.insert(key, change.row.clone());
+        match change.write {
+            OfferWrite::Listing(row) => {
+                // Closing or replacing an obsolete incarnation retires the entire inbox.
+                if let Some(prior) = change.prior.filter(|r| !r.consumed) {
+                    let Some(id) = prior.lookup.as_deref() else {
+                        return false;
+                    };
+                    let prefix = slot(OFFER_REQUEST, &request_key(id, ""));
+                    for (name, request) in t.enrollment.range_mut(prefix.clone()..) {
+                        if !name.starts_with(&prefix) {
+                            break;
+                        }
+                        if !request.consumed && request.lookup == prior.lookup {
+                            request.consumed = true;
+                            request.sealed.clear();
+                        }
+                    }
+                }
+                t.enrollment.insert(key, row.clone());
+            }
+            OfferWrite::Request {
+                requester,
+                expected,
+                row,
+            } => {
+                let Some(id) = row.lookup.as_deref() else {
+                    return false;
+                };
+                if !change
+                    .prior
+                    .is_some_and(|p| !p.consumed && p.lookup == row.lookup)
+                {
+                    return false;
+                }
+                let key = slot(OFFER_REQUEST, &request_key(id, requester));
+                let current = t.enrollment.get(&key);
+                if current.is_some_and(|r| r.lookup != row.lookup)
+                    || current.filter(|r| !r.consumed).map(|r| &r.sealed) != expected.as_ref()
+                {
+                    return false;
+                }
+                if expected.is_none() {
+                    let prefix = slot(OFFER_REQUEST, &request_key(id, ""));
+                    let count = t
+                        .enrollment
+                        .range(prefix.clone()..)
+                        .take_while(|(name, _)| name.starts_with(&prefix))
+                        .filter(|(_, r)| !r.consumed && r.lookup == row.lookup)
+                        .count();
+                    if count >= MAX_OFFER_REQUESTS {
+                        return false;
+                    }
+                }
+                t.enrollment.insert(key, row.clone());
+            }
+        }
         t.audit.push(change.audit.to_vec());
         true
     }

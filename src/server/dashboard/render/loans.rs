@@ -142,7 +142,7 @@ fn link_control(login: &Login, id: &str, csrf: &str, name: &str) -> String {
         Login::Conflict { alias } => format!(
             r#"<p class="loan-hint">Linked to <strong translate="no">{}</strong>. This alias points to more than one login. Return the loan you don’t want before running it.</p>"#, escape(alias)),
         Login::Unavailable =>
-            r#"<p class="loan-hint">This approval can no longer be used. Return it and request a new one.</p>"#.into(),
+            r#"<p class="loan-hint">This approval is unavailable. Either participant can end it.</p>"#.into(),
         Login::Linked { alias } => format!(
             r#"<div class="loan-login"><p class="loan-hint">Uses your <strong translate="no">{}</strong> login and quota.</p>{}</div>"#,
             escape(alias), command(&format!("cmd-loan-{id}"), &crate::shell::run_command(name))),

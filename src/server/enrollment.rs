@@ -198,6 +198,8 @@ struct Approval {
     device: String,
     user: String,
     email: String,
+    #[serde(default)]
+    workspace: Option<String>,
 }
 
 pub struct Sso {
@@ -208,10 +210,6 @@ pub struct Sso {
     client_secret: String,
 }
 impl Sso {
-    pub(super) fn workspace_enabled(&self) -> bool {
-        self.workspace.is_some()
-    }
-
     pub(super) fn workspace(&self, email: &str) -> Option<&app::Workspace> {
         let domain = email_domain(email)?;
         self.workspace
@@ -787,7 +785,7 @@ async fn callback(
         }
         Destination::Enrollment { device } => device,
     };
-    let (user, email) = identify_audited(
+    let (user, email, workspace) = identify_audited(
         &server,
         sso,
         (input.code, login.verifier, login.nonce),
@@ -821,6 +819,7 @@ async fn callback(
             device: device_key,
             user,
             email: email.into(),
+            workspace,
         },
         None,
     )?;
@@ -832,7 +831,7 @@ async fn callback(
     Ok(page(html))
 }
 /// Exchange the code and check the signed ID token: company account, allow list. Returns
-/// the user ID and email. Users key on (issuer, subject); an email change keeps the user.
+/// the user ID, email and verified workspace. Users key on (issuer, subject).
 /// The sign-in refusals that come after Google answered: audited. Earlier ones (a bad or
 /// expired state, another browser's callback) and an unreachable provider are noise a
 /// scanner could cause: metric and log only.
@@ -879,7 +878,7 @@ async fn identify_audited(
     (code, verifier, nonce): (Option<String>, String, String),
     operation: &'static str,
     kind: &str,
-) -> Result<(String, String), HttpError> {
+) -> Result<(String, String, Option<String>), HttpError> {
     match identify(server, sso, code, verifier, nonce).await {
         Ok(identity) => Ok(identity),
         Err((error, email)) if AUDITED_REFUSALS.contains(&error.reason) => {
@@ -902,7 +901,7 @@ async fn identify(
     code: Option<String>,
     verifier: String,
     nonce: String,
-) -> Result<(String, String), (HttpError, Option<String>)> {
+) -> Result<(String, String, Option<String>), (HttpError, Option<String>)> {
     // A refusal carries the email only once it is a verified company email (the allow list
     // check); earlier refusals name no person.
     let inner = async {
@@ -953,13 +952,21 @@ async fn identify(
         let user = vault::digest(
             format!("{}\0{}", sso.config.issuer, claims.subject().as_str()).as_bytes(),
         );
-        if !server.allowed_identity(&user, email) {
+        // Preserve evidence only when the signed hosted domain and the email
+        // satisfy the exact workspace policy, even on an explicitly allowed login.
+        let workspace = claims
+            .additional_claims()
+            .hd
+            .as_deref()
+            .filter(|hd| sso.config.validate_workspace(hd).is_ok())
+            .map(str::to_ascii_lowercase);
+        if !server.allowed_identity(email, workspace.as_deref()) {
             return Ok(Err((
                 server.error(StatusCode::FORBIDDEN, "user_not_allowed"),
                 email.to_owned(),
             )));
         }
-        Ok(Ok((user, email.to_owned())))
+        Ok(Ok((user, email.to_owned(), workspace)))
     };
     match inner.await {
         Ok(Ok(identity)) => Ok(identity),
@@ -980,7 +987,7 @@ async fn dashboard_callback(
     if presented.as_deref() != Some(browser) {
         return Err(server.error(StatusCode::UNAUTHORIZED, "invalid_browser_login"));
     }
-    let (user, email) = identify_audited(
+    let (user, email, workspace) = identify_audited(
         server,
         sso,
         (code, verifier, nonce),
@@ -988,7 +995,10 @@ async fn dashboard_callback(
         "dashboard",
     )
     .await?;
-    let recorded = server.store().record_user(&user, &email).await;
+    let recorded = server
+        .store()
+        .record_user(&user, &email, workspace.as_deref())
+        .await;
     let Ok(recorded) = recorded else {
         // The provider answered: the sign-in is audited even when the user row could not
         // be written (that audit may fail too, on the same store).
@@ -1070,7 +1080,7 @@ async fn approve(State(server): Shared, Form(input): Form<Approve>) -> Result<Re
     let approval: Approval = server
         .unseal(&row.sealed)
         .map_err(|_| server.unavailable())?;
-    if !server.allowed_identity(&approval.user, &approval.email) {
+    if !server.allowed_identity(&approval.email, approval.workspace.as_deref()) {
         return Err(server.error(StatusCode::FORBIDDEN, "user_not_allowed"));
     }
     let device_row = store
@@ -1086,7 +1096,11 @@ async fn approve(State(server): Shared, Form(input): Form<Approve>) -> Result<Re
         return Err(server.error(StatusCode::GONE, "enrollment_expired"));
     }
     if !store
-        .record_user(&approval.user, &approval.email)
+        .record_user(
+            &approval.user,
+            &approval.email,
+            approval.workspace.as_deref(),
+        )
         .await
         .map_err(|_| server.unavailable())?
     {
@@ -1174,6 +1188,7 @@ pub(super) async fn browser_user(
 pub(super) struct Browser {
     pub user: String,
     pub email: String,
+    pub workspace: Option<String>,
     /// The form token of this session: a digest of its secret cookie, so another site can
     /// neither read nor forge it.
     pub csrf: String,
@@ -1202,18 +1217,21 @@ pub(super) async fn browser_session(
     let session: Session = server
         .unseal(&row.sealed)
         .map_err(|_| server.unavailable())?;
-    let enabled = server
+    let user = server
         .store()
         .user(&session.user)
         .await
         .map_err(|_| server.unavailable())?
-        .is_some_and(|u| u.enabled && u.email.eq_ignore_ascii_case(&session.email));
-    if !enabled || !server.allowed_identity(&session.user, &session.email) {
-        return Err(server.error(StatusCode::FORBIDDEN, "user_disabled"));
-    }
+        .filter(|u| {
+            u.enabled
+                && u.email.eq_ignore_ascii_case(&session.email)
+                && server.allowed_identity(&u.email, u.workspace.as_deref())
+        })
+        .ok_or_else(|| server.error(StatusCode::FORBIDDEN, "user_disabled"))?;
     Ok(Some(Browser {
         user: session.user,
         email: session.email,
+        workspace: user.workspace,
         csrf: vault::digest(format!("dashboard-form\0{token}").as_bytes()),
         signed_in_at: session.signed_in_at,
     }))

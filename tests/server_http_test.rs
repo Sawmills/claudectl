@@ -59,7 +59,7 @@ async fn provider(
                     return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
                 }
                 let (uuid, org) = match headers.get("authorization").and_then(|v| v.to_str().ok()) {
-                    Some("Bearer second") => ("b", "o"),
+                    Some("Bearer second" | "Bearer second-successor") => ("b", "o"),
                     Some("Bearer third") => ("c", "o"),
                     Some("Bearer external") => ("d", "another-org"),
                     _ => ("a", "o"),
@@ -69,7 +69,12 @@ async fn provider(
         )
         .route(
             "/token",
-            post(move || {
+            post(move |Json(body): Json<Value>| {
+                // Refresh must preserve the linked borrower's provider identity.
+                let access = match body["refresh_token"].as_str() {
+                    Some("second-refresh" | "second-successor-refresh") => "second-successor",
+                    _ => "successor",
+                };
                 let release = release.clone();
                 synthetic.refresh_started.notify_one();
                 let expires_in = synthetic.token_seconds.load(Ordering::SeqCst);
@@ -77,7 +82,7 @@ async fn provider(
                     if let Some(release) = release {
                         release.notified().await;
                     }
-                    Json(json!({"access_token":"successor","refresh_token":"successor-refresh","expires_in":expires_in,"scope":"user:inference user:profile"}))
+                    Json(json!({"access_token":access,"refresh_token":format!("{access}-refresh"),"expires_in":expires_in,"scope":"user:inference user:profile"}))
                 }
             }),
         );

@@ -169,7 +169,10 @@ pub(super) async fn add_machine(store: &Store, user: &str, name: &str) -> Result
 /// and its bearer token, which is shown once.
 pub async fn register(store: &Store, email: &str, name: &str) -> Result<(String, String)> {
     let id = user_id(email);
-    if !store.record_user(&id, &email.to_ascii_lowercase()).await? {
+    if !store
+        .record_user(&id, &email.to_ascii_lowercase(), None)
+        .await?
+    {
         bail!("user is disabled");
     }
     add_machine(store, &id, name).await
@@ -308,14 +311,17 @@ impl Server {
     pub(super) fn allowed(&self, email: &str) -> bool {
         allowed_user(&self.allowed, email)
     }
-    /// SSO membership never admits a manually registered machine by email suffix.
-    pub(super) fn allowed_identity(&self, id: &str, email: &str) -> bool {
-        self.allowed(email)
-            || (self
-                .sso
-                .as_ref()
-                .is_some_and(|sso| sso.workspace(email).is_some())
-                && id != user_id(email))
+    /// Only a verified sign-in can establish workspace membership.
+    pub(super) fn allowed_identity(&self, email: &str, workspace: Option<&str>) -> bool {
+        self.allowed(email) || self.verified_workspace(email, workspace).is_some()
+    }
+
+    fn verified_workspace(&self, email: &str, workspace: Option<&str>) -> Option<&Workspace> {
+        let domain = workspace?;
+        self.sso
+            .as_ref()?
+            .workspace(email)
+            .filter(|w| w.domain.eq_ignore_ascii_case(domain))
     }
 
     pub(super) fn loan_workspace(&self, email: &str) -> Option<&Workspace> {
@@ -367,7 +373,7 @@ impl Server {
         let allowed = if machine.id == "shared-service-account" {
             self.allowed(&user.email)
         } else {
-            self.allowed_identity(&user.id, &user.email)
+            self.allowed_identity(&user.email, user.workspace.as_deref())
         };
         if !allowed {
             return Err(HttpError {
@@ -785,7 +791,7 @@ async fn token(
     if input.own_login && !machine.linked {
         return Err(server.error(StatusCode::FORBIDDEN, "loan_login_changed"));
     }
-    if machine.account.is_some() && input.previous_revision.is_some() {
+    if !machine.linked && machine.account.is_some() && input.previous_revision.is_some() {
         return Err(server.error(StatusCode::FORBIDDEN, "loan_cannot_force_refresh"));
     }
     let engine = server.engine.clone();

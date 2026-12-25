@@ -86,3 +86,37 @@ async fn an_exact_allowlist_still_restricts_users_in_the_same_workspace() {
     assert_eq!(response.status(), 403);
     assert_eq!(f.users().await, 0);
 }
+
+#[tokio::test]
+async fn workspace_access_requires_provenance_even_for_a_matching_sso_subject() {
+    let database = testing::fresh_database().await.unwrap();
+    let f = Fixture::with_access(database, &[], Some(workspace(true))).await;
+    let id = f.user_id(MEMBER);
+    let store = f.server.store();
+    store.record_user(&id, MEMBER, None).await.unwrap();
+    f.machine(&id, "legacy-machine").await;
+    let me = || {
+        f.http
+            .get(format!("{}/v1/me", f.origin))
+            .bearer_auth("legacy-machine")
+            .send()
+    };
+    assert_eq!(me().await.unwrap().status(), 403);
+    let session = f.session(MEMBER).await;
+    let user = store.user(&id).await.unwrap().unwrap();
+    assert_eq!(user.workspace.as_deref(), Some("sawmills.ai"));
+    assert_eq!(me().await.unwrap().status(), 200);
+    let page = f
+        .get("/accounts", Some(&session))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("Workspace loans"));
+    store
+        .record_user(&id, MEMBER, Some("other.ai"))
+        .await
+        .unwrap();
+    assert_eq!(f.get("/accounts", Some(&session)).await.status(), 403);
+    assert_eq!(me().await.unwrap().status(), 403);
+}

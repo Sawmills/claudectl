@@ -578,17 +578,19 @@ async fn named_loans_use_the_other_login_and_never_share_a_bearer() {
         .0,
         404
     );
-    assert_eq!(
-        f.call(
-            Method::POST,
-            TOKEN,
-            borrower,
-            Some(json!({"account_id":public_id,"previous_revision":access["revision"]}))
-        )
-        .await
-        .0,
-        403
-    );
+    let (code, renewed) = f.call(
+        Method::POST,
+        TOKEN,
+        borrower,
+        Some(json!({"account_id":public_id,"previous_revision":access["revision"],"own_login":true})),
+    ).await;
+    assert_eq!(code, 200, "{renewed}");
+    assert_eq!(renewed["identity"], access["identity"]);
+    assert_eq!(renewed["user_id"], other_id);
+    assert_eq!(renewed["account_id"], public_id);
+    assert_eq!(renewed["access_token"], "second-successor");
+    assert_ne!(renewed["revision"], access["revision"]);
+    assert!(renewed.get("refresh_token").is_none());
     assert_eq!(
         f.call(
             Method::POST,
@@ -711,7 +713,7 @@ async fn lenders_with_the_same_email_publish_distinct_account_names() {
     assert!(
         f.server
             .store()
-            .record_user(&second_id, AMIR)
+            .record_user(&second_id, AMIR, None)
             .await
             .unwrap()
     );
@@ -770,7 +772,7 @@ async fn named_loans_require_a_unique_allowed_login_and_bind_to_its_id() {
     store.set_user_enabled(OTHER, true).await.unwrap();
     let second_id = devices_user(&f, &second).await;
     let duplicate = "c".repeat(64);
-    store.record_user(&duplicate, OTHER).await.unwrap();
+    store.record_user(&duplicate, OTHER, None).await.unwrap();
     assert_eq!(issue(OTHER).await.0, 409);
     assert_eq!(f.call(Method::GET, LOANS, owner, None).await.1, json!([]));
     let (status, result) = issue(&second_id).await;

@@ -78,6 +78,11 @@ when several loans cover the same account. Choose **Revoke** as the lender or
 with the linked login's cached usage. Automatic selection and the dashboard
 capacity count include the underlying login only once.
 
+Turning off workspace lending suspends workspace grants. Both participants
+can still find each ID under **Loans** or in `claudectl loans list` and end it.
+Suspended grants show as `unavailable`. They cannot issue tokens or appear in
+the account catalog or workspace directory.
+
 #### Request an account from a workspace member
 
 When workspace loans are enabled, **Open for requests** shows only the accounts
@@ -86,7 +91,8 @@ owners choose to list. Direct lending works without listing an account.
 1. The owner chooses **Manage → Open for requests** on one account. Everyone
    in the workspace sees the alias and owner's email.
 2. The borrower selects **Request access**. The request is visible to the owner
-   and requester. The borrower can withdraw it until approval.
+   and requester. The borrower can withdraw it until approval. Each offer
+   holds up to 64 requests, including replies that borrowers have yet to dismiss.
 3. The owner selects **Lend account** next to that request, chooses an issuing
    machine and duration (initially `2h`), then selects **Review loan**. Check the
    account and exact borrower before confirming **Lend account**. The owner
@@ -868,17 +874,23 @@ claudectl-server audit --key-file /keys/vault-key
 - **Storage.** PostgreSQL for several replicas, or one sealed file for one process. Every
   payload is sealed with AES-256-GCM under the vault key before it reaches the store; the
   key never does. A lost vault key loses every grant.
-- **Schema.** Only `migrate` changes the schema; the staging Argo CD app runs it as a PreSync
-  Job with the migrator role. `serve` refuses a schema older than it needs, or one that needs
-  a newer server.
+- **Schema.** Only `migrate` changes the schema. The staging Argo CD app runs it as a PreSync
+  Job with the migrator role. Schema 4 records verified workspace membership.
+  `serve` refuses a schema older than it needs, or one that needs a newer server.
+- **Server upgrades and rollback.** Upgrade all replicas before issuing named
+  loans. Older servers can reject entire loan lists containing `user:own:<id>`
+  approvals. Before reverting a digest, block new named loans, drain or invalidate
+  pending dashboard reviews, and end incompatible approvals on a compatible server.
+  Check the target's schema support in the [rollback runbook](account-server-runbook.md#rollback).
 - **One refresh owner.** Each account has a database lease (120 s, epoch-fenced). Only its
   holder refreshes, and every write a refresh makes checks the lease. Another replica waits
   up to 35 s for the new token and then answers 503 `refresh_in_progress`; machines retry.
   A provider response is kept before it is parsed, so a stop never forces a replay.
 - **Access.** A machine needs an enrolled token and an enabled company user
-  admitted by email or by verified workspace membership. Manual enrollment and
-  shared service accounts still require explicit emails. A network listener
-  needs an HTTPS origin and company SSO. With
+  admitted by email or by verified workspace membership. Users without a recorded
+  workspace need a fresh verified sign-in or an explicit `--allow-user` entry.
+  Manual enrollment and shared service accounts still require explicit emails.
+  A network listener needs an HTTPS origin and company SSO. With
   the Google issuer, the signed `hd` claim must match `allowed_hosted_domains` (default:
   `allowed_domains`), and `email_verified` must be true. Users key on issuer and subject.
   Enrollment state lives in the store and is consumed once, so any replica can serve it.

@@ -196,8 +196,9 @@ personal subscription capacity.
 
 On the dashboard, choose **Accounts → Lend account → Another login**, enter
 your teammate's company email and review the details. They choose their own
-login under **Your loans** and select **Use my login**. You can also open an
-alias for requests and approve them individually.
+login under **Your loans** (or **Loans** when workspace loans are disabled)
+and select **Use my login**. You can also open an alias for requests and
+approve them individually.
 
 For example, Alex offers the alias for two hours.
 
@@ -213,8 +214,10 @@ claudectl loans link LOAN_ID team
 claudectl run alex/work
 ```
 
-Either person can run `claudectl loans end LOAN_ID`. This removes the alias
-and leaves the underlying logins intact. See [Account loans](docs/account-server.md#account-loans).
+Either person can run `claudectl loans end LOAN_ID`. The alias stays available
+while another active loan covers the same alias and login. End every overlapping
+loan to remove the alias. Both underlying logins stay intact.
+See [Account loans](docs/account-server.md#account-loans).
 
 ### Manage Accounts, Machines, and Migrations
 

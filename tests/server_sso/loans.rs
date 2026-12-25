@@ -556,7 +556,10 @@ async fn browser_grants_need_an_explicit_destination_duration_and_owned_machine(
         409
     );
     let store = f.server.store();
-    store.record_user("another-subject", OTHER).await.unwrap();
+    store
+        .record_user("another-subject", OTHER, None)
+        .await
+        .unwrap();
     assert_eq!(
         l.post(REVIEW, &l.fields(Some(OTHER), "1h")).await.status(),
         409
@@ -652,6 +655,39 @@ async fn a_postgres_audit_outage_blocks_new_loans_but_preserves_revocation_and_i
     assert_eq!(loans[1]["target"], id);
     assert_eq!(loans[1]["actor"], format!("dashboard:{OWNER}"));
     assert_eq!(loans[2]["operation"], "loan_create");
+}
+
+#[tokio::test]
+async fn new_reviews_hide_legacy_fields_and_old_reviews_still_confirm_once() {
+    let l = Loans::new().await;
+    let id = l.review(Some(OTHER), "1h").await;
+    let key =
+        vault::digest(format!("loan-review\0{}\0{}\0{id}", l.f.user_id(OWNER), l.csrf).as_bytes());
+    let store = l.f.server.store();
+    let kind = "dashboard_loan_review";
+    let row = store.enrollment(kind, &key, 0).await.unwrap().unwrap();
+    let file = l.f._root.path().join("key");
+    let envelope: Value =
+        serde_json::from_slice(&vault::decrypt(&file, &row.sealed).unwrap()).unwrap();
+    assert_eq!(envelope["v"], 1);
+    assert!(envelope.get("key").is_none());
+    let mut legacy = envelope["review"].clone();
+    assert_eq!(legacy["key"], key);
+    legacy.as_object_mut().unwrap().remove("request");
+    legacy["recipient"]
+        .as_object_mut()
+        .unwrap()
+        .remove("workspace");
+    let sealed = vault::encrypt(&file, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert!(
+        store
+            .swap_enrollment(kind, &key, &row.sealed, &sealed)
+            .await
+            .unwrap()
+    );
+    assert_eq!(l.confirm(CREATE, &id).await.status(), 303);
+    assert_eq!(l.confirm(CREATE, &id).await.status(), 409);
+    assert_eq!(l.list().await.len(), 1);
 }
 
 #[tokio::test]
@@ -1053,7 +1089,34 @@ async fn workspace_loan_stops_when_workspace_lending_is_turned_off() {
     l.f.change_access(db, &[OWNER, OTHER], workspace(false))
         .await;
 
-    assert_access_stopped(&l, active[0]["id"].as_str().unwrap()).await;
+    let id = active[0]["id"].as_str().unwrap();
+    assert_access_stopped(&l, id).await;
+    for (machine, cookie, action) in [
+        (MACHINE, &l.owner, "Revoke"),
+        ("other-machine", &l.other, "Return"),
+    ] {
+        let loans =
+            l.f.http
+                .get(format!("{}/v2/anthropic/loans", l.f.origin))
+                .bearer_auth(machine)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Vec<Value>>()
+                .await
+                .unwrap();
+        assert_eq!(loans.len(), 1);
+        assert_eq!(loans[0]["id"], id);
+        assert_eq!(loans[0]["login"]["state"], "unavailable");
+        assert_eq!(loans[0]["borrowed"], machine != MACHINE);
+        let html = page(&l.f, cookie, "/accounts").await;
+        assert!(html.contains(id) && html.contains(&format!("{action} loan")));
+        assert!(!html.contains("claudectl run alex/work") && !html.contains("Workspace loans"));
+    }
+    assert_eq!(l.confirm(END, id).await.status(), 303);
+    assert!(l.list().await.is_empty());
 }
 
 // Each invocation uses the connection left by a separate synthetic enrollment.

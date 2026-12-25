@@ -434,6 +434,63 @@ impl Requested {
 }
 
 #[tokio::test]
+async fn workspace_offer_caps_active_rows_and_erases_them_on_withdrawal_and_close() {
+    const KIND: &str = "workspace_offer_request";
+    let r = Requested::new().await;
+    let f = &r.f;
+    let store = f.server.store();
+    let account = f.account_id(&f.user_id(OWNER), "alpha").await.unwrap();
+    let listing = || store.enrollment("workspace_offer", &account, 0);
+    let first = listing().await.unwrap().unwrap();
+    let member_key = format!("{}:{}", r.offer, f.user_id(MEMBER));
+    let request = || store.enrollment(KIND, &member_key, 0);
+    let initial = request().await.unwrap().unwrap();
+    assert_eq!(initial.lookup.as_ref(), Some(&r.offer));
+    assert!(!initial.consumed && !initial.sealed.is_empty());
+
+    // One request already exists. Race two distinct subjects for slot 64.
+    for i in 1..63 {
+        let person = Person::new(f, &format!("member{i}@sawmills.ai")).await;
+        assert_eq!(person.change(f, "request", &r.offer, None).await, 303);
+    }
+    let a = Person::new(f, THIRD).await;
+    let b = Person::new(f, "last@sawmills.ai").await;
+    let (one, two) = tokio::join!(
+        a.change(f, "request", &r.offer, None),
+        b.change(f, "request", &r.offer, None)
+    );
+    let mut results = [one, two];
+    results.sort();
+    assert_eq!(results, [303, 409]);
+    assert_eq!(listing().await.unwrap().unwrap(), first);
+
+    assert_eq!(
+        r.member
+            .change(f, "withdraw", &r.offer, Some(("request", &r.request)))
+            .await,
+        303
+    );
+    let withdrawn = request().await.unwrap().unwrap();
+    assert!(withdrawn.consumed && withdrawn.sealed.is_empty());
+    assert_eq!(r.member.change(f, "request", &r.offer, None).await, 303);
+    assert_eq!(r.owner.change(f, "close", &r.offer, None).await, 303);
+    for row in [
+        listing().await.unwrap().unwrap(),
+        request().await.unwrap().unwrap(),
+    ] {
+        assert!(row.consumed && row.sealed.is_empty());
+        assert_eq!(row.lookup.as_ref(), Some(&r.offer));
+    }
+    assert!(
+        store
+            .find_enrollment(KIND, &r.offer, 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn workspace_owner_reviews_only_the_requested_account_and_member() {
     let r = Requested::new().await;
     let form = r.owner.page(&r.f, &r.path()).await;
@@ -603,7 +660,7 @@ async fn workspace_renamed_requester_gets_a_current_label_and_needs_a_new_review
     let user = r.f.user_id(MEMBER);
     r.f.server
         .store()
-        .record_user(&user, "renamed@sawmills.ai")
+        .record_user(&user, "renamed@sawmills.ai", Some("sawmills.ai"))
         .await
         .unwrap();
 

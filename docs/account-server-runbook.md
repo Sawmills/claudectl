@@ -19,16 +19,21 @@ Keep the existing storage, key, listener and public URL options.
 - `--allow-workspace-domain` admits verified SSO users in exactly one domain.
   The SSO config must restrict both `allowed_domains` and `allowed_hosted_domains`
   to that domain. Google defaults the hosted domain list to `allowed_domains`.
-  Sign-in requires a verified email and a matching signed `hd` claim. Manual
-  users and shared service credentials still require `--allow-user`.
+  Sign-in requires a verified email and a matching signed `hd` claim. Users
+  without a recorded workspace must sign in again to establish membership.
+  Until then they need `--allow-user`, as do manual users and shared service
+  credentials.
 - `--show-workspace-loans` enables members to lend to one another, publish
   offers and request accounts. **It also exposes active loan metadata** to
   signed-in members, including account aliases, participants' emails, job file
   labels and expiry. Membership alone gives no access to another user's account.
 - A workspace loan requires the same enabled workspace on every use. Turning
-  the feature off suspends those grants. Re-enabling it can restore unexpired
-  loans. End grants explicitly for a permanent cutoff. Loans made between two
-  explicitly allowed logins continue to require both individual permissions.
+  the feature off suspends those grants. Both participants can still find the
+  ID in `claudectl loans list` or **Loans** and end the unavailable grant.
+  Suspended grants disappear from the account catalog and workspace directory.
+  Re-enabling lending can restore unexpired loans. End grants explicitly for a
+  permanent cutoff. Loans made between two explicitly allowed logins continue
+  to require both individual permissions.
 - For a named loan, each participant needs their own provider account in
   the same Claude organization. The borrower uses their own quota. Approval
   alone cannot provide a seat or access to another user's credentials.
@@ -216,8 +221,9 @@ kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server revoke
 kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server audit --key-file /keys/vault-key
 ```
 
-- **Account loans.** Upgrade every server replica and the CLI before issuing loans.
-  No schema migration is needed. The enrollment store holds encrypted loan records.
+- **Account loans.** Run the PostgreSQL migration to schema 4 for
+  `users.workspace` and upgrade every server replica and the CLI before issuing
+  loans. The enrollment store holds encrypted loan and request records.
   End existing named loans before an upgrade. Earlier grants cannot be linked or
   used on the new server. The participants can still end them. Avoid mixed
   versions because older replicas still honor grants from the previous version
@@ -253,8 +259,19 @@ kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server audit 
 
 ## Rollback
 
-- **Server version:** revert the digest pin; Argo CD rolls back. Schema changes only expand, so
-  an older server reads the newer schema until its `min_reader` says otherwise.
+- **Server version.** Before reverting the digest pin, check that the target
+  supports the database's `min_reader`. Schema 4 requires a version 4 reader.
+  An older loan decoder can reject an entire loan collection when it encounters
+  even one `user:own:<id>` approval. Keep a compatible server running while you
+  prepare the downgrade.
+  1. Block new named loans from the CLI and dashboard, including offer approvals.
+     Keep listing and ending loans available.
+  2. Stop creating dashboard reviews and wait five minutes after the last review
+     for all outstanding confirmations to expire, or invalidate them.
+  3. Use the compatible server to list and end every active incompatible named
+     approval, including suspended and overlapping grants. Verify none remain.
+  4. Revert the digest pin only to a compatible reader and let Argo CD roll it out.
+     If the target cannot read the schema, deploy a compatible fix instead.
 - **Whole service:** delete the Argo CD application. Keep the database and the vault key: they
   hold the only refresh grants of migrated accounts.
 - **A migrated account:** do not restore an old local copy. Run `claudectl server renew <alias>`,

@@ -6,7 +6,7 @@
 //! active loan rows and display metadata only, never account grants. Deletes keep
 //! their markers: a deletion log, admission markers, and cancelled flows stay; only sealed
 //! secret payloads are erased.
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 mod file;
@@ -171,6 +171,9 @@ pub struct User {
     pub id: String,
     pub email: String,
     pub enabled: bool,
+    /// Verified hosted domain. Manual and legacy records carry no evidence.
+    #[serde(default)]
+    pub workspace: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -197,6 +200,12 @@ pub const SEEN_EVERY_MS: i64 = 300_000;
 pub(super) const PERSONAL_LOAN: &str = "personal_loan";
 pub(super) const LOAN_REVIEW: &str = "dashboard_loan_review";
 pub(super) const WORKSPACE_OFFER: &str = "workspace_offer";
+const OFFER_REQUEST: &str = "workspace_offer_request";
+const MAX_OFFER_REQUESTS: usize = 64;
+
+pub(super) fn request_key(offer: &str, requester: &str) -> String {
+    format!("{offer}:{requester}")
+}
 
 /// A listing is independent from any loan or provider credential. The sealed
 /// payload belongs to exactly one incarnation of the owner's account.
@@ -207,6 +216,18 @@ pub(super) struct ListedOffer {
     pub owner: String,
     pub email: String,
     pub row: EnrollmentRow,
+    /// Only the owner's inbox or the viewing member's own row.
+    pub requests: Vec<(String, Vec<u8>)>,
+}
+
+pub(super) enum OfferWrite {
+    Listing(EnrollmentRow),
+    Request {
+        requester: String,
+        /// None inserts a new request or replaces a withdrawn marker.
+        expected: Option<Vec<u8>>,
+        row: EnrollmentRow,
+    },
 }
 
 /// Compare and replace a single listing and its requests, with the audit event
@@ -219,8 +240,10 @@ pub(super) struct OfferChange<'a> {
     /// The requester on approval, otherwise the person submitting the change.
     pub member: &'a str,
     pub member_email: &'a str,
-    pub expected: Option<&'a [u8]>,
-    pub row: &'a EnrollmentRow,
+    pub domain: &'a str,
+    /// Include the lookup in the guard: successive closed listings both have empty payloads.
+    pub prior: Option<&'a EnrollmentRow>,
+    pub write: &'a OfferWrite,
     pub audit: &'a [u8],
 }
 
@@ -239,7 +262,7 @@ pub(super) struct AuditRows {
 
 /// Encrypted enrollment state or a revocable loan. For a loan with no expiry
 /// the non-null storage deadline is i64::MAX. The sealed payload keeps None.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentRow {
     pub lookup: Option<String>,
     pub sealed: Vec<u8>,
@@ -433,16 +456,22 @@ impl Store {
     pub(super) async fn enabled_emails(
         &self,
         ids: &[&str],
+        domain: &str,
     ) -> Result<std::collections::BTreeMap<String, String>> {
-        dispatch!(self, enabled_emails(ids))
+        dispatch!(self, enabled_emails(ids, domain))
     }
     /// An email can match more than one subject (e.g. SSO and manual enrollment).
     pub async fn users_by_email(&self, email: &str) -> Result<Vec<User>> {
         dispatch!(self, users_by_email(email))
     }
     /// Add or update a user; returns false for a disabled user and changes nothing.
-    pub async fn record_user(&self, id: &str, email: &str) -> Result<bool> {
-        dispatch!(self, record_user(id, email))
+    pub async fn record_user(
+        &self,
+        id: &str,
+        email: &str,
+        workspace: Option<&str>,
+    ) -> Result<bool> {
+        dispatch!(self, record_user(id, email, workspace))
     }
     pub async fn set_user_enabled(&self, email: &str, enabled: bool) -> Result<bool> {
         dispatch!(self, set_user_enabled(email, enabled))
@@ -556,16 +585,41 @@ impl Store {
     pub(super) async fn workspace_loan_details(
         &self,
         sources: &[LoanSource],
+        domain: &str,
         now: i64,
     ) -> Result<Vec<(usize, WorkspaceLoan)>> {
-        dispatch!(self, workspace_loan_details(sources, now))
+        dispatch!(self, workspace_loan_details(sources, domain, now))
     }
     pub(super) async fn offers(
         &self,
         domain: &str,
         offer: Option<&str>,
+        viewer: &str,
     ) -> Result<Vec<ListedOffer>> {
-        dispatch!(self, offers(domain, offer))
+        let mut listings = dispatch!(self, offers(domain, offer))?;
+        if listings.is_empty() {
+            return Ok(listings);
+        }
+        // Batch the inboxes and individual keys without reading other members' requests.
+        let mut inboxes = Vec::new();
+        let mut keys = Vec::new();
+        let mut by_id = std::collections::BTreeMap::new();
+        for listing in &mut listings {
+            let id = listing.row.lookup.as_deref().context("missing offer id")?;
+            if listing.owner == viewer {
+                inboxes.push(id);
+            } else {
+                keys.push(request_key(id, viewer));
+            }
+            by_id.insert(id, &mut listing.requests);
+        }
+        for (id, key, sealed) in dispatch!(self, offer_requests(&inboxes, &keys))? {
+            let requests = by_id
+                .get_mut(id.as_str())
+                .context("invalid request lookup")?;
+            requests.push((key, sealed));
+        }
+        Ok(listings)
     }
     pub(super) async fn change_offer(&self, change: OfferChange<'_>) -> Result<bool> {
         dispatch!(self, change_offer(change))

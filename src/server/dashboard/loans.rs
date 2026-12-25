@@ -174,6 +174,15 @@ struct Review {
     seconds: Option<u64>,
 }
 
+// Keep required Review fields off the top level. A downgraded reader
+// must fail decoding instead of issuing a grant with different authority.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredReview {
+    Versioned { v: u8, review: Review },
+    Legacy(Review),
+}
+
 fn review_key(browser: &Browser, id: &str) -> String {
     vault::digest(format!("loan-review\0{}\0{}\0{id}", browser.user, browser.csrf).as_bytes())
 }
@@ -234,7 +243,7 @@ async fn prepare(server: &Server, browser: &Browser, form: Lend) -> Result<Respo
     let row = EnrollmentRow {
         lookup: None,
         sealed: server
-            .seal(&review)
+            .seal(&serde_json::json!({"v": 1, "review": review}))
             .map_err(|_| server.loan_store_error())?,
         expires_at: prepared_at + REVIEW_MS,
         consumed: false,
@@ -246,11 +255,14 @@ async fn prepare(server: &Server, browser: &Browser, form: Lend) -> Result<Respo
         .map_err(|_| server.loan_store_error())?;
     Ok(page(render::review_loan(
         browser,
-        server.loan_workspace(&browser.email).is_some()
-            && review
-                .recipient
-                .as_ref()
-                .is_none_or(|u| server.loan_workspace(&u.email).is_some()),
+        server
+            .workspace_member(&browser.email, browser.workspace.as_deref())
+            .is_some()
+            && review.recipient.as_ref().is_none_or(|u| {
+                server
+                    .workspace_member(&u.email, u.workspace.as_deref())
+                    .is_some()
+            }),
         &id,
         &account.alias,
         &review.machine,
@@ -297,9 +309,13 @@ async fn issue(
         .await
         .map_err(|_| server.loan_store_error())?
         .ok_or_else(expired)?;
-    let review: Review = server
+    let review = match server
         .unseal(&row.sealed)
-        .map_err(|_| server.loan_store_error())?;
+        .map_err(|_| server.loan_store_error())?
+    {
+        StoredReview::Versioned { v: 1, review } | StoredReview::Legacy(review) => review,
+        StoredReview::Versioned { .. } => return Err(expired()),
+    };
     if review.key != key {
         return Err(expired());
     }

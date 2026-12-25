@@ -780,6 +780,7 @@ mod tests {
         let browser = |signed_in_at| enrollment::Browser {
             user: "u".into(),
             email: "a@sawmills.ai".into(),
+            workspace: None,
             csrf: "t".into(),
             signed_in_at,
         };
