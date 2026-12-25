@@ -93,6 +93,8 @@ owners choose to list. Direct lending works without listing an account.
 2. The borrower selects **Request access**. The request is visible to the owner
    and requester. The borrower can withdraw it until approval. Each offer
    holds up to 64 requests, including replies that borrowers have yet to dismiss.
+   At capacity, a new request replaces the oldest withdrawn or dismissed entry.
+   If all 64 are active, a borrower must withdraw a request or dismiss a reply first.
 3. The owner selects **Lend account** next to that request, chooses an issuing
    machine and duration (initially `2h`), then selects **Review loan**. Check the
    account and exact borrower before confirming **Lend account**. The owner
@@ -871,11 +873,13 @@ claudectl-server revoke --key-file /keys/vault-key --machine MACHINE_ID
 claudectl-server audit --key-file /keys/vault-key
 ```
 
-- **Storage.** PostgreSQL for several replicas, or one sealed file for one process. Every
-  payload is sealed with AES-256-GCM under the vault key before it reaches the store; the
-  key never does. A lost vault key loses every grant.
+- **Storage.** PostgreSQL for several replicas, or one sealed file for one process.
+  The server seals grants, offer listings and audit events with AES-256-GCM before
+  storage. Request IDs, participants, timestamps and statuses are typed metadata.
+  A lost vault key loses every grant.
 - **Schema.** Only `migrate` changes the schema. The staging Argo CD app runs it as a PreSync
-  Job with the migrator role. Schema 4 records verified workspace membership.
+  Job with the migrator role. [Schema 4](account-server-runbook.md#upgrade-to-schema-4)
+  adds verified workspace membership and offer requests. It keeps `min_reader` at 3.
   `serve` refuses a schema older than it needs, or one that needs a newer server.
 - **Server upgrades and rollback.** Upgrade all replicas before issuing named
   loans. Older servers can reject entire loan lists containing `user:own:<id>`
@@ -887,8 +891,9 @@ claudectl-server audit --key-file /keys/vault-key
   up to 35 s for the new token and then answers 503 `refresh_in_progress`; machines retry.
   A provider response is kept before it is parsed, so a stop never forces a replay.
 - **Access.** A machine needs an enrolled token and an enabled company user
-  admitted by email or by verified workspace membership. Users without a recorded
-  workspace need a fresh verified sign-in or an explicit `--allow-user` entry.
+  admitted by email or by verified workspace membership. If the recorded SSO issuer
+  or hosted domain is missing or changes, users need a fresh verified sign-in or
+  an explicit `--allow-user` entry.
   Manual enrollment and shared service accounts still require explicit emails.
   A network listener needs an HTTPS origin and company SSO. With
   the Google issuer, the signed `hd` claim must match `allowed_hosted_domains` (default:

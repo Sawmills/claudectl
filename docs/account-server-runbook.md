@@ -19,10 +19,10 @@ Keep the existing storage, key, listener and public URL options.
 - `--allow-workspace-domain` admits verified SSO users in exactly one domain.
   The SSO config must restrict both `allowed_domains` and `allowed_hosted_domains`
   to that domain. Google defaults the hosted domain list to `allowed_domains`.
-  Sign-in requires a verified email and a matching signed `hd` claim. Users
-  without a recorded workspace must sign in again to establish membership.
-  Until then they need `--allow-user`, as do manual users and shared service
-  credentials.
+  Sign-in requires a verified email and a matching signed `hd` claim. The server
+  records the SSO issuer and hosted domain together. After an issuer change,
+  even for the same domain, users must sign in again. Users without current
+  verification need `--allow-user`, as do manual users and shared service credentials.
 - `--show-workspace-loans` enables members to lend to one another, publish
   offers and request accounts. **It also exposes active loan metadata** to
   signed-in members, including account aliases, participants' emails, job file
@@ -211,6 +211,23 @@ Reasons and what they mean:
 - `registry_unavailable`, `persistence_failed`, `audit_unavailable`: the database is unreachable
   or refused a write. Check the RDS instance and the `claudectl-postgres` secret.
 
+## Upgrade to schema 4
+
+Schedule a **maintenance window**. Staging uses `Recreate`, so the service is
+unavailable between stopping the old pods and the new pods becoming ready.
+Requests during that gap fail fast with connection errors.
+
+1. Block new named loans and end existing named grants before upgrading.
+2. Run the `claudectl-migrate` PreSync Job **before rolling serving replicas**.
+   Wait for it to complete. Schema 4 adds `users.workspace` and
+   `workspace_offer_requests`. The new server requires both.
+3. Roll the replicas, verify `/ready` on each, and upgrade the CLI before
+   enabling named loans.
+
+The migration from v3 keeps `min_reader` at 3. If the rollout stalls, you can
+roll back to v3 against the migrated schema. Follow the [rollback steps](#rollback)
+before reverting the image. Keep the schema in place.
+
 ## Operations
 
 The image has no shell; run the binary in a server pod, where `DATABASE_URL` is set:
@@ -221,13 +238,12 @@ kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server revoke
 kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server audit --key-file /keys/vault-key
 ```
 
-- **Account loans.** Run the PostgreSQL migration to schema 4 for
-  `users.workspace` and upgrade every server replica and the CLI before issuing
-  loans. The enrollment store holds encrypted loan and request records.
-  End existing named loans before an upgrade. Earlier grants cannot be linked or
-  used on the new server. The participants can still end them. Avoid mixed
-  versions because older replicas still honor grants from the previous version
-  and cannot interpret the new approvals.
+- **Account loans.** Follow the [schema 4 upgrade](#upgrade-to-schema-4) before
+  issuing loans. The enrollment store holds sealed loans and offer listings.
+  Request IDs, requesters, timestamps and statuses live in a separate table.
+  Earlier named grants cannot be linked or used on the new server. The
+  participants can still end them. Avoid mixed versions because older replicas
+  still honor earlier grants and cannot interpret the new approvals.
   For individual access, repeat `--allow-user EMAIL` on every replica and connect
   that login once before lending to it. Verify the exact identity with
   `claudectl-server users` if an email is ambiguous. The target is a company login,
@@ -260,7 +276,7 @@ kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server audit 
 ## Rollback
 
 - **Server version.** Before reverting the digest pin, check that the target
-  supports the database's `min_reader`. Schema 4 requires a version 4 reader.
+  supports the database's `min_reader`. Schema 4 allows version 3 readers.
   An older loan decoder can reject an entire loan collection when it encounters
   even one `user:own:<id>` approval. Keep a compatible server running while you
   prepare the downgrade.

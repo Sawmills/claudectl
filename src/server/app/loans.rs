@@ -183,13 +183,16 @@ impl Server {
         self.allowed(email) || self.loan_workspace(email).is_some()
     }
 
-    pub(in crate::server) fn workspace_member(
-        &self,
+    pub(in crate::server) fn workspace_member<'a>(
+        &'a self,
         email: &str,
-        provenance: Option<&str>,
-    ) -> Option<&Workspace> {
-        self.verified_workspace(email, provenance)
-            .filter(|w| w.show_loans)
+        provenance: Option<&'a str>,
+    ) -> Option<store::WorkspaceScope<'a>> {
+        let workspace = self.verified_workspace(email, provenance)?;
+        workspace.show_loans.then_some(store::WorkspaceScope {
+            domain: &workspace.domain,
+            provenance: provenance?,
+        })
     }
 
     fn named_login(&self, user: &User, workspace: Option<&str>) -> bool {
@@ -217,10 +220,10 @@ impl Server {
         let workspace = self
             .workspace_member(&owner.email, owner.workspace.as_deref())
             .ok_or_else(missing)?;
-        if !self.named_login(recipient, Some(&workspace.domain)) {
+        if !self.named_login(recipient, Some(workspace.domain)) {
             return Err(missing());
         }
-        Ok(Some(workspace.domain.clone()))
+        Ok(Some(workspace.domain.to_owned()))
     }
 
     async fn loan_user(&self, id: &str) -> Result<User, HttpError> {
@@ -491,13 +494,16 @@ impl Server {
         viewer: &enrollment::Browser,
     ) -> Option<Result<Vec<store::WorkspaceLoan>, HttpError>> {
         let workspace = self.workspace_member(&viewer.email, viewer.workspace.as_deref())?;
-        Some(self.visible_loans(&workspace.domain).await)
+        Some(self.visible_loans(workspace).await)
     }
 
-    async fn visible_loans(&self, domain: &str) -> Result<Vec<store::WorkspaceLoan>, HttpError> {
+    async fn visible_loans(
+        &self,
+        workspace: store::WorkspaceScope<'_>,
+    ) -> Result<Vec<store::WorkspaceLoan>, HttpError> {
         let rows = self
             .store()
-            .workspace_loan_rows(domain, now())
+            .workspace_loan_rows(workspace, now())
             .await
             .map_err(|_| self.loan_store_error())?;
         let mut sources = Vec::with_capacity(rows.len());
@@ -522,13 +528,13 @@ impl Server {
         }
         let details = self
             .store()
-            .workspace_loan_details(&sources, domain, now())
+            .workspace_loan_details(&sources, workspace, now())
             .await
             .map_err(|_| self.loan_store_error())?;
         let mut loans = Vec::with_capacity(details.len());
         for (index, loan) in details {
             let source = sources.get(index).ok_or_else(|| self.loan_store_error())?;
-            // The store rechecked both users' verified domains in the same
+            // The store rechecked both users' issuer and domain in the same
             // snapshot as the issuer and account. Explicit grants also need
             // both addresses to remain on the allow list.
             let visible = self.loan_workspace(&loan.lender).is_some()
@@ -537,7 +543,7 @@ impl Server {
                     (Some(_), Some(email)) => {
                         self.loan_workspace(email).is_some()
                             && match &source.workspace {
-                                Some(scope) => scope.eq_ignore_ascii_case(domain),
+                                Some(scope) => scope.eq_ignore_ascii_case(workspace.domain),
                                 None => self.allowed(&loan.lender) && self.allowed(email),
                             }
                     }

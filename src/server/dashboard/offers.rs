@@ -5,7 +5,8 @@ use crate::server::{
     audit,
     enrollment::Browser,
     store::{
-        EnrollmentRow, ListedOffer, OfferChange, OfferWrite, User, WORKSPACE_OFFER, request_key,
+        EnrollmentRow, ListedOffer, OfferChange, OfferRequest, OfferWrite, RequestStatus, User,
+        WORKSPACE_OFFER, WorkspaceScope,
     },
     vault,
 };
@@ -21,38 +22,41 @@ struct Offer {
     incarnation: String,
 }
 
-// Bind each sealed request to its routing columns as well as its random ID.
-#[derive(Serialize, Deserialize)]
-struct StoredRequest {
-    offer: String,
-    requester: String,
-    #[serde(flatten)]
-    request: Request,
-}
-
 struct Listing {
     offer: Offer,
     row: EnrollmentRow,
     email: String,
     alias: String,
-    requests: Vec<(StoredRequest, Vec<u8>)>,
+    requests: Vec<OfferRequest>,
 }
 
-#[derive(Serialize, Deserialize)]
 pub(super) struct Request {
     pub id: String,
-    #[serde(rename = "created_seconds")]
     pub created: i64,
     pub status: Status,
 }
 
-#[derive(Serialize, Deserialize, PartialEq)]
 pub(super) enum Status {
     Pending,
     Approved,
     // Legacy status-only replies never created a loan.
     Handled,
     Declined,
+}
+
+impl From<OfferRequest> for Request {
+    fn from(row: OfferRequest) -> Self {
+        Self {
+            id: row.id,
+            created: row.created,
+            status: match row.status {
+                RequestStatus::Pending => Status::Pending,
+                RequestStatus::Approved => Status::Approved,
+                RequestStatus::Handled => Status::Handled,
+                RequestStatus::Declined => Status::Declined,
+            },
+        }
+    }
 }
 
 /// Only the owner sees incoming requests. A member sees only their own.
@@ -98,22 +102,12 @@ fn decode(
     {
         return Ok(None);
     }
-    let mut requests = Vec::with_capacity(listing.requests.len());
-    for (key, sealed) in listing.requests {
-        let stored: StoredRequest = server
-            .unseal(&sealed)
-            .map_err(|_| server.loan_store_error())?;
-        if stored.offer != offer.id || key != request_key(&offer.id, &stored.requester) {
-            return Err(server.loan_store_error());
-        }
-        requests.push((stored, sealed));
-    }
     Ok(Some(Listing {
         offer,
         row: listing.row,
         email: listing.email,
         alias: listing.alias,
-        requests,
+        requests: listing.requests,
     }))
 }
 
@@ -124,12 +118,12 @@ pub(super) async fn cards(server: &Server, browser: &Browser) -> Result<Vec<Card
     };
     let listings = server
         .store()
-        .offers(&workspace.domain, None, &browser.user)
+        .offers(workspace, None, &browser.user)
         .await
         .map_err(|_| server.loan_store_error())?;
     let mut offers = Vec::new();
     for listing in listings {
-        if let Some(listing) = decode(server, &workspace.domain, listing)? {
+        if let Some(listing) = decode(server, workspace.domain, listing)? {
             offers.push(listing);
         }
     }
@@ -138,15 +132,15 @@ pub(super) async fn cards(server: &Server, browser: &Browser) -> Result<Vec<Card
         .iter()
         .filter(|l| l.offer.owner == browser.user)
         .flat_map(|l| &l.requests)
-        .filter(|(r, _)| r.request.status == Status::Pending)
-        .map(|(r, _)| r.requester.as_str())
+        .filter(|r| r.status == RequestStatus::Pending)
+        .map(|r| r.requester.as_str())
         .collect();
     let emails = if ids.is_empty() {
         BTreeMap::new()
     } else {
         server
             .store()
-            .enabled_emails(&ids, &workspace.domain)
+            .enabled_emails(&ids, workspace)
             .await
             .map_err(|_| server.loan_store_error())?
     };
@@ -156,10 +150,10 @@ pub(super) async fn cards(server: &Server, browser: &Browser) -> Result<Vec<Card
             let mut pending: Vec<_> = listing
                 .requests
                 .into_iter()
-                .filter(|(r, _)| r.request.status == Status::Pending)
-                .filter_map(|(r, _)| {
+                .filter(|r| r.status == RequestStatus::Pending)
+                .filter_map(|r| {
                     let email = emails.get(&r.requester)?;
-                    Some((email.clone(), r.request))
+                    Some((email.clone(), Request::from(r)))
                 })
                 .collect();
             pending.sort_by_key(|(_, r)| r.created);
@@ -169,8 +163,8 @@ pub(super) async fn cards(server: &Server, browser: &Browser) -> Result<Vec<Card
                 listing
                     .requests
                     .into_iter()
-                    .find(|(r, _)| r.requester == browser.user)
-                    .map(|(r, _)| r.request),
+                    .find(|r| r.requester == browser.user)
+                    .map(Request::from),
             )
         };
         cards.push(Card {
@@ -227,7 +221,7 @@ pub(super) async fn control(server: &Server, browser: &Browser, account: &str) -
         if offer.account == account
             && offer.incarnation == incarnation
             && offer.owner == browser.user
-            && offer.domain.eq_ignore_ascii_case(&workspace.domain)
+            && offer.domain.eq_ignore_ascii_case(workspace.domain)
             && row.lookup.as_ref() == Some(&offer.id)
         {
             return Some(Control::Close(offer.id));
@@ -291,15 +285,14 @@ async fn apply(
             let old: Offer = server
                 .unseal(&row.sealed)
                 .map_err(|_| server.loan_store_error())?;
-            if old.incarnation == incarnation && old.domain.eq_ignore_ascii_case(&workspace.domain)
-            {
+            if old.incarnation == incarnation && old.domain.eq_ignore_ascii_case(workspace.domain) {
                 return Err(changed(server));
             }
         }
         (
             Offer {
                 id: vault::secret()[..24].into(),
-                domain: workspace.domain.clone(),
+                domain: workspace.domain.to_owned(),
                 owner: browser.user.clone(),
                 account: input.target.clone(),
                 incarnation,
@@ -309,7 +302,7 @@ async fn apply(
             Vec::new(),
         )
     } else {
-        let listing = listing(server, browser, &workspace.domain, &input.target).await?;
+        let listing = listing(server, browser, workspace, &input.target).await?;
         (
             listing.offer,
             Some(listing.row),
@@ -333,45 +326,50 @@ async fn apply(
         ),
         Action::Request if !owner => {
             target = vault::secret()[..24].into();
-            let stored = StoredRequest {
+            let row = OfferRequest {
                 offer: offer.id.clone(),
                 requester: browser.user.clone(),
-                request: Request {
-                    id: target.clone(),
-                    created: chrono::Utc::now().timestamp(),
-                    status: Status::Pending,
-                },
+                id: target.clone(),
+                created: chrono::Utc::now().timestamp(),
+                status: RequestStatus::Pending,
+                consumed: false,
             };
             (
                 "access_requested",
-                offer.write_request(server, stored, None)?,
+                OfferWrite::Request {
+                    expected: None,
+                    row,
+                },
             )
         }
         Action::Withdraw if !owner => {
             target = input.request.ok_or_else(|| missing(server))?;
-            let (_, sealed) = requests
+            let mut row = requests
                 .into_iter()
-                .find(|(r, _)| r.requester == browser.user && r.request.id == target)
+                .find(|r| r.requester == browser.user && r.id == target)
                 .ok_or_else(|| missing(server))?;
+            row.consumed = true;
             (
                 "request_removed",
                 OfferWrite::Request {
-                    requester: browser.user.clone(),
-                    expected: Some(sealed),
-                    row: offer.row(Vec::new(), true),
+                    expected: Some(row.status),
+                    row,
                 },
             )
         }
         Action::Decline if owner => {
             target = input.request.ok_or_else(|| missing(server))?;
-            let (mut stored, sealed) = requests
+            let mut row = requests
                 .into_iter()
-                .find(|(r, _)| r.request.id == target && r.request.status == Status::Pending)
+                .find(|r| r.id == target && r.status == RequestStatus::Pending)
                 .ok_or_else(|| missing(server))?;
-            stored.request.status = Status::Declined;
+            row.status = RequestStatus::Declined;
             (
                 "request_declined",
-                offer.write_request(server, stored, Some(sealed))?,
+                OfferWrite::Request {
+                    expected: Some(RequestStatus::Pending),
+                    row,
+                },
             )
         }
         _ => return Err(missing(server)),
@@ -387,7 +385,7 @@ async fn apply(
             email: &email,
             member: &browser.user,
             member_email: &browser.email,
-            domain: &offer.domain,
+            workspace,
             prior: prior.as_ref(),
             write: &update.write,
             audit: &update.audit,
@@ -411,19 +409,19 @@ async fn apply(
 async fn listing(
     server: &Server,
     browser: &Browser,
-    domain: &str,
+    workspace: WorkspaceScope<'_>,
     id: &str,
 ) -> Result<Listing, HttpError> {
     let mut listings = server
         .store()
-        .offers(domain, Some(id), &browser.user)
+        .offers(workspace, Some(id), &browser.user)
         .await
         .map_err(|_| server.loan_store_error())?;
     if listings.len() != 1 {
         return Err(missing(server));
     }
     let listing = listings.pop().expect("one listing");
-    decode(server, domain, listing)?.ok_or_else(|| missing(server))
+    decode(server, workspace.domain, listing)?.ok_or_else(|| missing(server))
 }
 
 impl Offer {
@@ -435,22 +433,6 @@ impl Offer {
             consumed,
         }
     }
-
-    fn write_request(
-        &self,
-        server: &Server,
-        stored: StoredRequest,
-        expected: Option<Vec<u8>>,
-    ) -> Result<OfferWrite, HttpError> {
-        let sealed = server
-            .seal(&stored)
-            .map_err(|_| server.loan_store_error())?;
-        Ok(OfferWrite::Request {
-            requester: stored.requester,
-            expected,
-            row: self.row(sealed, false),
-        })
-    }
 }
 
 /// The confirmation form cannot choose a different destination or source.
@@ -460,31 +442,35 @@ pub(super) struct RequestRef {
     pub request: String,
 }
 
-pub(super) struct Pending {
+pub(super) struct Pending<'a> {
+    workspace: WorkspaceScope<'a>,
     offer: Offer,
     prior: EnrollmentRow,
-    stored: StoredRequest,
-    expected: Vec<u8>,
+    request: OfferRequest,
     pub alias: String,
     pub recipient: User,
 }
 
 impl RequestRef {
-    pub async fn pending(&self, server: &Server, browser: &Browser) -> Result<Pending, HttpError> {
+    pub async fn pending<'a>(
+        &self,
+        server: &'a Server,
+        browser: &'a Browser,
+    ) -> Result<Pending<'a>, HttpError> {
         let workspace = server
             .workspace_member(&browser.email, browser.workspace.as_deref())
             .ok_or_else(|| missing(server))?;
-        let listing = listing(server, browser, &workspace.domain, &self.offer).await?;
+        let listing = listing(server, browser, workspace, &self.offer).await?;
         if listing.offer.owner != browser.user {
             return Err(missing(server));
         }
-        let (stored, expected) = listing
+        let request = listing
             .requests
             .into_iter()
-            .find(|(r, _)| r.request.id == self.request && r.request.status == Status::Pending)
+            .find(|r| r.id == self.request && r.status == RequestStatus::Pending)
             .ok_or_else(|| changed(server))?;
         let recipient = server
-            .loan_recipient(&stored.requester, &browser.user)
+            .loan_recipient(&request.requester, &browser.user)
             .await?;
         server
             .workspace_member(&recipient.email, recipient.workspace.as_deref())
@@ -492,25 +478,30 @@ impl RequestRef {
         Ok(Pending {
             offer: listing.offer,
             prior: listing.row,
-            stored,
-            expected,
+            workspace,
+            request,
             alias: listing.alias,
             recipient,
         })
     }
 }
 
-impl Pending {
+impl<'a> Pending<'a> {
     pub fn selection(&self) -> String {
         loans::selection_id(&self.offer.account, &self.offer.incarnation)
     }
 
-    pub fn approve(mut self, server: &Server, browser: &Browser) -> Result<Approval, HttpError> {
-        self.stored.request.status = Status::Approved;
-        let target = self.stored.request.id.clone();
-        let write = self
-            .offer
-            .write_request(server, self.stored, Some(self.expected))?;
+    pub fn approve(
+        mut self,
+        server: &Server,
+        browser: &Browser,
+    ) -> Result<Approval<'a>, HttpError> {
+        self.request.status = RequestStatus::Approved;
+        let target = self.request.id.clone();
+        let write = OfferWrite::Request {
+            expected: Some(RequestStatus::Pending),
+            row: self.request,
+        };
         let update = update(
             server,
             browser,
@@ -520,6 +511,7 @@ impl Pending {
             write,
         )?;
         Ok(Approval {
+            workspace: self.workspace,
             offer: self.offer,
             prior: self.prior,
             recipient: self.recipient,
@@ -528,14 +520,15 @@ impl Pending {
     }
 }
 
-pub(super) struct Approval {
+pub(super) struct Approval<'a> {
+    workspace: WorkspaceScope<'a>,
     offer: Offer,
     prior: EnrollmentRow,
     recipient: User,
     pub update: Update,
 }
 
-impl Approval {
+impl Approval<'_> {
     pub fn change<'a>(&'a self, browser: &'a Browser) -> OfferChange<'a> {
         OfferChange {
             account: &self.offer.account,
@@ -544,7 +537,7 @@ impl Approval {
             email: &browser.email,
             member: &self.recipient.id,
             member_email: &self.recipient.email,
-            domain: &self.offer.domain,
+            workspace: self.workspace,
             prior: Some(&self.prior),
             write: &self.update.write,
             audit: &self.update.audit,

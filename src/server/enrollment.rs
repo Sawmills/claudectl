@@ -210,6 +210,10 @@ pub struct Sso {
     client_secret: String,
 }
 impl Sso {
+    pub(super) fn provenance(&self, domain: &str) -> String {
+        format!("{}|{}", self.config.issuer, domain.to_ascii_lowercase())
+    }
+
     pub(super) fn workspace(&self, email: &str) -> Option<&app::Workspace> {
         let domain = email_domain(email)?;
         self.workspace
@@ -959,7 +963,7 @@ async fn identify(
             .hd
             .as_deref()
             .filter(|hd| sso.config.validate_workspace(hd).is_ok())
-            .map(str::to_ascii_lowercase);
+            .map(|hd| sso.provenance(hd));
         if !server.allowed_identity(email, workspace.as_deref()) {
             return Ok(Err((
                 server.error(StatusCode::FORBIDDEN, "user_not_allowed"),

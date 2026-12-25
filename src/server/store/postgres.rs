@@ -6,12 +6,14 @@ use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
 use std::time::Duration;
 use tokio_postgres::{Row, error::SqlState};
 
-/// Schema this binary writes, and the oldest schema it can read.
+/// Schema this binary writes and requires before serving.
 /// 2: `machines.last_seen_at` (SAW-12696).
 /// 3: scoped, idempotent account-reset audit markers.
-/// 4: verified hosted domain for workspace admission.
+/// 4: issuer-bound workspace membership and typed offer requests.
 pub const SCHEMA_VERSION: i32 = 4;
-const REQUIRED_SCHEMA: i32 = 4;
+// The workspace column and request table are additive. Keep v3 readers ready
+// through rollout and rollback. Raise min_reader only after all replicas upgrade.
+const REQUIRED_SCHEMA: i32 = 3;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_info (
@@ -127,6 +129,15 @@ CREATE TABLE IF NOT EXISTS enrollment (
     PRIMARY KEY (kind, key)
 );
 CREATE INDEX IF NOT EXISTS enrollment_lookup ON enrollment (kind, lookup);
+CREATE TABLE IF NOT EXISTS workspace_offer_requests (
+    offer_id TEXT NOT NULL,
+    requester TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    created BIGINT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'handled', 'declined')),
+    consumed_at BIGINT,
+    PRIMARY KEY (offer_id, requester)
+);
 "#;
 
 pub struct PostgresStore {
@@ -180,6 +191,34 @@ fn state_name(state: PendingState) -> &'static str {
         PendingState::Committed => "committed",
     }
 }
+impl RequestStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Handled => "handled",
+            Self::Declined => "declined",
+        }
+    }
+}
+
+fn offer_request(r: Row) -> Result<OfferRequest> {
+    Ok(OfferRequest {
+        offer: r.get("offer_id"),
+        requester: r.get("requester"),
+        id: r.get("request_id"),
+        created: r.get("created"),
+        status: match r.get::<_, &str>("status") {
+            "pending" => RequestStatus::Pending,
+            "approved" => RequestStatus::Approved,
+            "handled" => RequestStatus::Handled,
+            "declined" => RequestStatus::Declined,
+            _ => bail!("invalid offer request status"),
+        },
+        consumed: false,
+    })
+}
+
 fn flow(r: &Row) -> FlowRow {
     FlowRow {
         user: r.get("user_id"),
@@ -283,8 +322,8 @@ impl PostgresStore {
             .context("schema is not installed; run claudectl-server migrate")?
             .context("schema is not installed; run claudectl-server migrate")?;
         let (version, min_reader): (i32, i32) = (row.get(0), row.get(1));
-        if version < REQUIRED_SCHEMA {
-            bail!("schema version {version} is older than {REQUIRED_SCHEMA}; run migrate");
+        if version < SCHEMA_VERSION {
+            bail!("schema version {version} is older than {SCHEMA_VERSION}; run migrate");
         }
         if min_reader > SCHEMA_VERSION {
             bail!("schema needs a server of version {min_reader} or newer");
@@ -942,14 +981,14 @@ impl PostgresStore {
     pub(super) async fn enabled_emails(
         &self,
         ids: &[&str],
-        domain: &str,
+        workspace: WorkspaceScope<'_>,
     ) -> Result<std::collections::BTreeMap<String, String>> {
         let client = self.pool.get().await?;
         Ok(client
             .query(
                 "SELECT id, email FROM users WHERE id = ANY($1) AND enabled
-                 AND lower(workspace) = lower($2) AND lower(split_part(email, '@', 2)) = lower($2)",
-                &[&ids, &domain],
+                 AND workspace = $3 AND lower(split_part(email, '@', 2)) = lower($2)",
+                &[&ids, &workspace.domain, &workspace.provenance],
             )
             .await?
             .into_iter()
@@ -1297,7 +1336,7 @@ impl PostgresStore {
     }
     pub(super) async fn workspace_loan_rows(
         &self,
-        domain: &str,
+        workspace: WorkspaceScope<'_>,
         now: i64,
     ) -> Result<Vec<(String, EnrollmentRow)>> {
         let client = self.pool.get().await?;
@@ -1306,8 +1345,13 @@ impl PostgresStore {
                 "SELECT e.key, e.lookup, e.sealed, e.expires_at FROM enrollment e
              JOIN users u ON u.id = e.lookup AND u.enabled
              WHERE e.kind = $1 AND e.consumed_at IS NULL AND e.expires_at > $2
-               AND lower(split_part(u.email, '@', 2)) = lower($3) AND lower(u.workspace) = lower($3)",
-                &[&PERSONAL_LOAN, &now, &domain],
+               AND lower(split_part(u.email, '@', 2)) = lower($3) AND u.workspace = $4",
+                &[
+                    &PERSONAL_LOAN,
+                    &now,
+                    &workspace.domain,
+                    &workspace.provenance,
+                ],
             )
             .await?
             .into_iter()
@@ -1330,7 +1374,7 @@ impl PostgresStore {
     pub(super) async fn workspace_loan_details(
         &self,
         sources: &[LoanSource],
-        domain: &str,
+        workspace: WorkspaceScope<'_>,
         now: i64,
     ) -> Result<Vec<(usize, WorkspaceLoan)>> {
         let client = self.pool.get().await?;
@@ -1353,9 +1397,9 @@ impl PostgresStore {
              JOIN accounts a ON a.account_id = s.account_id AND a.incarnation = s.incarnation
                AND a.user_id = s.owner_id AND NOT a.deleted
              WHERE e.consumed_at IS NULL AND e.expires_at > $9
-               AND lower(lender.workspace) = lower($10)
-               AND (s.borrower_id IS NULL OR (borrower.enabled AND lower(borrower.workspace) = lower($10)))",
-            &[&keys, &owners, &borrowers, &accounts, &incarnations, &machines, &hashes, &PERSONAL_LOAN, &now, &domain],
+               AND lender.workspace = $10
+               AND (s.borrower_id IS NULL OR (borrower.enabled AND borrower.workspace = $10))",
+            &[&keys, &owners, &borrowers, &accounts, &incarnations, &machines, &hashes, &PERSONAL_LOAN, &now, &workspace.provenance],
         ).await?.into_iter().map(|r| {
             let expiry: i64 = r.get(3);
             ((r.get::<_, i64>(4) - 1) as usize, WorkspaceLoan { alias: r.get(0), lender: r.get(1), borrower: r.get(2),
@@ -1365,7 +1409,7 @@ impl PostgresStore {
 
     pub(super) async fn offers(
         &self,
-        domain: &str,
+        workspace: WorkspaceScope<'_>,
         offer: Option<&str>,
     ) -> Result<Vec<ListedOffer>> {
         let client = self.pool.get().await?;
@@ -1374,8 +1418,8 @@ impl PostgresStore {
              FROM enrollment e JOIN accounts a ON e.key = a.account_id AND NOT a.deleted
              JOIN users u ON u.id = a.user_id AND u.enabled
              WHERE e.kind = $1 AND e.consumed_at IS NULL AND lower(split_part(u.email, '@', 2)) = lower($2)
-               AND lower(u.workspace) = lower($2) AND ($3::text IS NULL OR e.lookup = $3)",
-            &[&WORKSPACE_OFFER, &domain, &offer],
+               AND u.workspace = $4 AND ($3::text IS NULL OR e.lookup = $3)",
+            &[&WORKSPACE_OFFER, &workspace.domain, &offer, &workspace.provenance],
         ).await?.into_iter().map(|r| ListedOffer {
             account: r.get(0), incarnation: r.get(1), alias: r.get(2), owner: r.get(3), email: r.get(4),
             row: EnrollmentRow { lookup: r.get(5), sealed: r.get(6), expires_at: i64::MAX, consumed: false },
@@ -1386,19 +1430,49 @@ impl PostgresStore {
     pub(super) async fn offer_requests(
         &self,
         inboxes: &[&str],
-        keys: &[String],
-    ) -> Result<Vec<(String, String, Vec<u8>)>> {
+        others: &[&str],
+        viewer: &str,
+    ) -> Result<Vec<OfferRequest>> {
         let client = self.pool.get().await?;
-        Ok(client
+        client
             .query(
-                "SELECT lookup, key, sealed FROM enrollment
-                 WHERE kind = $1 AND consumed_at IS NULL AND (lookup = ANY($2) OR key = ANY($3))",
-                &[&OFFER_REQUEST, &inboxes, &keys],
+                "SELECT offer_id, requester, request_id, created, status FROM workspace_offer_requests
+                 WHERE consumed_at IS NULL AND
+                   (offer_id = ANY($1) OR (offer_id = ANY($2) AND requester = $3))",
+                &[&inboxes, &others, &viewer],
             )
             .await?
             .into_iter()
-            .map(|r| (r.get(0), r.get(1), r.get(2)))
-            .collect())
+            .map(offer_request)
+            .collect()
+    }
+
+    async fn insert_request(
+        tx: &tokio_postgres::Transaction<'_>,
+        row: &OfferRequest,
+    ) -> Result<u64> {
+        let rows = tx
+            .query(
+                "SELECT requester, created, consumed_at IS NOT NULL FROM workspace_offer_requests
+             WHERE offer_id = $1",
+                &[&row.offer],
+            )
+            .await?;
+        let slots = rows.iter().map(|r| (r.get(0), r.get(1), r.get(2)));
+        Ok(match request_slot(&row.requester, slots) {
+            None => 0,
+            Some(RequestSlot::Insert) => tx.execute(
+                "INSERT INTO workspace_offer_requests (offer_id, requester, request_id, created, status)
+                 VALUES ($1, $2, $3, $4, 'pending') ON CONFLICT DO NOTHING",
+                &[&row.offer, &row.requester, &row.id, &row.created],
+            ).await?,
+            Some(RequestSlot::Replace(old)) => tx.execute(
+                "UPDATE workspace_offer_requests SET requester = $2, request_id = $3, created = $4,
+                    status = 'pending', consumed_at = NULL
+                 WHERE offer_id = $1 AND requester = $5 AND consumed_at IS NOT NULL",
+                &[&row.offer, &row.requester, &row.id, &row.created, &old],
+            ).await?,
+        })
     }
 
     pub(super) async fn change_offer(&self, c: OfferChange<'_>) -> Result<bool> {
@@ -1419,7 +1493,7 @@ impl PostgresStore {
              JOIN users u ON u.id = a.user_id AND u.enabled AND lower(u.email) = lower($4)
              JOIN users participant ON participant.id = $5 AND participant.enabled AND lower(participant.email) = lower($6)
              WHERE a.account_id = $1 AND a.incarnation = $2 AND a.user_id = $3 AND NOT a.deleted
-               AND lower(u.workspace) = lower($7) AND lower(participant.workspace) = lower($7)
+               AND u.workspace = $7 AND participant.workspace = $7
              FOR SHARE OF a, u, participant",
                 &[
                     &c.account,
@@ -1428,7 +1502,7 @@ impl PostgresStore {
                     &c.email,
                     &c.member,
                     &c.member_email,
-                    &c.domain,
+                    &c.workspace.provenance,
                 ],
             )
             .await?
@@ -1436,7 +1510,7 @@ impl PostgresStore {
         {
             return Ok(false);
         }
-        // Serialize all changes on the listing. The count below gets a fresh
+        // Serialize all changes on the listing. The slot read gets a fresh
         // READ COMMITTED snapshot after any competing request commits.
         if let Some(prior) = c.prior
             && tx
@@ -1474,10 +1548,10 @@ impl PostgresStore {
             OfferWrite::Listing(row) => {
                 if let Some(prior) = c.prior.filter(|r| !r.consumed) {
                     tx.execute(
-                        "UPDATE enrollment SET sealed = ''::bytea,
-                           consumed_at = (extract(epoch FROM now()) * 1000)::bigint
-                         WHERE kind = $1 AND lookup = $2 AND consumed_at IS NULL",
-                        &[&OFFER_REQUEST, &prior.lookup],
+                        "UPDATE workspace_offer_requests
+                         SET consumed_at = (extract(epoch FROM now()) * 1000)::bigint
+                         WHERE offer_id = $1 AND consumed_at IS NULL",
+                        &[&prior.lookup],
                     )
                     .await?;
                 }
@@ -1488,38 +1562,23 @@ impl PostgresStore {
                     &[&WORKSPACE_OFFER, &c.account, &row.lookup, &row.sealed, &row.consumed],
                 ).await?
             }
-            OfferWrite::Request {
-                requester,
-                expected,
-                row,
-            } => {
-                let Some(id) = row.lookup.as_deref() else {
-                    return Ok(false);
-                };
+            OfferWrite::Request { expected, row } => {
                 if !c
                     .prior
-                    .is_some_and(|p| !p.consumed && p.lookup == row.lookup)
+                    .is_some_and(|p| !p.consumed && p.lookup.as_ref() == Some(&row.offer))
                 {
                     return Ok(false);
                 }
-                let key = request_key(id, requester);
-                if let Some(old) = expected {
+                if let Some(status) = expected {
                     tx.execute(
-                        "UPDATE enrollment SET sealed = $4,
-                           consumed_at = CASE WHEN $5 THEN (extract(epoch FROM now()) * 1000)::bigint END
-                         WHERE kind = $1 AND key = $2 AND lookup = $3 AND sealed = $6 AND consumed_at IS NULL",
-                        &[&OFFER_REQUEST, &key, &id, &row.sealed, &row.consumed, old],
+                        "UPDATE workspace_offer_requests SET status = $5,
+                           consumed_at = CASE WHEN $6 THEN (extract(epoch FROM now()) * 1000)::bigint END
+                         WHERE offer_id = $1 AND requester = $2 AND request_id = $3
+                           AND status = $4 AND consumed_at IS NULL",
+                        &[&row.offer, &row.requester, &row.id, &status.as_str(), &row.status.as_str(), &row.consumed],
                     ).await?
                 } else {
-                    tx.execute(
-                        "INSERT INTO enrollment (kind, key, lookup, sealed, expires_at)
-                         SELECT $1, $2, $3, $4, $5 WHERE
-                           (SELECT count(*) FROM enrollment WHERE kind = $1 AND lookup = $3
-                            AND consumed_at IS NULL) < $6::bigint
-                         ON CONFLICT (kind, key) DO UPDATE SET sealed = EXCLUDED.sealed, consumed_at = NULL
-                           WHERE enrollment.consumed_at IS NOT NULL AND enrollment.lookup = EXCLUDED.lookup",
-                        &[&OFFER_REQUEST, &key, &id, &row.sealed, &row.expires_at, &(MAX_OFFER_REQUESTS as i64)],
-                    ).await?
+                    Self::insert_request(tx, row).await?
                 }
             }
         };

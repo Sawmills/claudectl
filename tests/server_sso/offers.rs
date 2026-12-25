@@ -433,20 +433,48 @@ impl Requested {
     }
 }
 
+// Inspect durable rows, including the consumed markers hidden from both dashboards.
+async fn request_rows(r: &Requested, database: Option<&str>) -> Value {
+    if let Some(url) = database {
+        let (sql, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let row = sql
+            .query_one(
+                "SELECT json_object_agg(requester, json_build_object(
+               'id', request_id, 'created', created, 'status', status,
+               'consumed', consumed_at IS NOT NULL))::text
+             FROM workspace_offer_requests WHERE offer_id = $1",
+                &[&r.offer],
+            )
+            .await
+            .unwrap();
+        serde_json::from_str(row.get(0)).unwrap()
+    } else {
+        let root = r.f._root.path();
+        let tables: Value =
+            claudectl::server::vault::unseal(&root.join("state/state.enc"), &root.join("key"))
+                .unwrap();
+        tables["offer_requests"][&r.offer].clone()
+    }
+}
+
 #[tokio::test]
-async fn workspace_offer_caps_active_rows_and_erases_them_on_withdrawal_and_close() {
-    const KIND: &str = "workspace_offer_request";
-    let r = Requested::new().await;
+async fn workspace_offer_bounds_active_and_withdrawn_rows_and_consumes_all_on_close() {
+    let database = testing::fresh_database().await.unwrap();
+    let r = Requested::with_database(database.clone()).await;
     let f = &r.f;
-    let store = f.server.store();
+    let rows = || request_rows(&r, database.as_deref());
     let account = f.account_id(&f.user_id(OWNER), "alpha").await.unwrap();
-    let listing = || store.enrollment("workspace_offer", &account, 0);
+    let listing = || f.server.store().enrollment("workspace_offer", &account, 0);
     let first = listing().await.unwrap().unwrap();
-    let member_key = format!("{}:{}", r.offer, f.user_id(MEMBER));
-    let request = || store.enrollment(KIND, &member_key, 0);
-    let initial = request().await.unwrap().unwrap();
-    assert_eq!(initial.lookup.as_ref(), Some(&r.offer));
-    assert!(!initial.consumed && !initial.sealed.is_empty());
+    let member = f.user_id(MEMBER);
+    let initial = rows().await;
+    assert_eq!(initial[&member]["id"], r.request);
+    assert_eq!(initial[&member]["status"], "pending");
+    assert!(initial[&member]["created"].as_i64().unwrap() > 0);
+    assert_eq!(initial[&member]["consumed"], false);
 
     // One request already exists. Race two distinct subjects for slot 64.
     for i in 1..63 {
@@ -470,23 +498,32 @@ async fn workspace_offer_caps_active_rows_and_erases_them_on_withdrawal_and_clos
             .await,
         303
     );
-    let withdrawn = request().await.unwrap().unwrap();
-    assert!(withdrawn.consumed && withdrawn.sealed.is_empty());
-    assert_eq!(r.member.change(f, "request", &r.offer, None).await, 303);
-    assert_eq!(r.owner.change(f, "close", &r.offer, None).await, 303);
-    for row in [
-        listing().await.unwrap().unwrap(),
-        request().await.unwrap().unwrap(),
-    ] {
-        assert!(row.consumed && row.sealed.is_empty());
-        assert_eq!(row.lookup.as_ref(), Some(&r.offer));
-    }
+    assert_eq!(rows().await[&member]["consumed"], true);
+    let waiting = if one == 409 { &a } else { &b };
+    assert_eq!(waiting.change(f, "request", &r.offer, None).await, 303);
+    let full = rows().await;
+    assert_eq!(full.as_object().unwrap().len(), 64);
+    assert!(full.get(&member).is_none());
     assert!(
-        store
-            .find_enrollment(KIND, &r.offer, 0)
-            .await
+        full.as_object()
             .unwrap()
-            .is_none()
+            .values()
+            .all(|r| r["consumed"] == false)
+    );
+    assert_eq!(r.member.change(f, "request", &r.offer, None).await, 409);
+
+    assert_eq!(r.owner.change(f, "close", &r.offer, None).await, 303);
+    let closed = listing().await.unwrap().unwrap();
+    assert!(closed.consumed && closed.sealed.is_empty());
+    assert_eq!(closed.lookup.as_ref(), Some(&r.offer));
+    let retired = rows().await;
+    assert_eq!(retired.as_object().unwrap().len(), 64);
+    assert!(
+        retired
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|r| r["consumed"] == true)
     );
 }
 
@@ -660,7 +697,11 @@ async fn workspace_renamed_requester_gets_a_current_label_and_needs_a_new_review
     let user = r.f.user_id(MEMBER);
     r.f.server
         .store()
-        .record_user(&user, "renamed@sawmills.ai", Some("sawmills.ai"))
+        .record_user(
+            &user,
+            "renamed@sawmills.ai",
+            Some(&format!("{}|sawmills.ai", r.f.issuer.origin)),
+        )
         .await
         .unwrap();
 

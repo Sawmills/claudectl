@@ -104,7 +104,8 @@ async fn workspace_access_requires_provenance_even_for_a_matching_sso_subject() 
     assert_eq!(me().await.unwrap().status(), 403);
     let session = f.session(MEMBER).await;
     let user = store.user(&id).await.unwrap().unwrap();
-    assert_eq!(user.workspace.as_deref(), Some("sawmills.ai"));
+    let current = format!("{}|sawmills.ai", f.issuer.origin);
+    assert_eq!(user.workspace.as_ref(), Some(&current));
     assert_eq!(me().await.unwrap().status(), 200);
     let page = f
         .get("/accounts", Some(&session))
@@ -113,10 +114,23 @@ async fn workspace_access_requires_provenance_even_for_a_matching_sso_subject() 
         .await
         .unwrap();
     assert!(page.contains("Workspace loans"));
-    store
-        .record_user(&id, MEMBER, Some("other.ai"))
-        .await
-        .unwrap();
-    assert_eq!(f.get("/accounts", Some(&session)).await.status(), 403);
-    assert_eq!(me().await.unwrap().status(), 403);
+    // Neither a bare legacy domain nor another issuer's verification admits
+    // this machine or an existing browser session under the current issuer.
+    let other_domain = format!("{}|other.ai", f.issuer.origin);
+    for old in [
+        "sawmills.ai",
+        "https://old.example|sawmills.ai",
+        &other_domain,
+    ] {
+        store.record_user(&id, MEMBER, Some(old)).await.unwrap();
+        assert_eq!(f.get("/accounts", Some(&session)).await.status(), 403);
+        assert_eq!(me().await.unwrap().status(), 403);
+    }
+    let fresh = f.session(MEMBER).await;
+    assert_eq!(
+        store.user(&id).await.unwrap().unwrap().workspace,
+        Some(current)
+    );
+    assert_eq!(f.get("/accounts", Some(&fresh)).await.status(), 200);
+    assert_eq!(me().await.unwrap().status(), 200);
 }

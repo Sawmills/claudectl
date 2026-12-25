@@ -317,11 +317,10 @@ impl Server {
     }
 
     fn verified_workspace(&self, email: &str, workspace: Option<&str>) -> Option<&Workspace> {
-        let domain = workspace?;
-        self.sso
-            .as_ref()?
-            .workspace(email)
-            .filter(|w| w.domain.eq_ignore_ascii_case(domain))
+        let saved = workspace?;
+        let sso = self.sso.as_ref()?;
+        sso.workspace(email)
+            .filter(|w| saved == sso.provenance(&w.domain))
     }
 
     pub(super) fn loan_workspace(&self, email: &str) -> Option<&Workspace> {

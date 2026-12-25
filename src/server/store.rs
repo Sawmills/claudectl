@@ -1,6 +1,6 @@
 //! Server state. Every multi-row change is one atomic step: one sealed file write for the
 //! file store, one short transaction for PostgreSQL. No step spans a provider call.
-//! Payloads arrive sealed by the caller; the store sees only routing columns.
+//! Secret payloads arrive sealed. Offer request IDs and lifecycle fields are typed.
 //!
 //! Private reads are scoped by company user. An opt-in workspace directory reads
 //! active loan rows and display metadata only, never account grants. Deletes keep
@@ -171,7 +171,7 @@ pub struct User {
     pub id: String,
     pub email: String,
     pub enabled: bool,
-    /// Verified hosted domain. Manual and legacy records carry no evidence.
+    /// Verified SSO issuer and hosted domain, stored as `issuer|domain`.
     #[serde(default)]
     pub workspace: Option<String>,
 }
@@ -200,11 +200,63 @@ pub const SEEN_EVERY_MS: i64 = 300_000;
 pub(super) const PERSONAL_LOAN: &str = "personal_loan";
 pub(super) const LOAN_REVIEW: &str = "dashboard_loan_review";
 pub(super) const WORKSPACE_OFFER: &str = "workspace_offer";
-const OFFER_REQUEST: &str = "workspace_offer_request";
+
+#[derive(Clone, Copy)]
+pub(super) struct WorkspaceScope<'a> {
+    pub domain: &'a str,
+    pub provenance: &'a str,
+}
+
 const MAX_OFFER_REQUESTS: usize = 64;
 
-pub(super) fn request_key(offer: &str, requester: &str) -> String {
-    format!("{offer}:{requester}")
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum RequestStatus {
+    Pending,
+    Approved,
+    Handled,
+    Declined,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct OfferRequest {
+    pub offer: String,
+    pub requester: String,
+    pub id: String,
+    pub created: i64,
+    pub status: RequestStatus,
+    pub consumed: bool,
+}
+
+enum RequestSlot<'a> {
+    Insert,
+    Replace(&'a str),
+}
+
+/// Only a new requester can grow the inbox. At capacity, prune the oldest
+/// consumed row by reusing its slot, without requiring DELETE privileges.
+/// Both stores hold the listing lock while selecting and writing the slot.
+fn request_slot<'a>(
+    requester: &str,
+    rows: impl Iterator<Item = (&'a str, i64, bool)>,
+) -> Option<RequestSlot<'a>> {
+    let mut total = 0;
+    let mut oldest = None;
+    for (user, created, consumed) in rows {
+        if user == requester {
+            return consumed.then_some(RequestSlot::Replace(user));
+        }
+        total += 1;
+        if consumed && oldest.is_none_or(|previous| (created, user) < previous) {
+            oldest = Some((created, user));
+        }
+    }
+    if total < MAX_OFFER_REQUESTS {
+        Some(RequestSlot::Insert)
+    } else {
+        // All 64 active means no slot can be reclaimed.
+        oldest.map(|(_, user)| RequestSlot::Replace(user))
+    }
 }
 
 /// A listing is independent from any loan or provider credential. The sealed
@@ -217,16 +269,15 @@ pub(super) struct ListedOffer {
     pub email: String,
     pub row: EnrollmentRow,
     /// Only the owner's inbox or the viewing member's own row.
-    pub requests: Vec<(String, Vec<u8>)>,
+    pub requests: Vec<OfferRequest>,
 }
 
 pub(super) enum OfferWrite {
     Listing(EnrollmentRow),
     Request {
-        requester: String,
-        /// None inserts a new request or replaces a withdrawn marker.
-        expected: Option<Vec<u8>>,
-        row: EnrollmentRow,
+        /// None creates a request. Transitions match both request ID and prior status.
+        expected: Option<RequestStatus>,
+        row: OfferRequest,
     },
 }
 
@@ -240,7 +291,7 @@ pub(super) struct OfferChange<'a> {
     /// The requester on approval, otherwise the person submitting the change.
     pub member: &'a str,
     pub member_email: &'a str,
-    pub domain: &'a str,
+    pub workspace: WorkspaceScope<'a>,
     /// Include the lookup in the guard: successive closed listings both have empty payloads.
     pub prior: Option<&'a EnrollmentRow>,
     pub write: &'a OfferWrite,
@@ -456,9 +507,9 @@ impl Store {
     pub(super) async fn enabled_emails(
         &self,
         ids: &[&str],
-        domain: &str,
+        workspace: WorkspaceScope<'_>,
     ) -> Result<std::collections::BTreeMap<String, String>> {
-        dispatch!(self, enabled_emails(ids, domain))
+        dispatch!(self, enabled_emails(ids, workspace))
     }
     /// An email can match more than one subject (e.g. SSO and manual enrollment).
     pub async fn users_by_email(&self, email: &str) -> Result<Vec<User>> {
@@ -575,49 +626,49 @@ impl Store {
     }
     pub(super) async fn workspace_loan_rows(
         &self,
-        domain: &str,
+        workspace: WorkspaceScope<'_>,
         now: i64,
     ) -> Result<Vec<(String, EnrollmentRow)>> {
-        dispatch!(self, workspace_loan_rows(domain, now))
+        dispatch!(self, workspace_loan_rows(workspace, now))
     }
     /// Original input position and display data. A missing row must not shift
     /// the identity or policy used to validate the next loan.
     pub(super) async fn workspace_loan_details(
         &self,
         sources: &[LoanSource],
-        domain: &str,
+        workspace: WorkspaceScope<'_>,
         now: i64,
     ) -> Result<Vec<(usize, WorkspaceLoan)>> {
-        dispatch!(self, workspace_loan_details(sources, domain, now))
+        dispatch!(self, workspace_loan_details(sources, workspace, now))
     }
     pub(super) async fn offers(
         &self,
-        domain: &str,
+        workspace: WorkspaceScope<'_>,
         offer: Option<&str>,
         viewer: &str,
     ) -> Result<Vec<ListedOffer>> {
-        let mut listings = dispatch!(self, offers(domain, offer))?;
+        let mut listings = dispatch!(self, offers(workspace, offer))?;
         if listings.is_empty() {
             return Ok(listings);
         }
-        // Batch the inboxes and individual keys without reading other members' requests.
+        // Batch the inboxes and individual requests without reading other members' requests.
         let mut inboxes = Vec::new();
-        let mut keys = Vec::new();
+        let mut others = Vec::new();
         let mut by_id = std::collections::BTreeMap::new();
         for listing in &mut listings {
             let id = listing.row.lookup.as_deref().context("missing offer id")?;
             if listing.owner == viewer {
                 inboxes.push(id);
             } else {
-                keys.push(request_key(id, viewer));
+                others.push(id);
             }
             by_id.insert(id, &mut listing.requests);
         }
-        for (id, key, sealed) in dispatch!(self, offer_requests(&inboxes, &keys))? {
+        for row in dispatch!(self, offer_requests(&inboxes, &others, viewer))? {
             let requests = by_id
-                .get_mut(id.as_str())
+                .get_mut(row.offer.as_str())
                 .context("invalid request lookup")?;
-            requests.push((key, sealed));
+            requests.push(row);
         }
         Ok(listings)
     }

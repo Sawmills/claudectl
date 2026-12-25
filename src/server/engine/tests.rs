@@ -2881,6 +2881,18 @@ async fn serve_refuses_a_schema_it_cannot_read() {
         .unwrap();
     tokio::spawn(connection);
     client
+        .batch_execute("UPDATE schema_info SET version = 3, min_reader = 3")
+        .await
+        .unwrap();
+    assert!(store.check_schema().await.is_err());
+    store.migrate().await.unwrap();
+    store.check_schema().await.unwrap();
+    let info = client
+        .query_one("SELECT version, min_reader FROM schema_info", &[])
+        .await
+        .unwrap();
+    assert_eq!((info.get::<_, i32>(0), info.get::<_, i32>(1)), (4, 3));
+    client
         .batch_execute("UPDATE schema_info SET min_reader = 99")
         .await
         .unwrap();

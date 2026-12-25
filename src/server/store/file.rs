@@ -32,6 +32,9 @@ struct Tables {
     machines: Vec<Machine>,
     /// "kind\u{1f}key" -> row
     enrollment: BTreeMap<String, EnrollmentRow>,
+    /// Offer ID -> requester -> latest request, including withdrawn markers.
+    #[serde(default)]
+    offer_requests: BTreeMap<String, BTreeMap<String, OfferRequest>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -57,16 +60,13 @@ fn slot(a: &str, b: &str) -> String {
     format!("{a}\u{1f}{b}")
 }
 
-fn workspace_user(user: &User, domain: &str) -> bool {
+fn workspace_user(user: &User, workspace: WorkspaceScope<'_>) -> bool {
     user.enabled
-        && user
-            .workspace
-            .as_deref()
-            .is_some_and(|d| d.eq_ignore_ascii_case(domain))
+        && user.workspace.as_deref() == Some(workspace.provenance)
         && user
             .email
             .split_once('@')
-            .is_some_and(|(_, d)| d.eq_ignore_ascii_case(domain))
+            .is_some_and(|(_, d)| d.eq_ignore_ascii_case(workspace.domain))
 }
 
 impl FileStore {
@@ -495,13 +495,13 @@ impl FileStore {
     pub(super) fn enabled_emails(
         &self,
         ids: &[&str],
-        domain: &str,
+        workspace: WorkspaceScope<'_>,
     ) -> Result<BTreeMap<String, String>> {
         let ids: BTreeSet<_> = ids.iter().copied().collect();
         Ok(self.read(|t| {
             t.users
                 .iter()
-                .filter(|u| workspace_user(u, domain) && ids.contains(u.id.as_str()))
+                .filter(|u| workspace_user(u, workspace) && ids.contains(u.id.as_str()))
                 .map(|u| (u.id.clone(), u.email.clone()))
                 .collect()
         }))
@@ -766,7 +766,7 @@ impl FileStore {
     }
     pub(super) fn workspace_loan_rows(
         &self,
-        domain: &str,
+        workspace: WorkspaceScope<'_>,
         now: i64,
     ) -> Result<Vec<(String, EnrollmentRow)>> {
         let prefix = slot(PERSONAL_LOAN, "");
@@ -774,7 +774,7 @@ impl FileStore {
             let owners: BTreeSet<_> = t
                 .users
                 .iter()
-                .filter(|u| workspace_user(u, domain))
+                .filter(|u| workspace_user(u, workspace))
                 .map(|u| &u.id)
                 .collect();
             t.enrollment
@@ -793,14 +793,14 @@ impl FileStore {
     pub(super) fn workspace_loan_details(
         &self,
         sources: &[LoanSource],
-        domain: &str,
+        workspace: WorkspaceScope<'_>,
         now: i64,
     ) -> Result<Vec<(usize, WorkspaceLoan)>> {
         Ok(self.read(|t| {
             let users: BTreeMap<_, _> = t
                 .users
                 .iter()
-                .filter(|u| workspace_user(u, domain))
+                .filter(|u| workspace_user(u, workspace))
                 .map(|u| (&u.id, &u.email))
                 .collect();
             let machines: BTreeMap<_, _> = t
@@ -842,13 +842,17 @@ impl FileStore {
                 .collect()
         }))
     }
-    pub(super) fn offers(&self, domain: &str, offer: Option<&str>) -> Result<Vec<ListedOffer>> {
+    pub(super) fn offers(
+        &self,
+        workspace: WorkspaceScope<'_>,
+        offer: Option<&str>,
+    ) -> Result<Vec<ListedOffer>> {
         let prefix = slot(WORKSPACE_OFFER, "");
         Ok(self.read(|t| {
             let owners: BTreeMap<_, _> = t
                 .users
                 .iter()
-                .filter(|u| workspace_user(u, domain))
+                .filter(|u| workspace_user(u, workspace))
                 .map(|u| (&u.id, &u.email))
                 .collect();
             t.enrollment
@@ -876,21 +880,21 @@ impl FileStore {
     pub(super) fn offer_requests(
         &self,
         inboxes: &[&str],
-        keys: &[String],
-    ) -> Result<Vec<(String, String, Vec<u8>)>> {
-        let prefix = slot(OFFER_REQUEST, "");
-        let inboxes: BTreeSet<_> = inboxes.iter().copied().collect();
-        let keys: BTreeSet<_> = keys.iter().map(String::as_str).collect();
+        others: &[&str],
+        viewer: &str,
+    ) -> Result<Vec<OfferRequest>> {
         Ok(self.read(|t| {
-            t.enrollment
-                .range(prefix.clone()..)
-                .take_while(|(name, _)| name.starts_with(&prefix))
-                .filter_map(|(name, row)| {
-                    let id = row.lookup.as_deref()?;
-                    let key = name.strip_prefix(&prefix)?;
-                    (!row.consumed && (inboxes.contains(id) || keys.contains(key)))
-                        .then(|| (id.to_owned(), key.to_owned(), row.sealed.clone()))
-                })
+            let owned = inboxes
+                .iter()
+                .filter_map(|id| t.offer_requests.get(*id))
+                .flat_map(|rows| rows.values());
+            let own = others
+                .iter()
+                .filter_map(|id| t.offer_requests.get(*id)?.get(viewer));
+            owned
+                .chain(own)
+                .filter(|row| !row.consumed)
+                .cloned()
                 .collect()
         }))
     }
@@ -907,7 +911,7 @@ impl FileStore {
         let enabled = |id: &str, email: &str| {
             t.users.iter().any(|u| {
                 u.id == id
-                    && workspace_user(u, change.domain)
+                    && workspace_user(u, change.workspace)
                     && u.email.eq_ignore_ascii_case(email)
             })
         };
@@ -928,53 +932,45 @@ impl FileStore {
                     let Some(id) = prior.lookup.as_deref() else {
                         return false;
                     };
-                    let prefix = slot(OFFER_REQUEST, &request_key(id, ""));
-                    for (name, request) in t.enrollment.range_mut(prefix.clone()..) {
-                        if !name.starts_with(&prefix) {
-                            break;
-                        }
-                        if !request.consumed && request.lookup == prior.lookup {
+                    if let Some(rows) = t.offer_requests.get_mut(id) {
+                        for request in rows.values_mut() {
                             request.consumed = true;
-                            request.sealed.clear();
                         }
                     }
                 }
                 t.enrollment.insert(key, row.clone());
             }
-            OfferWrite::Request {
-                requester,
-                expected,
-                row,
-            } => {
-                let Some(id) = row.lookup.as_deref() else {
-                    return false;
-                };
+            OfferWrite::Request { expected, row } => {
                 if !change
                     .prior
-                    .is_some_and(|p| !p.consumed && p.lookup == row.lookup)
+                    .is_some_and(|p| !p.consumed && p.lookup.as_ref() == Some(&row.offer))
                 {
                     return false;
                 }
-                let key = slot(OFFER_REQUEST, &request_key(id, requester));
-                let current = t.enrollment.get(&key);
-                if current.is_some_and(|r| r.lookup != row.lookup)
-                    || current.filter(|r| !r.consumed).map(|r| &r.sealed) != expected.as_ref()
-                {
-                    return false;
-                }
-                if expected.is_none() {
-                    let prefix = slot(OFFER_REQUEST, &request_key(id, ""));
-                    let count = t
-                        .enrollment
-                        .range(prefix.clone()..)
-                        .take_while(|(name, _)| name.starts_with(&prefix))
-                        .filter(|(_, r)| !r.consumed && r.lookup == row.lookup)
-                        .count();
-                    if count >= MAX_OFFER_REQUESTS {
+                let rows = t.offer_requests.entry(row.offer.clone()).or_default();
+                if let Some(status) = expected {
+                    let Some(current) = rows.get_mut(&row.requester) else {
+                        return false;
+                    };
+                    if current.consumed || current.id != row.id || current.status != *status {
                         return false;
                     }
+                    current.status = row.status;
+                    current.consumed = row.consumed;
+                } else {
+                    let slots = rows
+                        .values()
+                        .map(|r| (r.requester.as_str(), r.created, r.consumed));
+                    match request_slot(&row.requester, slots) {
+                        None => return false,
+                        Some(RequestSlot::Replace(old)) => {
+                            let old = old.to_owned();
+                            rows.remove(&old);
+                        }
+                        Some(RequestSlot::Insert) => {}
+                    }
+                    rows.insert(row.requester.clone(), row.clone());
                 }
-                t.enrollment.insert(key, row.clone());
             }
         }
         t.audit.push(change.audit.to_vec());
