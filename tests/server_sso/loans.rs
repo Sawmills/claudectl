@@ -372,6 +372,53 @@ async fn browser_grants_need_an_explicit_destination_duration_and_owned_machine(
 }
 
 #[tokio::test]
+async fn preparing_a_review_prunes_only_consumed_and_expired_loan_reviews() {
+    use claudectl::server::store::EnrollmentRow;
+
+    const KIND: &str = "dashboard_loan_review";
+    let l = Loans::new().await;
+    let store = l.f.server.store();
+    let first = l.review(Some(OTHER), "2h").await;
+    assert_eq!(l.confirm(CREATE, &first).await.status(), 303);
+    let active = l.review(Some(OTHER), "1h").await;
+    let row = EnrollmentRow {
+        lookup: None,
+        sealed: vec![1],
+        expires_at: 1,
+        consumed: false,
+    };
+    for kind in [KIND, "session", "personal_loan"] {
+        store.put_enrollment(kind, "old", &row).await.unwrap();
+    }
+    let used = EnrollmentRow {
+        expires_at: i64::MAX,
+        ..row
+    };
+    store.put_enrollment(KIND, "used", &used).await.unwrap();
+    assert!(
+        store
+            .consume_enrollment(KIND, "used", 0)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let latest = l.review(Some(OTHER), "30m").await;
+    // Reading at time zero distinguishes removal from expiry filtering.
+    for key in ["old", "used"] {
+        assert!(store.enrollment(KIND, key, 0).await.unwrap().is_none());
+    }
+    for kind in ["session", "personal_loan"] {
+        assert!(store.enrollment(kind, "old", 0).await.unwrap().is_some());
+    }
+    assert_eq!(l.confirm(CREATE, &first).await.status(), 409);
+    for review in [&active, &latest] {
+        assert_eq!(l.confirm(CREATE, review).await.status(), 303);
+    }
+    assert_eq!(l.list().await.len(), 3);
+}
+
+#[tokio::test]
 async fn all_loan_writes_require_the_origin_form_token_and_recent_session() {
     let l = Loans::new().await;
     let f = &l.f;

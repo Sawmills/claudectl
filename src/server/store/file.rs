@@ -618,6 +618,15 @@ impl FileStore {
             t.enrollment.insert(slot(kind, key), row.clone());
         })
     }
+    pub(super) fn put_loan_review(&self, key: &str, row: &EnrollmentRow, now: i64) -> Result<()> {
+        let prefix = slot(LOAN_REVIEW, "");
+        self.write(|t| {
+            t.enrollment.retain(|name, r| {
+                !name.starts_with(&prefix) || (!r.consumed && r.expires_at > now)
+            });
+            t.enrollment.insert(slot(LOAN_REVIEW, key), row.clone());
+        })
+    }
     pub fn find_enrollment(
         &self,
         kind: &str,

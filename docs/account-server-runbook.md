@@ -195,6 +195,8 @@ kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server audit 
   actor. For creation the machine is the owner's selected enrollment. For return
   or revocation from a browser the machine is `dashboard`. A review is sealed,
   bound to the signed-in session and valid once for five minutes across replicas.
+  Preparing a new review clears used and expired review records (up to 64 per
+  write in PostgreSQL). This leaves loans and audit records intact.
   Never request or log the contents of a job file. Named
   token issues record the recipient machine and loan ID. File loan issues use
   `loan-<id>` as the machine. Either enrolled login can run `claudectl loans list`

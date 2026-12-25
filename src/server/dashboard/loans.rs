@@ -4,12 +4,11 @@ use super::*;
 use crate::server::{
     engine::DASHBOARD_MACHINE,
     enrollment::Browser,
-    store::{EnrollmentRow, Machine as Issuer, StoredAccount, User},
+    store::{EnrollmentRow, LOAN_REVIEW, Machine as Issuer, StoredAccount, User},
     vault,
 };
 use serde::{Deserialize, Serialize};
 
-const REVIEW: &str = "dashboard_loan_review";
 const REVIEW_MS: i64 = 5 * 60 * 1000;
 
 fn now() -> i64 {
@@ -188,17 +187,18 @@ async fn prepare(server: &Server, browser: &Browser, form: Lend) -> Result<Respo
         recipient,
         seconds,
     };
+    let prepared_at = now();
     let row = EnrollmentRow {
         lookup: None,
         sealed: server
             .seal(&review)
             .map_err(|_| server.loan_store_error())?,
-        expires_at: now() + REVIEW_MS,
+        expires_at: prepared_at + REVIEW_MS,
         consumed: false,
     };
     server
         .store()
-        .put_enrollment(REVIEW, &review.key, &row)
+        .put_loan_review(&review.key, &row, prepared_at)
         .await
         .map_err(|_| server.loan_store_error())?;
     Ok(page(render::review_loan(
@@ -246,7 +246,7 @@ async fn issue(
     let expired = || server.error(StatusCode::CONFLICT, "loan_review_expired");
     let row = server
         .store()
-        .consume_enrollment(REVIEW, &key, now())
+        .consume_enrollment(LOAN_REVIEW, &key, now())
         .await
         .map_err(|_| server.loan_store_error())?
         .ok_or_else(expired)?;

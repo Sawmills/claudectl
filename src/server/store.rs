@@ -193,6 +193,7 @@ pub struct MachineSummary {
 }
 /// A machine's last-seen time is written at most this often (ms).
 pub const SEEN_EVERY_MS: i64 = 300_000;
+pub(super) const LOAN_REVIEW: &str = "dashboard_loan_review";
 
 /// Encrypted enrollment state or a revocable loan. For a loan with no expiry
 /// the non-null storage deadline is i64::MAX. The sealed payload keeps None.
@@ -406,6 +407,16 @@ impl Store {
     }
     pub async fn put_enrollment(&self, kind: &str, key: &str, row: &EnrollmentRow) -> Result<()> {
         dispatch!(self, put_enrollment(kind, key, row))
+    }
+    /// Review forms are disposable. Reclaim expired and used reviews with the
+    /// next insert, leaving grants, audit records and sign-in state alone.
+    pub(super) async fn put_loan_review(
+        &self,
+        key: &str,
+        row: &EnrollmentRow,
+        now: i64,
+    ) -> Result<()> {
+        dispatch!(self, put_loan_review(key, row, now))
     }
     /// Find an unconsumed, unexpired row by its lookup value.
     pub async fn find_enrollment(

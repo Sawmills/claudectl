@@ -1058,6 +1058,31 @@ impl PostgresStore {
             .await?;
         Ok(())
     }
+    pub(super) async fn put_loan_review(
+        &self,
+        key: &str,
+        row: &EnrollmentRow,
+        now: i64,
+    ) -> Result<()> {
+        let client = self.pool.get().await?;
+        // Bound cleanup per write. Another replica may be confirming or
+        // reclaiming a review already, so leave locked rows to the next pass.
+        client
+            .execute(
+                "WITH stale AS (
+                     SELECT key FROM enrollment WHERE kind = $1
+                       AND (expires_at <= $5 OR consumed_at IS NOT NULL)
+                     LIMIT 64 FOR UPDATE SKIP LOCKED
+                 ), pruned AS (
+                     DELETE FROM enrollment e USING stale s
+                     WHERE e.kind = $1 AND e.key = s.key
+                 )
+                 INSERT INTO enrollment (kind, key, sealed, expires_at) VALUES ($1, $2, $3, $4)",
+                &[&LOAN_REVIEW, &key, &row.sealed, &row.expires_at, &now],
+            )
+            .await?;
+        Ok(())
+    }
     pub async fn find_enrollment(
         &self,
         kind: &str,
