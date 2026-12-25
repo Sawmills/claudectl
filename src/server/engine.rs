@@ -516,25 +516,29 @@ impl Engine {
             organization_uuid: field("/organization/uuid")?,
         })
     }
+    pub(super) fn account_summary(&self, row: StoredAccount) -> Result<Account> {
+        let loaded = self.load_row(row)?;
+        Ok(Account {
+            provider: PROVIDER,
+            account_id: loaded.row.id.clone(),
+            alias: loaded.row.alias.clone(),
+            identity: loaded.identity(),
+            available: loaded.record.phase == Phase::Ready,
+            migration: match loaded.record.rotation {
+                Rotation::NotMigrated => "not_migrated",
+                Rotation::Pending { .. } => "pending",
+                Rotation::Unrotated => "unrotated",
+                Rotation::Rotated => "rotated",
+            },
+        })
+    }
     pub async fn accounts(&self, user: &str) -> Result<Vec<Account>> {
-        let mut out = Vec::new();
-        for row in self.store.accounts(user).await? {
-            let loaded = self.load_row(row)?;
-            out.push(Account {
-                provider: PROVIDER,
-                account_id: loaded.row.id.clone(),
-                alias: loaded.row.alias.clone(),
-                identity: loaded.identity(),
-                available: loaded.record.phase == Phase::Ready,
-                migration: match loaded.record.rotation {
-                    Rotation::NotMigrated => "not_migrated",
-                    Rotation::Pending { .. } => "pending",
-                    Rotation::Unrotated => "unrotated",
-                    Rotation::Rotated => "rotated",
-                },
-            });
-        }
-        Ok(out)
+        self.store
+            .accounts(user)
+            .await?
+            .into_iter()
+            .map(|row| self.account_summary(row))
+            .collect()
     }
     /// Admit only a usable, authenticated grant. Idempotent IDs never overwrite a successor.
     pub async fn admit(

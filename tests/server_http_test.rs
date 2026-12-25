@@ -33,12 +33,14 @@ async fn serve(app: Router) -> (String, tokio::task::JoinHandle<()>) {
 struct Synthetic {
     identity_down: AtomicBool,
     token_seconds: AtomicI64,
+    refresh_started: Notify,
 }
 impl Default for Synthetic {
     fn default() -> Self {
         Self {
             identity_down: AtomicBool::new(false),
             token_seconds: AtomicI64::new(3600),
+            refresh_started: Notify::new(),
         }
     }
 }
@@ -52,17 +54,19 @@ async fn provider(
     let app = Router::new()
         .route(
             "/api/oauth/profile",
-            get(move || async move {
+            get(move |headers: axum::http::HeaderMap| async move {
                 if profile.identity_down.load(Ordering::SeqCst) {
                     return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
                 }
-                Ok(Json(json!({"account":{"uuid":"a"},"organization":{"uuid":"o"}})))
+                let uuid = if headers.get("authorization").is_some_and(|h| h == "Bearer second") { "b" } else { "a" };
+                Ok(Json(json!({"account":{"uuid":uuid},"organization":{"uuid":"o"}})))
             }),
         )
         .route(
             "/token",
             post(move || {
                 let release = release.clone();
+                synthetic.refresh_started.notify_one();
                 let expires_in = synthetic.token_seconds.load(Ordering::SeqCst);
                 async move {
                     if let Some(release) = release {
@@ -111,6 +115,13 @@ impl Fixture {
         release: Option<Arc<Notify>>,
         metrics_token_hash: Option<String>,
     ) -> Self {
+        Self::with_users(release, metrics_token_hash, vec![AMIR.into()]).await
+    }
+    async fn with_users(
+        release: Option<Arc<Notify>>,
+        metrics_token_hash: Option<String>,
+        allowed_users: Vec<String>,
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let state = root.path().join("state");
         let key = root.path().join("key");
@@ -125,7 +136,7 @@ impl Fixture {
         let server = app::Server::open(app::Config {
             store,
             key,
-            allowed_users: vec![AMIR.into()],
+            allowed_users,
             sso: None,
             metrics_token_hash,
             endpoints,
@@ -1106,3 +1117,6 @@ async fn the_last_seen_write_waits_five_minutes_then_writes_again() {
     store.revoke_machine(&id, None).await.unwrap();
     assert!(!store.seen_machine(&id, t + 900_000).await.unwrap());
 }
+
+#[path = "server_http/loans.rs"]
+mod loans;

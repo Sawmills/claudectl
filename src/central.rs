@@ -49,6 +49,8 @@ mod build_snapshot;
 mod crons;
 #[path = "central_failover.rs"]
 mod failover;
+#[path = "central_loans.rs"]
+pub mod loans;
 #[path = "central_migration.rs"]
 mod migration;
 #[path = "central_qualify.rs"]
@@ -367,7 +369,7 @@ impl Client {
     /// The server account `name` names: the full alias, its email local part (`amir2`),
     /// or a unique prefix (`crate::accounts::resolve`).
     pub fn account(&self, name: &str) -> Result<Account> {
-        let name = profile::validate_alias(name)?;
+        let name = loans::selector(name)?;
         let accounts = self.accounts()?;
         let aliases: Vec<&str> = accounts.iter().map(|a| a.alias.as_str()).collect();
         let alias = crate::accounts::resolve(name, &aliases)?.to_owned();
@@ -377,6 +379,17 @@ impl Client {
         let account = selected.next().context("server account not found")?;
         if selected.next().is_some() {
             bail!("ambiguous server alias\nTry: claudectl status");
+        }
+        Ok(account)
+    }
+    /// Stop before prompting, opening OAuth, or acquiring a token for administration.
+    /// The server separately enforces ownership on every management endpoint.
+    fn owned_account(&self, name: &str) -> Result<Account> {
+        let account = self.account(name)?;
+        if let Some(id) = loans::borrowed_id(&account.account_id) {
+            bail!(
+                "only the owner can manage this account. Return it with claudectl loans end {id}"
+            );
         }
         Ok(account)
     }
@@ -781,7 +794,7 @@ fn save_usage(paths: &Paths, client: &Client, account: &Account, usage: &Usage) 
     )
 }
 fn read_usage(paths: &Paths, alias: &str, cached: bool) -> Result<Usage> {
-    let alias = profile::validate_alias(alias)?;
+    let alias = loans::selector(alias)?;
     if cached {
         let aliases = server_aliases(paths, true);
         let alias = match aliases.is_empty() {
@@ -1141,7 +1154,7 @@ pub fn server_view(
     }))
 }
 pub fn statusline(paths: &Paths, id: &str) -> Result<()> {
-    if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+    if !loans::valid_account_id(id) {
         bail!("invalid server account identifier");
     }
     let usage = cached_connection(paths)
@@ -1182,7 +1195,10 @@ pub enum Command {
         #[arg(long)]
         no_browser: bool,
     },
-    /// List accounts belonging to the enrolled company user
+    /// Manage access to Claude accounts across your logins and jobs
+    #[command(subcommand)]
+    Loans(loans::Command),
+    /// List owned and borrowed server accounts
     Accounts {
         /// Print the raw JSON instead of a table
         #[arg(long)]
@@ -1339,7 +1355,7 @@ pub fn remove_confirmed(account: &str, yes: bool) -> Result<()> {
         bail!(NOT_CONNECTED);
     }
     // The confirmation names the account a prefix or short name resolves to.
-    let account = Client::load(&paths)?.account(account)?.alias;
+    let account = Client::load(&paths)?.owned_account(account)?.alias;
     if !yes {
         if !std::io::stdin().is_terminal() {
             bail!(
@@ -1374,6 +1390,7 @@ pub fn dispatch(command: Command) -> Result<()> {
             no_browser,
         } => connect(&paths, &server, &name, no_browser),
         Command::Disconnect => disconnect(&paths),
+        Command::Loans(command) => loans::execute(&paths, command),
         Command::Status {
             alias,
             cached,
@@ -1414,7 +1431,7 @@ pub fn dispatch(command: Command) -> Result<()> {
                     Ok(())
                 }
                 Command::RefreshAccess { alias } => {
-                    let account = client.account(&alias)?;
+                    let account = client.owned_account(&alias)?;
                     let current = client.acquire(&account.account_id, None)?;
                     client.acquire(&account.account_id, Some(&current.revision))?;
                     println!(
@@ -1441,7 +1458,7 @@ pub fn dispatch(command: Command) -> Result<()> {
                 }
                 Command::Login { alias, no_browser } => login(&client, &alias, false, no_browser),
                 Command::Renew { alias, no_browser } => {
-                    let alias = client.account(&alias)?.alias;
+                    let alias = client.owned_account(&alias)?.alias;
                     login(&client, &alias, true, no_browser)
                 }
                 Command::Migrate {
@@ -1505,7 +1522,7 @@ pub fn dispatch(command: Command) -> Result<()> {
                     Ok(())
                 }
                 Command::Remove { alias } => {
-                    let account = client.account(&alias)?;
+                    let account = client.owned_account(&alias)?;
                     checked(
                         client
                             .http

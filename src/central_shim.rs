@@ -200,7 +200,11 @@ fn check_real(real: &Path, target: &Path) -> Result<()> {
 
 /// Write `<dir>/claude` for `spec`. Replaces an earlier launcher; never a foreign file.
 pub fn install(spec: &Spec, dir: &Path) -> Result<PathBuf> {
-    crate::profile::validate_alias(&spec.alias)?;
+    if spec.local {
+        crate::profile::validate_alias(&spec.alias)?;
+    } else {
+        super::loans::selector(&spec.alias)?;
+    }
     if dir.to_string_lossy().contains(':') {
         bail!("PATH cannot name a directory with ':'; pick another --dir");
     }

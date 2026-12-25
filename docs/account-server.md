@@ -28,6 +28,106 @@ claudectl server disconnect
 `accounts`, `status` and `devices` print tables; add `--json` for the raw JSON.
 `claudectl status` (without `server`) shows local and server accounts in one table.
 
+### Personal loans
+
+Each loan covers one Claude account. **By default it never expires.** A loan can
+give access to another company login you control on the same server or provide a
+private credential for a job. The owning login keeps access. The refresh grant
+stays in the original vault.
+
+#### Lend to another login
+
+Both logins must be enabled and allowed on the server. Connect each login once in
+its own environment. From the owning login, run
+
+```sh
+claudectl loans lend work --to alternate@example.com
+claudectl loans list
+```
+
+Use an exact company email or a company user ID from `claudectl-server users`.
+The server matches email without regard to case. If several identities use the
+same email, specify the ID. Each grant is bound to that identity. The command
+prints the name to use from the second login. For example, if the owner is
+`alex@example.com`, the second login can run
+
+```sh
+claudectl server accounts
+claudectl status alex/work
+claudectl run alex/work
+claudectl use alex/work
+```
+
+Use the printed name if the server needs a user ID to disambiguate the owner.
+The borrowed account appears on the recipient's enrolled machines and participates
+in normal account selection. It uses that login's existing machine credential.
+No file is issued, and `--to` and `--out` cannot be combined. Shared service
+credentials do not inherit incoming loans.
+
+Repeat `lend` for more accounts or logins. There is no cap on concurrent loans.
+Overlapping grants for the same account appear once in the recipient's catalog.
+Each has its own ID. End all of them to remove access to that account. The
+recipient can read usage and run Claude. Only the owner can lend the account,
+force credential rotation, renew it, apply a reset or remove it.
+
+#### Set an expiry or end a loan
+
+```sh
+claudectl loans lend work --to alternate@example.com --for 30d
+claudectl loans list --json
+claudectl loans end LOAN_ID
+```
+
+Omit `--for`, use `--no-expiry`, or pass `--for unlimited` for a loan that
+continues until ended. The table shows `never` and JSON reports `"expires_at": null`.
+Timed loans accept a positive number of seconds, minutes, hours, days or weeks
+(`90s`, `30m`, `72h`, `30d`, `2w`). There is no 24-hour cap. Existing timed loans
+keep their original deadline. Loan duration does not change provider usage limits.
+
+Either enrolled login can list and end its loans. In JSON, `borrowed: true` marks
+an incoming loan. `claudectl server loans` accepts the same commands. If a creation
+response is lost, check `claudectl loans list` before retrying.
+
+The server checks both logins, the issuing machine and the original account before
+issuing tokens. Revoking the issuing machine or removing the original account
+invalidates the loan. Recreating an alias does not restore it. Disabling a login
+blocks access while it is disabled.
+
+**Expiry and revocation stop new token issuance.** They cannot recall an already
+issued Claude access token or terminate a running job. Stop the job separately for an
+immediate cutoff.
+
+#### Lend to a job with a private file
+
+```sh
+claudectl loans lend work --for 2h
+```
+
+Without `--to`, `lend` writes a new mode-0600 file at
+`~/.claudectl/server/loans/<id>.token`. Use `--out PATH` to choose a new file in
+an existing private directory. An existing file or symlink is never overwritten.
+Only the file contains the credential. This loan also lasts until revoked if you
+omit `--for`. Discard the file when finished.
+
+For another machine you control, deliver the file through your secret store and set
+its permissions to 0600. Use the HTTPS origin printed by `lend` and the path on that
+machine. Anyone who can read the file can use the loan. Keep it outside source control
+and logs.
+
+```sh
+CLAUDECTL_SERVER_URL=https://accounts.example.com \
+CLAUDECTL_LOAN_FILE="$HOME/.secrets/work.token" \
+  claudectl run work -- --print 'Review my changes.'
+```
+
+With both variables set, `claudectl status` and `claudectl server accounts` show only
+the selected account. The job needs no saved connection. A missing, invalid, expired
+or revoked credential fails closed. Unset `CLAUDECTL_SERVICE_TOKEN` first. The usual
+service checks require fresh included capacity with extra usage off. The job can
+read usage and obtain access tokens, including after natural token expiry. It cannot
+force a refresh, manage devices or accounts, redeem resets or issue more loans.
+Use a separate job environment if your home directory also holds other credentials.
+
 ### Shared credential for unattended jobs
 
 An administrator can issue one shared machine credential for an existing enabled

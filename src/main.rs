@@ -77,6 +77,9 @@ enum Commands {
         #[arg(long)]
         yes: bool,
     },
+    /// Manage access to Claude accounts across your logins and jobs
+    #[command(subcommand)]
+    Loans(claudectl::central::loans::Command),
     /// Use Claude accounts held by a company account server
     Server {
         #[command(subcommand)]
@@ -297,6 +300,7 @@ fn main() {
             no_browser,
         }),
         Commands::Rm { account, yes } => claudectl::central::remove_confirmed(&account, yes),
+        Commands::Loans(command) => claudectl::central::dispatch(ServerCommand::Loans(command)),
         Commands::Server { command } => claudectl::central::dispatch(command),
         #[cfg(unix)]
         Commands::Hold { command } => config::default_paths()
