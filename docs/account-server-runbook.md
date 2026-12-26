@@ -287,10 +287,14 @@ kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server audit 
   3. Use the compatible server to list and end every active incompatible named
      approval, including suspended and overlapping grants. Verify none remain.
      Suspended grants stay visible to their participants as `Unavailable` and can
-     still be ended by ID. If neither participant can sign in, re-enable one with
-     `claudectl-server users --email EMAIL --enable`, find the loan ID from
-     `claudectl-server audit` (`loan_create` lines name the target), and end it as
-     that participant. This path also covers loans without an expiry.
+     still be ended by ID. If neither participant can sign in, the operator can
+     re-enable one with `claudectl-server --state PATH --key-file PATH users
+     --email EMAIL --enable` and, when that identity is not individually
+     allowed, add its email to `--allow-user` on every replica so admission no
+     longer depends on SSO provenance. Find the loan ID from `claudectl-server
+     --state PATH --key-file PATH audit` (`loan_create` lines name the target),
+     then the participant runs `claudectl loans end LOAN_ID` from an enrolled
+     machine. This path also covers loans without an expiry.
   4. Revert the digest pin only to a compatible reader and let Argo CD roll it out.
      If the target cannot read the schema, deploy a compatible fix instead.
 - **Whole service:** delete the Argo CD application. Keep the database and the vault key: they
