@@ -893,7 +893,9 @@ claudectl-server audit --key-file /keys/vault-key
 - **Access.** A machine needs an enrolled token and an enabled company user
   admitted by email or by verified workspace membership. If the recorded SSO issuer
   or hosted domain is missing or changes, users need a fresh verified sign-in or
-  an explicit `--allow-user` entry.
+  an explicit `--allow-user` entry. A fresh sign-in under a changed issuer creates
+  a new subject ID: existing machines and loans stay with the prior ID, and only
+  an explicit allow entry keeps that prior identity admitted.
   Manual enrollment and shared service accounts still require explicit emails.
   A network listener needs an HTTPS origin and company SSO. With
   the Google issuer, the signed `hd` claim must match `allowed_hosted_domains` (default:
