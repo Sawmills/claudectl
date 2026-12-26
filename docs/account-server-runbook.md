@@ -288,13 +288,13 @@ kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server audit 
      approval, including suspended and overlapping grants. Verify none remain.
      Suspended grants stay visible to their participants as `Unavailable` and can
      still be ended by ID. If neither participant can sign in, the operator can
-     re-enable one with `claudectl-server --state PATH --key-file PATH users
+     re-enable one with `claudectl-server users --state PATH --key-file PATH
      --email EMAIL --enable` and, when that identity is not individually
      allowed, add its email to `--allow-user` on every replica so admission no
      longer depends on SSO provenance. List identities first with
      `claudectl-server ... users`: `--enable` applies to every identity sharing
      that email, so enable the one that owns the machines and loans. Find the
-     loan ID from `claudectl-server --state PATH --key-file PATH audit`
+     loan ID from `claudectl-server audit --state PATH --key-file PATH`
      (`loan_create` lines name the target), then the participant runs
      `claudectl loans end LOAN_ID` from an enrolled machine. This path also
      covers loans without an expiry.
