@@ -288,25 +288,25 @@ kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server audit 
      approval, including suspended and overlapping grants. Verify none remain.
      Suspended grants stay visible to their participants as `Unavailable` and can
      still be ended by ID. If neither participant can sign in, the operator can
-     re-enable one and, when that identity is not individually allowed, add its
-     email to `--allow-user` on every replica so admission no longer depends on
-     SSO provenance:
+     recover with the pod commands above. Record the original allowlist and
+     enabled states first, placing the participant's email on `--allow-user`
+     when that identity is not individually allowed; restore both on every
+     replica after the loans are ended, so temporary admission does not outlive
+     the cleanup:
 
      ```shell
-     claudectl-server users --state PATH --key-file PATH --email EMAIL --enable
+     kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server users \
+       --key-file /keys/vault-key --email EMAIL --enable
+     kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server audit \
+       --key-file /keys/vault-key
      ```
 
      List identities first with `claudectl-server users`; `--enable` applies
      to every identity sharing that email, so enable the one that owns the
-     machines and loans. Find the loan ID from `claudectl-server audit`
-     (`loan_create` lines name the target):
-
-     ```shell
-     claudectl-server audit --state PATH --key-file PATH
-     ```
-
-     Then the participant runs `claudectl loans end LOAN_ID` from an enrolled
-     machine. This path also covers loans without an expiry.
+     machines and loans. Find the loan ID in the audit output (`loan_create`
+     lines name the target), then the participant runs `claudectl loans end
+     LOAN_ID` from an enrolled machine. This path also covers loans without an
+     expiry.
 
   4. Revert the digest pin only to a compatible reader and let Argo CD roll it out.
      If the target cannot read the schema, deploy a compatible fix instead.
