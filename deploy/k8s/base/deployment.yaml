@@ -82,9 +82,12 @@ spec:
             - https://claudectl.ue1.staging.plat.sm-svc.com
             - --sso-config
             - /configuration/sso.json
-            # Amir's own accounts only (SAW-12454). Add nobody else.
+            # Amir's own accounts, plus verified members of the workspace domain.
             - --allow-user
             - amir@sawmills.ai
+            - --allow-workspace-domain
+            - sawmills.ai
+            - --show-workspace-loans
           env:
             - name: DATABASE_URL
               valueFrom:
