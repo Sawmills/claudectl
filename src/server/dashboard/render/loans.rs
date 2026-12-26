@@ -1,6 +1,8 @@
 //! All values reaching these templates are display metadata and form fields.
 //! In particular, the one-time file never comes through the renderer.
 use super::*;
+use crate::central::loans::Login;
+use crate::server::enrollment;
 
 pub(in crate::server::dashboard) fn section(snapshot: &Snapshot) -> String {
     let owned = snapshot
@@ -12,7 +14,9 @@ pub(in crate::server::dashboard) fn section(snapshot: &Snapshot) -> String {
         .iter()
         .any(|m| !m.revoked && m.id != "shared-service-account");
     let can_lend = owned && connected && snapshot.loans.is_some();
-    let lend = if can_lend {
+    let lend = if can_lend && !snapshot.show_login_loans {
+        r#"<a class="button small" href="/accounts/loans/new">Create job file</a>"#
+    } else if can_lend {
         r#"<a class="button small" href="/accounts/loans/new">Lend account</a>"#
     } else {
         ""
@@ -28,14 +32,18 @@ pub(in crate::server::dashboard) fn section(snapshot: &Snapshot) -> String {
                 }
                 rows.push_str("</ul>");
             }
-            let note = if !owned {
-                "Add your own account to start lending."
-            } else if !connected {
-                "Connect a machine with <code>claudectl server connect</code> to lend an account."
-            } else if loans.is_empty() {
-                "No active loans. Lend one account to another login you control or to a job."
-            } else {
+            let note = if !loans.is_empty() || !connected {
                 ""
+            } else if !owned && snapshot.show_login_loans {
+                "No active loans. Use your own Claude login to link an approved alias."
+            } else if !owned {
+                "Add your own account to create a job file."
+            } else if snapshot.workspace_loans.is_some() {
+                "No active loans. Offer an alias directly or choose Manage to open it for requests."
+            } else if snapshot.show_login_loans {
+                "No active loans. Offer an alias to another user or create a job file."
+            } else {
+                "No active loans."
             };
             if !note.is_empty() {
                 rows += &format!(r#"<p class="loan-empty">{note}</p>"#);
@@ -43,11 +51,75 @@ pub(in crate::server::dashboard) fn section(snapshot: &Snapshot) -> String {
             (format!(r#"<span class="count">{}</span>"#, loans.len()), rows)
         }
     };
+    let connect = if connected {
+        String::new()
+    } else {
+        let url = crate::shell::arg(&snapshot.public_url);
+        let connect = command(
+            "connect-command",
+            &format!("claudectl server connect {url} --name laptop"),
+        );
+        let help = if snapshot.show_login_loans {
+            "Connect your machine to run an approved alias or offer one of your own."
+        } else {
+            "Connect your machine to use your accounts or create a job file."
+        };
+        format!(
+            r#"<div class="loan-empty"><p>{help} Sign in with the same email as this dashboard.</p>{connect}</div>"#
+        )
+    };
+    let directory = workspace_section(snapshot);
+    let offers = super::offers::section(snapshot);
+    let title = if snapshot.workspace_loans.is_some() {
+        "Your loans"
+    } else {
+        "Loans"
+    };
     format!(
         r#"<section class="section loans" id="loans" aria-labelledby="loans-title">
-        <div class="section-head"><h2 id="loans-title">Loans {count}</h2>{lend}</div>
-        <div class="panel">{content}</div>
-    </section>"#
+        <div class="section-head"><h2 id="loans-title">{title} {count}</h2>{lend}</div>
+        <div class="panel">{connect}{content}</div>
+    </section>{offers}{directory}"#
+    )
+}
+
+fn workspace_section(snapshot: &Snapshot) -> String {
+    let Some(list) = &snapshot.workspace_loans else {
+        return String::new();
+    };
+    let (count, content) = match list {
+        Err(()) => (String::new(), r#"<p class="loan-empty" role="alert">Workspace loans could not load. Refresh to try again.</p>"#.into()),
+        Ok(loans) => {
+            let content = if loans.is_empty() {
+                r#"<p class="loan-empty">No active workspace loans.</p>"#.to_owned()
+            } else {
+                let mut rows = String::from(r#"<ul class="loan-list">"#);
+                for loan in loans {
+                    let (kind, target) = match &loan.borrower {
+                        Some(email) => ("Borrower", escape(email)),
+                        None => ("Destination", "Job file".to_owned()),
+                    };
+                    rows += &format!(
+                        r#"<li class="loan-row workspace-loan">
+                            <div class="loan-account"><span class="loan-note">Account</span><strong translate="no">{}</strong></div>
+                            <div class="loan-party"><span class="loan-note">Lender</span><span translate="no">{}</span></div>
+                            <div class="loan-party"><span class="loan-note">{kind}</span><span translate="no">{target}</span></div>
+                            <div class="loan-term"><span class="loan-note">Expiry</span><span>{}</span></div>
+                        </li>"#,
+                        escape(&loan.alias), escape(&loan.lender), expiry(loan.expires_at),
+                    );
+                }
+                rows + "</ul>"
+            };
+            (format!(r#"<span class="count">{}</span>"#, loans.len()), content)
+        }
+    };
+    format!(
+        r#"<section class="section loans" id="workspace-loans" aria-labelledby="workspace-loans-title">
+            <div class="section-head"><h2 id="workspace-loans-title">Workspace loans {count}</h2>
+            <p>Visible to everyone signed in to this workspace</p></div>
+            <div class="panel">{content}</div>
+        </section>"#
     )
 }
 
@@ -62,6 +134,35 @@ fn expiry(ms: Option<i64>) -> String {
             at.format("%b %-d, %Y · %H:%M:%S UTC")
         ),
         None => format!("Unix time {ms} ms"),
+    }
+}
+
+fn link_control(login: &Login, id: &str, csrf: &str, name: &str) -> String {
+    match login {
+        Login::Conflict { alias } => format!(
+            r#"<p class="loan-hint">Linked to <strong translate="no">{}</strong>. This alias points to more than one login. Return the loan you don’t want before running it.</p>"#, escape(alias)),
+        Login::Unavailable =>
+            r#"<p class="loan-hint">This approval is unavailable. Either participant can end it.</p>"#.into(),
+        Login::Linked { alias } => format!(
+            r#"<div class="loan-login"><p class="loan-hint">Uses your <strong translate="no">{}</strong> login and quota.</p>{}</div>"#,
+            escape(alias), command(&format!("cmd-loan-{id}"), &crate::shell::run_command(name))),
+        Login::Choose { choices } if choices.is_empty() =>
+            r#"<p class="loan-hint">You need your own Claude login in the same organization. <a href="/accounts/add">Add your login</a> or renew it in Manage.</p>"#.into(),
+        Login::Choose { choices } => {
+            let mut options = String::new();
+            for choice in choices {
+                options += &format!(r#"<option value="{}">{}</option>"#,
+                    escape(&choice.selection), escape(&choice.alias));
+            }
+            format!(
+                r#"<form class="form loan-login" method="post" action="/accounts/loans/link">
+                {}<input type="hidden" name="id" value="{id}">
+                <label for="login-{id}">Choose your Claude login for {}</label>
+                <select id="login-{id}" name="selection" required>{options}</select>
+                <p class="loan-hint">This alias uses your quota. You can link it only once.</p>
+                <button class="button small primary" type="submit">Use my login</button></form>"#,
+                csrf_field(csrf), escape(name))
+        }
     }
 }
 
@@ -88,11 +189,11 @@ fn row(loan: &Summary, csrf: &str) -> String {
             format!("Via {}", escape(&loan.issued_by)),
         )
     };
-    let run = if loan.borrowed {
-        command(&format!("cmd-loan-{id}"), &crate::shell::run_command(name))
-    } else {
-        String::new()
-    };
+    let run = loan
+        .login
+        .as_ref()
+        .map(|login| link_control(login, &id, csrf, name))
+        .unwrap_or_default();
     let recipient = if !loan.borrowed
         && let Some(user) = &loan.to_user_id
     {
@@ -133,6 +234,63 @@ fn row(loan: &Summary, csrf: &str) -> String {
     )
 }
 
+fn connect_first(email: &str) -> String {
+    frame(
+        email,
+        "Connect a machine first",
+        r##"<p>Use the <a href="/accounts#connect-command">machine connection command</a> on your computer. A loan ends if you revoke its issuing machine.</p>"##,
+    )
+}
+
+fn terms(machines: &[String], default_duration: &str) -> String {
+    let mut issuers = String::new();
+    for machine in machines {
+        let machine = escape(machine);
+        issuers += &format!(r#"<option value="{machine}">{machine}</option>"#);
+    }
+    format!(
+        r#"<label for="machine">Issuing machine</label>
+            <select id="machine" name="machine" required aria-describedby="machine-help">{issuers}</select>
+            <p id="machine-help" class="loan-hint">Revoking this machine also ends the loan.</p>
+            <label for="duration">Duration</label>
+            <input id="duration" name="duration" list="durations" required maxlength="32" autocomplete="off" spellcheck="false" value="{default_duration}" aria-describedby="duration-help">
+            <datalist id="durations"><option value="30m"><option value="2h"><option value="1d"><option value="2w"><option value="unlimited"></datalist>
+            <p id="duration-help" class="loan-hint">Enter 30m, 2h, 30d or 2w, for example. Unlimited lasts until you end it.</p>
+            <button class="button primary" type="submit">Review loan</button>"#
+    )
+}
+
+pub(in crate::server::dashboard) fn request_page(
+    browser: &enrollment::Browser,
+    reference: &crate::server::dashboard::offers::RequestRef,
+    alias: &str,
+    recipient: &str,
+    machines: &[String],
+) -> String {
+    if machines.is_empty() {
+        return connect_first(&browser.email);
+    }
+    frame(
+        &browser.email,
+        "Lend an account",
+        &format!(
+            r#"<p><strong translate="no">{}</strong> requested <strong translate="no">{}</strong>. They must link their own Claude login in the same organization. Their usage counts against their own quota.</p>
+        <form class="form loan-form" method="post" action="/accounts/loans/review">
+            {}<input type="hidden" name="kind" value="login">
+            <input type="hidden" name="offer" value="{}">
+            <input type="hidden" name="request" value="{}">
+            {}
+        </form>"#,
+            escape(recipient),
+            escape(alias),
+            csrf_field(&browser.csrf),
+            escape(&reference.offer),
+            escape(&reference.request),
+            terms(machines, "2h")
+        ),
+    )
+}
+
 pub(in crate::server::dashboard) fn lend_page(
     email: &str,
     csrf: &str,
@@ -140,6 +298,7 @@ pub(in crate::server::dashboard) fn lend_page(
     machines: &[String],
     selected: Option<&str>,
     file: bool,
+    show_login: bool,
 ) -> String {
     if accounts.is_empty() {
         return frame(
@@ -149,11 +308,7 @@ pub(in crate::server::dashboard) fn lend_page(
         );
     }
     if machines.is_empty() {
-        return frame(
-            email,
-            "Connect a machine first",
-            r#"<p>Run <code>claudectl server connect</code> on a machine you control. A loan ends if you revoke its issuing machine.</p>"#,
-        );
+        return connect_first(email);
     }
     let mut options = String::new();
     if selected.is_none() && accounts.len() > 1 {
@@ -167,15 +322,10 @@ pub(in crate::server::dashboard) fn lend_page(
             escape(alias)
         );
     }
-    let mut issuers = String::new();
-    for machine in machines {
-        let machine = escape(machine);
-        issuers += &format!(r#"<option value="{machine}">{machine}</option>"#);
-    }
     let account = selected
         .map(|id| format!("&amp;account={}", escape(id)))
         .unwrap_or_default();
-    let (kind, login_mark, file_mark, recipient) = if file {
+    let (kind, login_mark, file_mark, recipient) = if file || !show_login {
         (
             "file",
             "",
@@ -189,40 +339,44 @@ pub(in crate::server::dashboard) fn lend_page(
             "",
             r#"<label for="to">Company email or user ID</label>
             <input id="to" name="to" required autocomplete="off" spellcheck="false" maxlength="320" placeholder="other@example.com" aria-describedby="to-help">
-            <p id="to-help" class="loan-hint">Use another enabled login you control on this server. It will use its own connected machines.</p>"#,
+            <p id="to-help" class="loan-hint">Enter the borrower’s email or user ID. They must have signed in to this server and will use their own connected machines.</p>"#,
         )
     };
-    frame(
-        email,
-        "Lend an account",
-        &format!(
-            r#"
-        <p>You keep access. The borrower can run Claude and read usage for this account.</p>
+    let destination = if show_login {
+        format!(
+            r#"<p>Another login gets an alias that requires its own Claude login in the same organization. Only a private job file uses your credentials.</p>
         <nav class="loan-type" aria-label="Lend to">
             <a href="/accounts/loans/new?kind=login{account}"{login_mark}>Another login</a>
             <a href="/accounts/loans/new?kind=file{account}"{file_mark}>Job file</a>
-        </nav>
+        </nav>"#
+        )
+    } else {
+        "<p>Create a private file for one job. You keep access to the account.</p>".to_owned()
+    };
+    frame(
+        email,
+        if show_login {
+            "Lend an account"
+        } else {
+            "Create a job file"
+        },
+        &format!(
+            r#"{destination}
         <form class="form loan-form" method="post" action="/accounts/loans/review">
             {csrf}<input type="hidden" name="kind" value="{kind}">
             {recipient}
             <label for="account">Account</label><select id="account" name="account" required>{options}</select>
-            <label for="machine">Issuing machine</label>
-            <select id="machine" name="machine" required aria-describedby="machine-help">{issuers}</select>
-            <p id="machine-help" class="loan-hint">Revoking this machine also ends the loan.</p>
-            <label for="duration">Duration</label>
-            <input id="duration" name="duration" list="durations" required maxlength="32" autocomplete="off" spellcheck="false" value="unlimited" aria-describedby="duration-help">
-            <datalist id="durations"><option value="30m"><option value="2h"><option value="1d"><option value="2w"><option value="unlimited"></datalist>
-            <p id="duration-help" class="loan-hint">Enter 30m, 2h, 30d or 2w, for example. Unlimited lasts until you end it.</p>
-            <button class="button primary" type="submit">Review loan</button>
+            {terms}
         </form>"#,
-            csrf = csrf_field(csrf)
+            csrf = csrf_field(csrf),
+            terms = terms(machines, "unlimited")
         ),
     )
 }
 
 pub(in crate::server::dashboard) fn review_loan(
-    email: &str,
-    csrf: &str,
+    browser: &enrollment::Browser,
+    workspace_visible: bool,
     id: &str,
     alias: &str,
     machine: &str,
@@ -236,7 +390,7 @@ pub(in crate::server::dashboard) fn review_loan(
                 escape(email),
                 escape(user)
             ),
-            "This login can run Claude and read this account’s usage. You can revoke the loan at any time.",
+            "The borrower must link their own Claude login in the same organization. Your credentials, usage and quota stay private. You can revoke the alias at any time.",
             "Lend account",
         ),
         None => (
@@ -245,8 +399,13 @@ pub(in crate::server::dashboard) fn review_loan(
             "Create and download file",
         ),
     };
+    let visibility = if workspace_visible {
+        r#"<p class="loan-hint">Everyone signed in to the workspace can see the account alias, lender, recipient or job, and expiry. Only you can download a job file.</p>"#
+    } else {
+        ""
+    };
     frame(
-        email,
+        &browser.email,
         "Review loan",
         &format!(
             r##"
@@ -257,6 +416,7 @@ pub(in crate::server::dashboard) fn review_loan(
             <dt>Duration</dt><dd>{duration}</dd>
         </dl>
         <p>{note}</p>
+        {visibility}
         <p class="loan-hint">Ending a loan stops new tokens. Existing tokens work until they expire.</p>
         <form class="form loan-form" method="post" action="/accounts/loans/create"{download}>
             {csrf}<input type="hidden" name="id" value="{id}">
@@ -277,7 +437,7 @@ pub(in crate::server::dashboard) fn review_loan(
             },
             machine = escape(machine),
             duration = duration.map(escape).unwrap_or_else(|| "No expiry".into()),
-            csrf = csrf_field(csrf),
+            csrf = csrf_field(&browser.csrf),
             id = escape(id)
         ),
     )

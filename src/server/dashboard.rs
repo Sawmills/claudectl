@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 mod loans;
+mod offers;
 mod render;
 use render::{Account, Machine, Snapshot};
 
@@ -56,8 +57,14 @@ async fn landing(State(server): Shared, headers: HeaderMap) -> Response {
 /// What a finished action says on the next page (`/accounts?done=...`).
 fn done_text(done: Option<&str>) -> Option<&'static str> {
     Some(match done? {
-        "lent" => "Loan created. The other login can now use the account.",
+        "lent" => "Approved. The borrower can link their own Claude login in Your loans.",
+        "loan_linked" => "Login linked. Run the alias with your own credentials and usage limits.",
         "loan_ended" => "Loan ended. Previously issued tokens work until they expire.",
+        "offer_opened" => "Open for requests. Workspace members can now see this offer.",
+        "offer_closed" => "Offer closed. Requests have been cleared.",
+        "access_requested" => "Request sent to the owner. Check Open for requests for updates.",
+        "request_removed" => "Request removed.",
+        "request_declined" => "Request declined.",
         "saved" => "Account saved.",
         "removed" => "Account removed.",
         "revoked" => "Machine revoked. Its access tokens stay valid until they expire.",
@@ -109,6 +116,11 @@ async fn snapshot(
     let Some(browser) = enrollment::browser_session(server, headers).await? else {
         return Ok(None);
     };
+    let workspace_loans = server
+        .workspace_loans(&browser)
+        .await
+        .map(|r| r.map_err(|_| ()));
+    let offers = offers::cards(server, &browser).await.map_err(|_| ());
     let (user, email, csrf) = (browser.user, browser.email, browser.csrf);
     let unavailable = |_| server.error(StatusCode::SERVICE_UNAVAILABLE, "registry_unavailable");
     let engine = server.engine();
@@ -135,8 +147,7 @@ async fn snapshot(
             server.browser_resets_enabled(),
         ));
     }
-    // Only the selected account of a verified incoming grant is read. Never
-    // poll the lender, fetch their catalog, or offer their reset controls.
+    // An approved alias projects only the recipient’s own linked login and cached usage.
     let loans = match server.loan_listing(&user, false).await {
         Ok(mut listing) => {
             for borrowed in listing.borrowed {
@@ -173,10 +184,14 @@ async fn snapshot(
         return Ok(None);
     }
     Ok(Some(Snapshot {
+        public_url: server.public_url().unwrap_or_default().into(),
+        show_login_loans: server.show_login_loans(&email),
         email,
         server_time: chrono::Utc::now().timestamp(),
         accounts,
         loans,
+        workspace_loans,
+        offers,
         machines,
         csrf,
         done,
@@ -328,6 +343,8 @@ async fn manage(
         &account.account_id,
         &browser.csrf,
         machines,
+        offers::control(&server, &browser, &account.account_id).await,
+        server.show_login_loans(&browser.email),
     ))
 }
 /// Start a Claude sign-in owned by the dashboard and show its page.
@@ -736,7 +753,9 @@ pub(super) fn routes(router: Router<Arc<Server>>) -> Router<Arc<Server>> {
         .route("/accounts/loans/new", get(loans::new))
         .route("/accounts/loans/review", post(loans::review))
         .route("/accounts/loans/create", post(loans::create))
+        .route("/accounts/loans/link", post(loans::link))
         .route("/accounts/loans/end", post(loans::end))
+        .route("/accounts/offers", post(offers::change))
         .route("/accounts/renew", post(renew))
         .route("/accounts/reset", post(reset))
         .route("/accounts/login", post(finish_login))
@@ -761,6 +780,7 @@ mod tests {
         let browser = |signed_in_at| enrollment::Browser {
             user: "u".into(),
             email: "a@sawmills.ai".into(),
+            workspace: None,
             csrf: "t".into(),
             signed_in_at,
         };
@@ -1258,7 +1278,11 @@ mod preview {
                 a
             };
         let full = Snapshot {
+            public_url: "https://accounts.example.com".into(),
             loans: Some(vec![]),
+            show_login_loans: true,
+            workspace_loans: None,
+            offers: Ok(vec![]),
             email: "amir@sawmills.ai".into(),
             server_time: now,
             accounts: vec![
@@ -1320,7 +1344,11 @@ mod preview {
             browser_resets: true,
         };
         let empty = Snapshot {
+            public_url: full.public_url.clone(),
             loans: Some(vec![]),
+            show_login_loans: true,
+            workspace_loans: None,
+            offers: Ok(vec![]),
             email: full.email.clone(),
             server_time: now,
             accounts: vec![],
@@ -1349,6 +1377,8 @@ mod preview {
                     "preview-account",
                     "preview",
                     2,
+                    None,
+                    true,
                 )),
             ),
             (

@@ -78,7 +78,7 @@ pub use migration::{
     is_migrated, migrate,
 };
 
-#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
     pub account_uuid: String,
@@ -364,7 +364,17 @@ impl Client {
         if accounts.iter().any(|a| a.provider != "anthropic") {
             bail!("unexpected account provider");
         }
-        Ok(accounts)
+        // Older servers can list legacy aliases backed by another user's
+        // login. Only expose aliases for a provider identity we already own.
+        let owned: std::collections::HashSet<_> = accounts
+            .iter()
+            .filter(|a| loans::borrowed_id(&a.account_id).is_none())
+            .map(|a| a.identity.clone())
+            .collect();
+        Ok(accounts
+            .into_iter()
+            .filter(|a| loans::borrowed_id(&a.account_id).is_none() || owned.contains(&a.identity))
+            .collect())
     }
     /// The server account `name` names: the full alias, its email local part (`amir2`),
     /// or a unique prefix (`crate::accounts::resolve`).
@@ -393,31 +403,34 @@ impl Client {
         }
         Ok(account)
     }
-    pub fn acquire(&self, id: &str, previous: Option<&str>) -> Result<Access> {
+    fn token_request(&self, id: &str, mut request: Value) -> Result<Access> {
+        // A server without linked logins rejects this unknown field. This
+        // also covers an in-progress session after a server downgrade.
+        if loans::borrowed_id(id).is_some() {
+            request["own_login"] = json!(true);
+        }
         checked_access(
-            self.post(
-                "/v2/anthropic/token",
-                &json!({"account_id":id,"previous_revision":previous}),
-            )?,
+            self.post("/v2/anthropic/token", &request)?,
             id,
             &self.connection.user_id,
         )
+    }
+    pub fn acquire(&self, id: &str, previous: Option<&str>) -> Result<Access> {
+        self.token_request(id, json!({"account_id":id,"previous_revision":previous}))
     }
     /// The current token without refreshing an unexpired one (SAW-12657): a session that
     /// watches for a new revision must never revoke the token another session's turn uses.
     pub fn observe(&self, id: &str) -> Result<Access> {
-        checked_access(
-            self.post(
-                "/v2/anthropic/token",
-                &json!({"account_id":id,"observe":true}),
-            )?,
-            id,
-            &self.connection.user_id,
-        )
+        self.token_request(id, json!({"account_id":id,"observe":true}))
     }
     pub fn usage(&self, id: &str, cached: bool) -> Result<Usage> {
+        let linked = if loans::borrowed_id(id).is_some() {
+            "&own_login=true"
+        } else {
+            ""
+        };
         self.get(&format!(
-            "/v2/anthropic/usage?account_id={}&cached={cached}",
+            "/v2/anthropic/usage?account_id={}&cached={cached}{linked}",
             urlencoding::encode(id)
         ))
     }
@@ -1195,7 +1208,7 @@ pub enum Command {
         #[arg(long)]
         no_browser: bool,
     },
-    /// Manage access to Claude accounts across your logins and jobs
+    /// Manage approved aliases for your own Claude login and private job files
     #[command(subcommand)]
     Loans(loans::Command),
     /// List owned and borrowed server accounts

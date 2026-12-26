@@ -187,24 +187,37 @@ claudectl reset work                 # Redeem the selected eligible offer after 
 
 A reset requires fresh usage data and a usable offer (an exhausted window including Opus, Sonnet, or Fable weekly limits, or an explicit provider anytime grant). The selector prefers offers that clear an exhausted window over earlier-expiring anytime grants, then chooses the offer closest to expiry; run `--dry-run` first to inspect the exact selected offer. Server accounts redeem through the server's audited, idempotent Apply path; `reset` never runs automatically during session recovery. See [Usage & Capacity Reference](docs/cli-reference.md#check-usage-and-capacity).
 
-### Use One Claude Account Across Your Logins and Jobs
+### Share an alias with a teammate
 
-Open **Accounts → Loans → Lend account** in the server dashboard. Choose
-**Another login** or **Job file**, review the details and confirm. The same
-loans appear in the CLI and dashboard. Owners can revoke loans and borrowers
-can return them.
+A named loan lets a teammate run an approved alias using **their own Claude
+login and quota**. Both people need distinct Claude accounts in the same
+provider organization. An approval cannot grant a provider seat or transfer
+personal subscription capacity.
+
+On the dashboard, choose **Accounts → Lend account → Another login**, enter
+your teammate's company email and review the details. They choose their own
+login under **Your loans** (or **Loans** when workspace loans are disabled)
+and select **Use my login**. You can also open an alias for requests and
+approve them individually.
+
+For example, Alex offers the alias for two hours.
 
 ```sh
-claudectl loans lend work --to alternate@example.com
-claudectl loans lend work --for 2h
-claudectl loans list
-claudectl loans end LOAN_ID
+claudectl loans lend work --to teammate@example.com --for 2h
 ```
 
-Loans have **no expiry by default**. With `--to`, your other enrolled login can run
-the name printed by `lend` directly. Omit `--to` to save a private credential file
-for a job. Repeat for more logins or accounts. Either login can end a loan.
-Already issued Claude tokens keep their own expiry. See [Personal loans](docs/account-server.md#personal-loans).
+The teammate uses their own server account named `team` and the ID from the list.
+
+```sh
+claudectl loans list
+claudectl loans link LOAN_ID team
+claudectl run alex/work
+```
+
+Either person can run `claudectl loans end LOAN_ID`. The alias stays available
+while another active loan covers the same alias and login. End every overlapping
+loan to remove the alias. Both underlying logins stay intact.
+See [Account loans](docs/account-server.md#account-loans).
 
 ### Manage Accounts, Machines, and Migrations
 

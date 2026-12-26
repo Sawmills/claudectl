@@ -58,13 +58,23 @@ async fn provider(
                 if profile.identity_down.load(Ordering::SeqCst) {
                     return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
                 }
-                let uuid = if headers.get("authorization").is_some_and(|h| h == "Bearer second") { "b" } else { "a" };
-                Ok(Json(json!({"account":{"uuid":uuid},"organization":{"uuid":"o"}})))
+                let (uuid, org) = match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                    Some("Bearer second" | "Bearer second-successor") => ("b", "o"),
+                    Some("Bearer third") => ("c", "o"),
+                    Some("Bearer external") => ("d", "another-org"),
+                    _ => ("a", "o"),
+                };
+                Ok(Json(json!({"account":{"uuid":uuid},"organization":{"uuid":org}})))
             }),
         )
         .route(
             "/token",
-            post(move || {
+            post(move |Json(body): Json<Value>| {
+                // Refresh must preserve the linked borrower's provider identity.
+                let access = match body["refresh_token"].as_str() {
+                    Some("second-refresh" | "second-successor-refresh") => "second-successor",
+                    _ => "successor",
+                };
                 let release = release.clone();
                 synthetic.refresh_started.notify_one();
                 let expires_in = synthetic.token_seconds.load(Ordering::SeqCst);
@@ -72,7 +82,7 @@ async fn provider(
                     if let Some(release) = release {
                         release.notified().await;
                     }
-                    Json(json!({"access_token":"successor","refresh_token":"successor-refresh","expires_in":expires_in,"scope":"user:inference user:profile"}))
+                    Json(json!({"access_token":access,"refresh_token":format!("{access}-refresh"),"expires_in":expires_in,"scope":"user:inference user:profile"}))
                 }
             }),
         );

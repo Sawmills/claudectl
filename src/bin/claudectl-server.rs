@@ -1,4 +1,4 @@
-//! Account server for one company user's Claude subscription accounts.
+//! Account server for company members' individually managed Claude accounts.
 use anyhow::{Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use claudectl::server::{
@@ -108,9 +108,18 @@ enum Commands {
         /// Company OIDC settings: issuer, client_id, client_secret_file, allowed_domains
         #[arg(long)]
         sso_config: Option<PathBuf>,
-        /// Company email that may use this server; repeat for more
-        #[arg(long = "allow-user", required = true)]
+        /// Explicit company email, also for manual enrollment and service accounts
+        #[arg(
+            long = "allow-user",
+            required_unless_present = "allow_workspace_domain"
+        )]
         allowed_users: Vec<String>,
+        /// Also admit verified SSO members of this exact hosted domain
+        #[arg(long, requires = "sso_config")]
+        allow_workspace_domain: Option<String>,
+        /// Let workspace members lend to each other, request access and see active loans
+        #[arg(long, requires = "allow_workspace_domain")]
+        show_workspace_loans: bool,
         /// File that holds the Prometheus scrape token
         #[arg(long)]
         metrics_token_file: Option<PathBuf>,
@@ -220,6 +229,8 @@ async fn run(cli: Cli) -> Result<()> {
             public_url,
             sso_config,
             allowed_users,
+            allow_workspace_domain,
+            show_workspace_loans,
             metrics_token_file,
         } => {
             claudectl::central::origin(&public_url).or_else(|_| {
@@ -239,6 +250,10 @@ async fn run(cli: Cli) -> Result<()> {
             let sso = sso_config.map(|config| app::Sso {
                 config,
                 public_url: public_url.clone(),
+                workspace: allow_workspace_domain.map(|domain| app::Workspace {
+                    domain,
+                    show_loans: show_workspace_loans,
+                }),
             });
             let config = app::Config {
                 store: location.store()?,
@@ -252,4 +267,55 @@ async fn run(cli: Cli) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_flags_require_sso_and_a_domain_and_preserve_exact_only_mode() {
+        let serve = |args: &[&str]| {
+            Cli::try_parse_from(
+                [
+                    "claudectl-server",
+                    "serve",
+                    "--state",
+                    "state",
+                    "--key-file",
+                    "key",
+                    "--public-url",
+                    "https://accounts.example.com",
+                ]
+                .into_iter()
+                .chain(args.iter().copied()),
+            )
+            .is_ok()
+        };
+        assert!(!serve(&[]));
+        assert!(serve(&["--allow-user", "a@example.com"]));
+        assert!(!serve(&["--allow-workspace-domain", "example.com"]));
+        assert!(!serve(&[
+            "--allow-user",
+            "a@example.com",
+            "--sso-config",
+            "config",
+            "--show-workspace-loans"
+        ]));
+        assert!(serve(&[
+            "--sso-config",
+            "config",
+            "--allow-workspace-domain",
+            "example.com"
+        ]));
+        assert!(serve(&[
+            "--sso-config",
+            "config",
+            "--allow-workspace-domain",
+            "example.com",
+            "--show-workspace-loans",
+            "--allow-user",
+            "a@example.com"
+        ]));
+    }
 }

@@ -24,6 +24,10 @@ use std::sync::{Arc, Mutex};
 mod dashboard_login;
 #[path = "server_sso/loans.rs"]
 mod loans;
+#[path = "server_sso/offers.rs"]
+mod offers;
+#[path = "server_sso/workspace_access.rs"]
+mod workspace_access;
 #[path = "server_sso/workspaces.rs"]
 mod workspaces;
 
@@ -262,6 +266,13 @@ impl Fixture {
         Self::with_logins(database, &["amir@sawmills.ai"]).await
     }
     async fn with_logins(database: Option<String>, logins: &[&str]) -> Self {
+        Self::with_access(database, logins, None).await
+    }
+    async fn with_access(
+        database: Option<String>,
+        logins: &[&str],
+        workspace: Option<app::Workspace>,
+    ) -> Self {
         let (issuer, issuer_task) = issuer().await;
         let root = tempfile::tempdir().unwrap();
         let (state, key) = (root.path().join("state"), root.path().join("key"));
@@ -281,30 +292,13 @@ impl Fixture {
             .to_string(),
         )
         .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
         let store = match database {
             Some(url) => app::StoreConfig::Postgres(url),
             None => app::StoreConfig::File(state),
         };
-        let server_config = app::Config {
-            store,
-            key,
-            allowed_users: logins.iter().map(|email| email.to_string()).collect(),
-            sso: Some(app::Sso {
-                config,
-                public_url: origin.clone(),
-            }),
-            metrics_token_hash: None,
-            endpoints: Endpoints {
-                api: issuer.origin.clone(),
-                token: format!("{}/claude-token", issuer.origin),
-            },
-        };
-        let allowed_email = server_config.allowed_users[0].clone();
-        let server = app::Server::open(server_config).await.unwrap();
-        let router = app::router(server.clone());
-        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (server, origin, task) =
+            Self::listen(root.path(), &issuer, store, logins, workspace).await;
+        let allowed_email = logins.first().copied().unwrap_or_default().to_owned();
         Self {
             allowed_email,
             _root: root,
@@ -318,6 +312,62 @@ impl Fixture {
             tasks: vec![issuer_task, task],
         }
     }
+
+    async fn listen(
+        root: &std::path::Path,
+        issuer: &Issuer,
+        store: app::StoreConfig,
+        logins: &[&str],
+        workspace: Option<app::Workspace>,
+    ) -> (Arc<app::Server>, String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server_config = app::Config {
+            store,
+            key: root.join("key"),
+            allowed_users: logins.iter().map(|email| email.to_string()).collect(),
+            sso: Some(app::Sso {
+                config: root.join("sso.json"),
+                public_url: origin.clone(),
+                workspace,
+            }),
+            metrics_token_hash: None,
+            endpoints: Endpoints {
+                api: issuer.origin.clone(),
+                token: format!("{}/claude-token", issuer.origin),
+            },
+        };
+        let server = app::Server::open(server_config).await.unwrap();
+        let router = app::router(server.clone());
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (server, origin, task)
+    }
+
+    /// Exercise a change in operator policy against the same grants. File stores
+    /// take an exclusive lock, so reopen a snapshot under a fresh directory.
+    async fn change_access(
+        &mut self,
+        db: Option<String>,
+        logins: &[&str],
+        workspace: app::Workspace,
+    ) {
+        let root = self._root.path();
+        let store = match db {
+            Some(url) => app::StoreConfig::Postgres(url),
+            None => {
+                let copy = root.join("reconfigured");
+                std::fs::create_dir(&copy).unwrap();
+                std::fs::copy(root.join("state/state.enc"), copy.join("state.enc")).unwrap();
+                app::StoreConfig::File(copy)
+            }
+        };
+        let (server, origin, task) =
+            Self::listen(root, &self.issuer, store, logins, Some(workspace)).await;
+        self.server = server;
+        self.origin = origin;
+        self.tasks.push(task);
+    }
+
     /// Start an enrollment and follow it to the issuer: the authorization URL's query.
     async fn sign_in(&self) -> std::collections::HashMap<String, String> {
         let start: Value = self
@@ -1009,7 +1059,7 @@ async fn a_signed_in_user_sees_only_own_accounts_and_machines() {
     f.seed("someone-else", "not-yours").await;
     let store = f.server.store();
     store
-        .record_user("someone-else", "other@sawmills.ai")
+        .record_user("someone-else", "other@sawmills.ai", None)
         .await
         .unwrap();
     claudectl::server::app::register(store, "other@sawmills.ai", "foreign-box")
@@ -1269,7 +1319,7 @@ async fn another_users_account_or_machine_is_not_found() {
     f.seed("someone-else", "not-yours").await;
     let store = f.server.store();
     store
-        .record_user("someone-else", "other@sawmills.ai")
+        .record_user("someone-else", "other@sawmills.ai", None)
         .await
         .unwrap();
     let (foreign, _) = claudectl::server::app::register(store, "other@sawmills.ai", "foreign-box")

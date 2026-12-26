@@ -1311,7 +1311,7 @@ progress.meter.warn::-moz-progress-bar {
   margin-bottom: var(--s4);
 }
 
-/* Personal loans */
+/* Account loans */
 .loans,
 .loan-row {
   scroll-margin-top: var(--s4);
@@ -1330,6 +1330,37 @@ progress.meter.warn::-moz-progress-bar {
 .loan-row + .loan-row,
 .loan-list + .loan-empty {
   border-top: 1px solid var(--line);
+}
+.workspace-loan {
+  grid-template-columns:
+    minmax(0, 0.8fr) repeat(2, minmax(0, 1fr))
+    minmax(12rem, 0.85fr);
+}
+.offer-control form,
+.offer-request,
+.offer-close[open] p {
+  margin-top: var(--s3);
+}
+.offer-inbox {
+  grid-column: 1 / -1;
+  border-top: 1px solid var(--line);
+  padding-top: var(--s3);
+}
+.offer-request {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+}
+.offer-status {
+  color: var(--ink-2);
+}
+.offer-close[open] {
+  max-width: 14rem;
+}
+.offer-close[open] p {
+  margin-bottom: var(--s2);
 }
 .loan-row:target {
   background: var(--accent-row);
@@ -1355,6 +1386,9 @@ progress.meter.warn::-moz-progress-bar {
   color: var(--ink-2);
   font-size: var(--t-sm);
 }
+.loan-empty .command {
+  margin-top: var(--s2);
+}
 .loan-extra {
   grid-column: 1 / -1;
   display: flex;
@@ -1362,8 +1396,18 @@ progress.meter.warn::-moz-progress-bar {
   align-items: center;
   gap: var(--s2) var(--s4);
 }
-.loan-extra .command {
-  max-width: 50%;
+.loan-login {
+  display: grid;
+  gap: var(--s2);
+  width: min(100%, 28rem);
+  min-width: 0;
+}
+.loan-login .button {
+  justify-self: start;
+}
+.loan-login select {
+  min-width: 0;
+  max-width: 100%;
 }
 .loan-id,
 .loan-note,
@@ -1462,6 +1506,20 @@ table:has(> tbody:empty) {
   .loan-party,
   .loan-term {
     grid-column: 1 / -1;
+  }
+  .workspace-loan,
+  .workspace-offer {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .offer-status:empty {
+    display: none;
+  }
+  .workspace-loan .loan-party,
+  .workspace-loan .loan-term {
+    display: grid;
+    grid-template-columns: 6rem minmax(0, 1fr);
+    align-items: baseline;
+    gap: var(--s2);
   }
   .loan-term {
     display: flex;

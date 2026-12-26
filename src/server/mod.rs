@@ -1,4 +1,4 @@
-//! Account server for one company user's Claude subscription accounts.
+//! Account server for company members' individually managed Claude accounts.
 //! The server is the single refresh owner; machines receive access tokens only.
 pub mod app;
 pub mod audit;

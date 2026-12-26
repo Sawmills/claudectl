@@ -23,7 +23,7 @@ use openidconnect::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use vault::secret;
 
 // Keep provider extension claims inside the library's signature, issuer, and nonce checks.
@@ -82,7 +82,41 @@ struct Configuration {
     #[serde(default)]
     allowed_hosted_domains: Option<Vec<String>>,
 }
+
+fn email_domain(email: &str) -> Option<&str> {
+    let (local, domain) = email.split_once('@')?;
+    (!local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && !email.chars().any(|c| c.is_whitespace() || c.is_control()))
+    .then_some(domain)
+}
+
 impl Configuration {
+    // The account chooser's domain hint is not authorization. Both signed
+    // claims must be restricted to the same single domain for workspace access.
+    fn validate_workspace(&self, domain: &str) -> Result<()> {
+        let exact = |domains: &[String]| matches!(domains, [d] if d.eq_ignore_ascii_case(domain));
+        if domain.len() > 253
+            || !domain.contains('.')
+            || domain.split('.').any(|component| {
+                component.is_empty()
+                    || component.len() > 63
+                    || component.starts_with('-')
+                    || component.ends_with('-')
+                    || !component
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+            || !exact(&self.allowed_domains)
+            || !self.hosted_domains().is_some_and(exact)
+        {
+            bail!(
+                "workspace access requires one matching email and hosted domain in the SSO config"
+            );
+        }
+        Ok(())
+    }
     /// The company email of a verified sign-in, or `None`. The email must be verified and in
     /// an allowed domain; for Google the ID token's `hd` (Workspace) claim must also match,
     /// so a personal or External-audience account with a matching address is refused.
@@ -93,7 +127,7 @@ impl Configuration {
         hd: Option<&str>,
     ) -> Option<&'a str> {
         let email = email.filter(|_| verified == Some(true))?;
-        let (_, domain) = email.rsplit_once('@')?;
+        let domain = email_domain(email)?;
         if !self
             .allowed_domains
             .iter()
@@ -164,17 +198,34 @@ struct Approval {
     device: String,
     user: String,
     email: String,
+    #[serde(default)]
+    workspace: Option<String>,
 }
 
 pub struct Sso {
     config: Configuration,
+    workspace: Option<app::Workspace>,
     public_url: String,
     http: reqwest::Client,
     client_secret: String,
 }
 impl Sso {
-    pub async fn load(path: &Path, public_url: &str) -> Result<Self> {
-        let config: Configuration = serde_json::from_slice(&std::fs::read(path)?)?;
+    pub(super) fn provenance(&self, domain: &str) -> String {
+        format!("{}|{}", self.config.issuer, domain.to_ascii_lowercase())
+    }
+
+    pub(super) fn workspace(&self, email: &str) -> Option<&app::Workspace> {
+        let domain = email_domain(email)?;
+        self.workspace
+            .as_ref()
+            .filter(|w| w.domain.eq_ignore_ascii_case(domain))
+    }
+    pub async fn load(options: app::Sso) -> Result<Self> {
+        let config: Configuration = serde_json::from_slice(&std::fs::read(options.config)?)?;
+        let public_url = options.public_url.as_str();
+        if let Some(workspace) = &options.workspace {
+            config.validate_workspace(&workspace.domain)?;
+        }
         if config.allowed_domains.is_empty()
             || config
                 .allowed_domains
@@ -202,6 +253,7 @@ impl Sso {
             .build()?;
         let result = Self {
             config,
+            workspace: options.workspace,
             public_url: public_url.trim_end_matches('/').into(),
             http,
             client_secret,
@@ -431,6 +483,16 @@ fn dashboard_error_page(error: HttpError, fallback_link: &str) -> Response {
         "login_incomplete_grant_retained" => (
             "Claude sign-in needs another check",
             "Open Accounts to check whether the account was saved. If it still needs a sign-in, try again.",
+            BACK_TO_ACCOUNTS,
+        ),
+        "offer_changed" | "offer_unavailable" => (
+            "This offer or request has changed",
+            "Check the latest offers and requests in Accounts before trying again.",
+            BACK_TO_ACCOUNTS,
+        ),
+        "loan_login_changed" => (
+            "This login or approval changed",
+            "Check Your loans and select your own active Claude login in the same organization.",
             BACK_TO_ACCOUNTS,
         ),
         "loan_user_ambiguous" => (
@@ -727,7 +789,7 @@ async fn callback(
         }
         Destination::Enrollment { device } => device,
     };
-    let (user, email) = identify_audited(
+    let (user, email, workspace) = identify_audited(
         &server,
         sso,
         (input.code, login.verifier, login.nonce),
@@ -761,6 +823,7 @@ async fn callback(
             device: device_key,
             user,
             email: email.into(),
+            workspace,
         },
         None,
     )?;
@@ -772,7 +835,7 @@ async fn callback(
     Ok(page(html))
 }
 /// Exchange the code and check the signed ID token: company account, allow list. Returns
-/// the user ID and email. Users key on (issuer, subject); an email change keeps the user.
+/// the user ID, email and verified workspace. Users key on (issuer, subject).
 /// The sign-in refusals that come after Google answered: audited. Earlier ones (a bad or
 /// expired state, another browser's callback) and an unreachable provider are noise a
 /// scanner could cause: metric and log only.
@@ -819,7 +882,7 @@ async fn identify_audited(
     (code, verifier, nonce): (Option<String>, String, String),
     operation: &'static str,
     kind: &str,
-) -> Result<(String, String), HttpError> {
+) -> Result<(String, String, Option<String>), HttpError> {
     match identify(server, sso, code, verifier, nonce).await {
         Ok(identity) => Ok(identity),
         Err((error, email)) if AUDITED_REFUSALS.contains(&error.reason) => {
@@ -842,7 +905,7 @@ async fn identify(
     code: Option<String>,
     verifier: String,
     nonce: String,
-) -> Result<(String, String), (HttpError, Option<String>)> {
+) -> Result<(String, String, Option<String>), (HttpError, Option<String>)> {
     // A refusal carries the email only once it is a verified company email (the allow list
     // check); earlier refusals name no person.
     let inner = async {
@@ -890,16 +953,24 @@ async fn identify(
                 claims.additional_claims().hd.as_deref(),
             )
             .ok_or_else(refused)?;
-        if !server.allowed(email) {
+        let user = vault::digest(
+            format!("{}\0{}", sso.config.issuer, claims.subject().as_str()).as_bytes(),
+        );
+        // Preserve evidence only when the signed hosted domain and the email
+        // satisfy the exact workspace policy, even on an explicitly allowed login.
+        let workspace = claims
+            .additional_claims()
+            .hd
+            .as_deref()
+            .filter(|hd| sso.config.validate_workspace(hd).is_ok())
+            .map(|hd| sso.provenance(hd));
+        if !server.allowed_identity(email, workspace.as_deref()) {
             return Ok(Err((
                 server.error(StatusCode::FORBIDDEN, "user_not_allowed"),
                 email.to_owned(),
             )));
         }
-        let user = vault::digest(
-            format!("{}\0{}", sso.config.issuer, claims.subject().as_str()).as_bytes(),
-        );
-        Ok(Ok((user, email.to_owned())))
+        Ok(Ok((user, email.to_owned(), workspace)))
     };
     match inner.await {
         Ok(Ok(identity)) => Ok(identity),
@@ -920,7 +991,7 @@ async fn dashboard_callback(
     if presented.as_deref() != Some(browser) {
         return Err(server.error(StatusCode::UNAUTHORIZED, "invalid_browser_login"));
     }
-    let (user, email) = identify_audited(
+    let (user, email, workspace) = identify_audited(
         server,
         sso,
         (code, verifier, nonce),
@@ -928,7 +999,10 @@ async fn dashboard_callback(
         "dashboard",
     )
     .await?;
-    let recorded = server.store().record_user(&user, &email).await;
+    let recorded = server
+        .store()
+        .record_user(&user, &email, workspace.as_deref())
+        .await;
     let Ok(recorded) = recorded else {
         // The provider answered: the sign-in is audited even when the user row could not
         // be written (that audit may fail too, on the same store).
@@ -1010,6 +1084,9 @@ async fn approve(State(server): Shared, Form(input): Form<Approve>) -> Result<Re
     let approval: Approval = server
         .unseal(&row.sealed)
         .map_err(|_| server.unavailable())?;
+    if !server.allowed_identity(&approval.email, approval.workspace.as_deref()) {
+        return Err(server.error(StatusCode::FORBIDDEN, "user_not_allowed"));
+    }
     let device_row = store
         .enrollment("device", &approval.device, now())
         .await
@@ -1023,7 +1100,11 @@ async fn approve(State(server): Shared, Form(input): Form<Approve>) -> Result<Re
         return Err(server.error(StatusCode::GONE, "enrollment_expired"));
     }
     if !store
-        .record_user(&approval.user, &approval.email)
+        .record_user(
+            &approval.user,
+            &approval.email,
+            approval.workspace.as_deref(),
+        )
         .await
         .map_err(|_| server.unavailable())?
     {
@@ -1111,6 +1192,7 @@ pub(super) async fn browser_user(
 pub(super) struct Browser {
     pub user: String,
     pub email: String,
+    pub workspace: Option<String>,
     /// The form token of this session: a digest of its secret cookie, so another site can
     /// neither read nor forge it.
     pub csrf: String,
@@ -1139,18 +1221,21 @@ pub(super) async fn browser_session(
     let session: Session = server
         .unseal(&row.sealed)
         .map_err(|_| server.unavailable())?;
-    let enabled = server
+    let user = server
         .store()
         .user(&session.user)
         .await
         .map_err(|_| server.unavailable())?
-        .is_some_and(|u| u.enabled);
-    if !enabled || !server.allowed(&session.email) {
-        return Err(server.error(StatusCode::FORBIDDEN, "user_disabled"));
-    }
+        .filter(|u| {
+            u.enabled
+                && u.email.eq_ignore_ascii_case(&session.email)
+                && server.allowed_identity(&u.email, u.workspace.as_deref())
+        })
+        .ok_or_else(|| server.error(StatusCode::FORBIDDEN, "user_disabled"))?;
     Ok(Some(Browser {
         user: session.user,
         email: session.email,
+        workspace: user.workspace,
         csrf: vault::digest(format!("dashboard-form\0{token}").as_bytes()),
         signed_in_at: session.signed_in_at,
     }))
@@ -1277,6 +1362,41 @@ mod tests {
             allowed_domains: vec!["sawmills.ai".into()],
             allowed_hosted_domains: hosted,
         }
+    }
+
+    #[test]
+    fn workspace_requires_one_exact_email_and_signed_hosted_domain() {
+        let mut config = google(None);
+        assert!(config.validate_workspace("SAWMILLS.AI").is_ok());
+        for domain in [
+            "",
+            "*",
+            "*.sawmills.ai",
+            "test.sawmills.ai",
+            "sawmills.ai.",
+            "@sawmills.ai",
+            "sawmills.ai ",
+        ] {
+            assert!(config.validate_workspace(domain).is_err());
+        }
+        for email in [
+            "@sawmills.ai",
+            "x@y@sawmills.ai",
+            " x@sawmills.ai",
+            "x@\nsawmills.ai",
+        ] {
+            assert_eq!(
+                config.company_email(Some(email), Some(true), Some("sawmills.ai")),
+                None
+            );
+        }
+        config.issuer = "https://issuer.example".into();
+        assert!(config.validate_workspace("sawmills.ai").is_err());
+        config.allowed_hosted_domains = Some(vec!["example.org".into()]);
+        assert!(config.validate_workspace("sawmills.ai").is_err());
+        config.allowed_hosted_domains = Some(vec!["sawmills.ai".into()]);
+        config.allowed_domains.push("other.org".into());
+        assert!(config.validate_workspace("sawmills.ai").is_err());
     }
 
     #[test]

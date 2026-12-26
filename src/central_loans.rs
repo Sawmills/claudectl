@@ -12,6 +12,22 @@ use std::{
 const ENDPOINT: &str = "/v2/anthropic/loans";
 pub(crate) const PREFIX: &str = "ctl_loan_";
 
+/// Only the recipient sees their own matching provider logins.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum Login {
+    Choose { choices: Vec<LoginChoice> },
+    Linked { alias: String },
+    Unavailable,
+    Conflict { alias: String },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct LoginChoice {
+    pub alias: String,
+    pub selection: String,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Summary {
     pub id: String,
@@ -30,18 +46,20 @@ pub(crate) struct Summary {
     pub borrowed_as: Option<String>,
     #[serde(default)]
     pub borrowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<Login>,
 }
 
 #[derive(clap::Subcommand)]
 pub enum Command {
-    /// Give another login access or issue a private file for a job
+    /// Offer an alias for use with the recipient’s own Claude login or create a job file
     #[command(
-        after_help = "claudectl loans lend work --to alternate@example.com\nclaudectl loans lend work --for 2h --out ./work.token\nEnding a loan stops new tokens. Already issued Claude tokens last until their own expiry."
+        after_help = "claudectl loans lend work --to teammate@example.com --for 2h\nclaudectl loans lend work --for 2h --out ./work.token\nEnding a loan stops new tokens. Already issued Claude tokens last until their own expiry."
     )]
     Lend {
         /// Server account alias, email name, or unique prefix
         account: String,
-        /// Your other enrolled company email or user ID. Uses its own login without a file
+        /// Borrower’s enrolled email or user ID. They use their own login without a file
         #[arg(long, value_name = "USER", conflicts_with = "out")]
         to: Option<String>,
         /// Time to allow new tokens (e.g. 30m, 72h, 30d, 2w, unlimited)
@@ -50,9 +68,16 @@ pub enum Command {
         /// Keep the loan until revoked (the default)
         #[arg(long, conflicts_with = "duration")]
         no_expiry: bool,
-        /// Write a private file (default ~/.claudectl/server/loans/<id>.token)
+        /// Write a private file (default ~/.claudectl/server/loans/LOAN_ID.token)
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
+    },
+    /// Use your own Claude login in the same organization for an approved alias
+    Link {
+        /// Loan ID from claudectl loans list
+        id: String,
+        /// Exact alias of your own login on the account server
+        account: String,
     },
     /// Show your incoming and outgoing loans without credentials
     List {
@@ -163,6 +188,9 @@ fn explain(error: anyhow::Error) -> anyhow::Error {
         (404, "loan_user_unavailable") => anyhow::anyhow!(
             "recipient unavailable. Use an enabled, allowed login that has already connected to this server"
         ),
+        (409, "loan_login_changed") => anyhow::anyhow!(
+            "this loan or login changed. Check claudectl loans list before trying again"
+        ),
         (409, "loan_user_ambiguous") => anyhow::anyhow!(
             "multiple logins match this email. Use --to with the exact user ID from claudectl-server users"
         ),
@@ -226,6 +254,8 @@ fn lend(
         "duration_seconds": duration.0,
     });
     if let Some(to) = to {
+        // A pre-link server rejects this unknown field instead of issuing a legacy grant.
+        request["own_login"] = json!(true);
         request["to"] = json!(to);
     }
     let Issued { loan, token } = client.post(ENDPOINT, &request).map_err(|error| {
@@ -269,7 +299,11 @@ fn lend(
                 email,
                 expiry(loan.expires_at)
             );
-            println!("Run from that login with {}", shell::run_command(alias));
+            println!(
+                "The borrower must link their own Claude login in the same organization with claudectl loans link {} <account>. Then run {}",
+                loan.id,
+                shell::run_command(alias)
+            );
         } else {
             let token = token
                 .filter(|t| valid_token(t) && loan.to.is_none())
@@ -328,6 +362,34 @@ pub(super) fn execute(paths: &Paths, command: Command) -> Result<()> {
             out,
             ..
         } => lend(paths, &client, &account, duration, to.as_deref(), out),
+        Command::Link { id, account } => {
+            let loans: Vec<Summary> = client.get(ENDPOINT).map_err(explain)?;
+            let loan = loans
+                .into_iter()
+                .find(|l| l.borrowed && l.id == id)
+                .context("no incoming loan with that ID. Check claudectl loans list")?;
+            let Some(Login::Choose { choices }) = loan.login else {
+                bail!("loan already linked or unavailable. Check claudectl loans list");
+            };
+            let choice = choices.iter().find(|c| c.alias == account).context(
+                "choose your own Claude login in the same organization. Check claudectl loans list",
+            )?;
+            let reply: Value = client
+                .post(
+                    &format!("{ENDPOINT}/link"),
+                    &json!({"id":id, "selection":choice.selection}),
+                )
+                .map_err(explain)?;
+            if reply["id"] != id {
+                bail!("unexpected link receipt. Check claudectl loans list");
+            }
+            let alias = loan.borrowed_as.context("missing approved alias")?;
+            println!(
+                "Using your {account} login and its quota. Run {}",
+                shell::run_command(&alias)
+            );
+            Ok(())
+        }
         Command::List { json } => {
             let loans: Vec<Summary> = client.get(ENDPOINT).map_err(explain)?;
             if json {
@@ -335,14 +397,36 @@ pub(super) fn execute(paths: &Paths, command: Command) -> Result<()> {
             } else if loans.is_empty() {
                 println!("No active loans.");
             } else {
-                let mut table = table(&["Loan", "Account", "From", "To", "Expires"]);
+                let mut table = table(&["Loan", "Account", "From", "To", "Expires", "Your login"]);
                 for loan in loans {
+                    let login = match loan.login {
+                        Some(Login::Linked { alias }) => alias,
+                        Some(Login::Conflict { alias }) => {
+                            format!("Linked to {alias}. End the conflicting loan before running")
+                        }
+                        Some(Login::Choose { choices }) if choices.is_empty() => {
+                            "Add your own Claude login in the same organization".into()
+                        }
+                        Some(Login::Choose { choices }) => format!(
+                            "Link with claudectl loans link {} <account> ({})",
+                            loan.id,
+                            choices
+                                .iter()
+                                .map(|c| c.alias.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                        Some(Login::Unavailable) => "Unavailable. End and request again".into(),
+                        None if loan.borrowed => "Server upgrade required".into(),
+                        None => String::new(),
+                    };
                     table.add_row(vec![
                         loan.id,
                         loan.borrowed_as.unwrap_or(loan.alias),
                         loan.from.unwrap_or(loan.issued_by),
                         loan.to.unwrap_or_else(|| "private file".into()),
                         expiry(loan.expires_at),
+                        login,
                     ]);
                 }
                 println!("{table}");

@@ -1,11 +1,12 @@
 //! Server state. Every multi-row change is one atomic step: one sealed file write for the
 //! file store, one short transaction for PostgreSQL. No step spans a provider call.
-//! Payloads arrive sealed by the caller; the store sees only routing columns.
+//! Secret payloads arrive sealed. Offer request IDs and lifecycle fields are typed.
 //!
-//! Every read of user data is scoped by the company user in the query itself. Deletes keep
+//! Private reads are scoped by company user. An opt-in workspace directory reads
+//! active loan rows and display metadata only, never account grants. Deletes keep
 //! their markers: a deletion log, admission markers, and cancelled flows stay; only sealed
 //! secret payloads are erased.
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 mod file;
@@ -170,6 +171,9 @@ pub struct User {
     pub id: String,
     pub email: String,
     pub enabled: bool,
+    /// Verified SSO issuer and hosted domain, stored as `issuer|domain`.
+    #[serde(default)]
+    pub workspace: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -195,6 +199,104 @@ pub struct MachineSummary {
 pub const SEEN_EVERY_MS: i64 = 300_000;
 pub(super) const PERSONAL_LOAN: &str = "personal_loan";
 pub(super) const LOAN_REVIEW: &str = "dashboard_loan_review";
+pub(super) const WORKSPACE_OFFER: &str = "workspace_offer";
+
+#[derive(Clone, Copy)]
+pub(super) struct WorkspaceScope<'a> {
+    pub domain: &'a str,
+    pub provenance: &'a str,
+}
+
+const MAX_OFFER_REQUESTS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum RequestStatus {
+    Pending,
+    Approved,
+    Handled,
+    Declined,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct OfferRequest {
+    pub offer: String,
+    pub requester: String,
+    pub id: String,
+    pub created: i64,
+    pub status: RequestStatus,
+    pub consumed: bool,
+}
+
+enum RequestSlot<'a> {
+    Insert,
+    Replace(&'a str),
+}
+
+/// Only a new requester can grow the inbox. At capacity, prune the oldest
+/// consumed row by reusing its slot, without requiring DELETE privileges.
+/// Both stores hold the listing lock while selecting and writing the slot.
+fn request_slot<'a>(
+    requester: &str,
+    rows: impl Iterator<Item = (&'a str, i64, bool)>,
+) -> Option<RequestSlot<'a>> {
+    let mut total = 0;
+    let mut oldest = None;
+    for (user, created, consumed) in rows {
+        if user == requester {
+            return consumed.then_some(RequestSlot::Replace(user));
+        }
+        total += 1;
+        if consumed && oldest.is_none_or(|previous| (created, user) < previous) {
+            oldest = Some((created, user));
+        }
+    }
+    if total < MAX_OFFER_REQUESTS {
+        Some(RequestSlot::Insert)
+    } else {
+        // All 64 active means no slot can be reclaimed.
+        oldest.map(|(_, user)| RequestSlot::Replace(user))
+    }
+}
+
+/// A listing is independent from any loan or provider credential. The sealed
+/// payload belongs to exactly one incarnation of the owner's account.
+pub(super) struct ListedOffer {
+    pub account: String,
+    pub incarnation: String,
+    pub alias: String,
+    pub owner: String,
+    pub email: String,
+    pub row: EnrollmentRow,
+    /// Only the owner's inbox or the viewing member's own row.
+    pub requests: Vec<OfferRequest>,
+}
+
+pub(super) enum OfferWrite {
+    Listing(EnrollmentRow),
+    Request {
+        /// None creates a request. Transitions match both request ID and prior status.
+        expected: Option<RequestStatus>,
+        row: OfferRequest,
+    },
+}
+
+/// Compare and replace a single listing and its requests, with the audit event
+/// in the same transaction. Closing leaves a marker for stale form detection.
+pub(super) struct OfferChange<'a> {
+    pub account: &'a str,
+    pub incarnation: &'a str,
+    pub owner: &'a str,
+    pub email: &'a str,
+    /// The requester on approval, otherwise the person submitting the change.
+    pub member: &'a str,
+    pub member_email: &'a str,
+    pub workspace: WorkspaceScope<'a>,
+    /// Include the lookup in the guard: successive closed listings both have empty payloads.
+    pub prior: Option<&'a EnrollmentRow>,
+    pub write: &'a OfferWrite,
+    pub audit: &'a [u8],
+}
 
 pub(super) enum LoanEnd {
     Inactive,
@@ -211,12 +313,32 @@ pub(super) struct AuditRows {
 
 /// Encrypted enrollment state or a revocable loan. For a loan with no expiry
 /// the non-null storage deadline is i64::MAX. The sealed payload keeps None.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentRow {
     pub lookup: Option<String>,
     pub sealed: Vec<u8>,
     pub expires_at: i64,
     pub consumed: bool,
+}
+
+/// Internal identifiers from a validated, unsealed loan. Never sent to the renderer.
+pub(super) struct LoanSource {
+    pub workspace: Option<String>,
+    pub key: String,
+    pub owner: String,
+    pub borrower: Option<String>,
+    pub account: String,
+    pub incarnation: String,
+    pub machine: String,
+    pub issuer_hash: String,
+}
+
+/// The entire read-only projection of a loan for other Workspace members.
+pub(super) struct WorkspaceLoan {
+    pub alias: String,
+    pub lender: String,
+    pub borrower: Option<String>,
+    pub expires_at: Option<i64>,
 }
 
 pub enum Store {
@@ -381,13 +503,26 @@ impl Store {
     pub async fn user(&self, id: &str) -> Result<Option<User>> {
         dispatch!(self, user(id))
     }
+    /// Resolve the current addresses of requesters without loading the user directory.
+    pub(super) async fn enabled_emails(
+        &self,
+        ids: &[&str],
+        workspace: WorkspaceScope<'_>,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        dispatch!(self, enabled_emails(ids, workspace))
+    }
     /// An email can match more than one subject (e.g. SSO and manual enrollment).
     pub async fn users_by_email(&self, email: &str) -> Result<Vec<User>> {
         dispatch!(self, users_by_email(email))
     }
     /// Add or update a user; returns false for a disabled user and changes nothing.
-    pub async fn record_user(&self, id: &str, email: &str) -> Result<bool> {
-        dispatch!(self, record_user(id, email))
+    pub async fn record_user(
+        &self,
+        id: &str,
+        email: &str,
+        workspace: Option<&str>,
+    ) -> Result<bool> {
+        dispatch!(self, record_user(id, email, workspace))
     }
     pub async fn set_user_enabled(&self, email: &str, enabled: bool) -> Result<bool> {
         dispatch!(self, set_user_enabled(email, enabled))
@@ -431,14 +566,28 @@ impl Store {
     pub async fn put_enrollment(&self, kind: &str, key: &str, row: &EnrollmentRow) -> Result<()> {
         dispatch!(self, put_enrollment(kind, key, row))
     }
-    /// Publish the grant and its success event in the same commit.
+    /// Publish the grant, any pending request transition and their audit events
+    /// in the same commit. A competing request change returns false.
     pub(super) async fn publish_loan(
         &self,
         key: &str,
         row: &EnrollmentRow,
         audit: &[u8],
-    ) -> Result<()> {
-        dispatch!(self, publish_loan(key, row, audit))
+        approval: Option<(&Machine, OfferChange<'_>)>,
+    ) -> Result<bool> {
+        dispatch!(self, publish_loan(key, row, audit, approval))
+    }
+    /// Bind once, atomically with the audit event. Concurrent return wins
+    /// against an outstanding choice and no link can revive a consumed row.
+    pub(super) async fn link_loan(
+        &self,
+        key: &str,
+        expected: &[u8],
+        sealed: &[u8],
+        now: i64,
+        audit: &[u8],
+    ) -> Result<bool> {
+        dispatch!(self, link_loan(key, expected, sealed, now, audit))
     }
     /// Consume once and retain the winning actor's sealed end event.
     pub(super) async fn end_loan(&self, key: &str, now: i64, audit: &[u8]) -> Result<LoanEnd> {
@@ -474,6 +623,57 @@ impl Store {
         now: i64,
     ) -> Result<Vec<(String, EnrollmentRow)>> {
         dispatch!(self, active_loans(kind, user, incoming_only, now))
+    }
+    pub(super) async fn workspace_loan_rows(
+        &self,
+        workspace: WorkspaceScope<'_>,
+        now: i64,
+    ) -> Result<Vec<(String, EnrollmentRow)>> {
+        dispatch!(self, workspace_loan_rows(workspace, now))
+    }
+    /// Original input position and display data. A missing row must not shift
+    /// the identity or policy used to validate the next loan.
+    pub(super) async fn workspace_loan_details(
+        &self,
+        sources: &[LoanSource],
+        workspace: WorkspaceScope<'_>,
+        now: i64,
+    ) -> Result<Vec<(usize, WorkspaceLoan)>> {
+        dispatch!(self, workspace_loan_details(sources, workspace, now))
+    }
+    pub(super) async fn offers(
+        &self,
+        workspace: WorkspaceScope<'_>,
+        offer: Option<&str>,
+        viewer: &str,
+    ) -> Result<Vec<ListedOffer>> {
+        let mut listings = dispatch!(self, offers(workspace, offer))?;
+        if listings.is_empty() {
+            return Ok(listings);
+        }
+        // Batch the inboxes and individual requests without reading other members' requests.
+        let mut inboxes = Vec::new();
+        let mut others = Vec::new();
+        let mut by_id = std::collections::BTreeMap::new();
+        for listing in &mut listings {
+            let id = listing.row.lookup.as_deref().context("missing offer id")?;
+            if listing.owner == viewer {
+                inboxes.push(id);
+            } else {
+                others.push(id);
+            }
+            by_id.insert(id, &mut listing.requests);
+        }
+        for row in dispatch!(self, offer_requests(&inboxes, &others, viewer))? {
+            let requests = by_id
+                .get_mut(row.offer.as_str())
+                .context("invalid request lookup")?;
+            requests.push(row);
+        }
+        Ok(listings)
+    }
+    pub(super) async fn change_offer(&self, change: OfferChange<'_>) -> Result<bool> {
+        dispatch!(self, change_offer(change))
     }
     pub async fn enrollment(
         &self,
