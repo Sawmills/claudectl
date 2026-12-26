@@ -280,36 +280,37 @@ kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server audit 
   An older loan decoder can reject an entire loan collection when it encounters
   even one `user:own:<id>` approval. Keep a compatible server running while you
   prepare the downgrade.
-  1. Block new named loans from the CLI and dashboard, including offer approvals.
-     Keep listing and ending loans available.
-  2. Stop creating dashboard reviews and wait five minutes after the last review
-     for all outstanding confirmations to expire, or invalidate them.
-  3. Use the compatible server to list and end every active incompatible named
-     approval, including suspended and overlapping grants. Verify none remain.
-     Suspended grants stay visible to their participants as `Unavailable` and can
-     still be ended by ID. If neither participant can sign in, the operator can
-     recover with the pod commands above. Record the original allowlist and
-     enabled states first, placing the participant's email on `--allow-user`
-     when that identity is not individually allowed; restore both on every
-     replica after the loans are ended, so temporary admission does not outlive
-     the cleanup:
+  1.  Block new named loans from the CLI and dashboard, including offer approvals.
+      Keep listing and ending loans available.
+  2.  Stop creating dashboard reviews and wait five minutes after the last review
+      for all outstanding confirmations to expire, or invalidate them.
+  3.  Use the compatible server to list and end every active incompatible named
+      approval, including suspended and overlapping grants. Verify none remain.
+      Suspended grants stay visible to their participants as `Unavailable` and can
+      still be ended by ID. If neither participant can sign in, the operator can
+      recover with the pod commands above. Record the original allowlist and
+      enabled states first, placing the participant's email on `--allow-user`
+      when that identity is not individually allowed; restore both on every
+      replica after the loans are ended, so temporary admission does not outlive
+      the cleanup:
 
-     ```shell
-     kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server users \
-       --key-file /keys/vault-key --email EMAIL --enable
-     kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server audit \
-       --key-file /keys/vault-key
-     ```
+           ```shell
+           kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server users \
+             --key-file /keys/vault-key --email EMAIL --enable
+           kubectl -n claudectl exec deploy/claudectl -c server -- /claudectl-server audit \
+             --key-file /keys/vault-key
+           ```
 
-     List identities first with `claudectl-server users`; `--enable` applies
-     to every identity sharing that email, so enable the one that owns the
-     machines and loans. Find the loan ID in the audit output (`loan_create`
-     lines name the target), then the participant runs `claudectl loans end
-     LOAN_ID` from an enrolled machine. This path also covers loans without an
-     expiry.
+           List identities first with `claudectl-server users`; `--enable` applies
+           to every identity sharing that email, so enable the one that owns the
+           machines and loans. Find the loan ID in the audit output (`loan_create`
+           lines name the target), then the participant runs `claudectl loans end
 
-  4. Revert the digest pin only to a compatible reader and let Argo CD roll it out.
-     If the target cannot read the schema, deploy a compatible fix instead.
+      LOAN_ID` from an enrolled machine. This path also covers loans without an
+      expiry.
+
+  4.  Revert the digest pin only to a compatible reader and let Argo CD roll it out.
+      If the target cannot read the schema, deploy a compatible fix instead.
 
 - **Whole service:** delete the Argo CD application. Keep the database and the vault key: they
   hold the only refresh grants of migrated accounts.
