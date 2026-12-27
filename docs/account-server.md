@@ -4,8 +4,10 @@ A company server holds Claude refresh credentials. Each enrolled machine receive
 only access tokens. Claude-only users install `claudectl` and Claude Code; they do
 not need Codex or an OpenAI account. The server is the `claudectl-server` binary in
 this repository, built with `--features server`. Operators can admit individual emails with
-`--allow-user` or verified members of one SSO workspace. The staging manifest
-allows one person.
+`--allow-user` or verified members of one SSO workspace.
+[Staging](account-server-runbook.md#workspace-loans) enables workspace loans
+for verified `sawmills.ai` members. Named loans require the borrower's own
+Claude login in the same provider organization.
 
 ## Commands
 
@@ -858,7 +860,7 @@ verification or identity-pinned login renewal.
 
 ```sh
 cargo build --release --features server --bin claudectl-server
-# PostgreSQL, several replicas (staging):
+# PostgreSQL, several replicas with an explicit user allowlist:
 DATABASE_URL='postgres://migrator@db/claudectl?sslmode=require' claudectl-server migrate
 DATABASE_URL='postgres://claudectl@db/claudectl?sslmode=require' claudectl-server serve \
   --key-file /keys/vault-key --listen 0.0.0.0:8787 --public-url https://claudectl.example.com \
