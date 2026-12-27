@@ -1,17 +1,27 @@
 # claudectl account server: staging runbook
 
-Staging covers Amir's own Claude subscription accounts (SAW-12454). The checked-in
-manifest allows a single company login. [Account loans](account-server.md#account-loans)
-support approved aliases for other users and private files for the owner’s jobs.
+Staging admits verified members of the `sawmills.ai` Google Workspace and keeps
+the original explicit `--allow-user` entry (SAW-12454).
+The [deployment](../deploy/k8s/base/deployment.yaml) enables workspace loans.
+Members can see active loan aliases, participants, job file labels and expiry.
+Each owner decides which accounts to list under **Open for requests**.
 
-See the [account server guide](account-server.md) for commands, session behavior,
-and migration.
+See [Account loans](account-server.md#account-loans) for the dashboard and
+CLI steps. For a named loan, the borrower links their own Claude login and
+uses their own quota.
 
 ## Workspace loans
 
-For two specific people, repeat `--allow-user EMAIL` for each person on every
-replica. They can lend directly without enabling a directory. To allow lending
-throughout one workspace, upgrade every replica first and configure `serve`
+To check staging without creating a loan, sign in to `/accounts` with a verified
+company login. Look for **Workspace loans** and **Open for requests**. An empty
+offer list is normal. On an account you own, **Manage** shows **Workspace offer**.
+Opening an offer publishes your email and the account alias to the workspace.
+
+To restrict access to two people, pass `--allow-user EMAIL` once for each
+person on every replica and omit both workspace flags. They can lend directly
+without enabling a directory.
+
+To allow lending throughout one workspace, upgrade every replica first and configure `serve`
 consistently. Add `--allow-workspace-domain example.com --show-workspace-loans`
 to the existing command with `--sso-config`, using your exact workspace domain.
 Keep the existing storage, key, listener and public URL options.
@@ -107,9 +117,15 @@ Each step needs the one before it. Stop at the first failure.
 
    ```shell
    kubectl -n claudectl get job claudectl-migrate        # Complete
-   kubectl -n claudectl get pods -l app.kubernetes.io/component=server   # 2/2 Running, Ready
+   kubectl -n claudectl rollout status deploy/claudectl --timeout=120s
+   kubectl -n claudectl get pods -l app.kubernetes.io/component=server \
+     -o custom-columns='POD:.metadata.name,READY:.status.containerStatuses[0].ready,IMAGE:.spec.containers[0].image'
    curl -sf https://claudectl.ue1.staging.plat.sm-svc.com/ready
    ```
+
+   Check that both server pods are ready and use the digest pinned in the
+   [staging overlay](../deploy/k8s/overlays/staging/kustomization.yaml).
+   The service readiness endpoint alone cannot identify the running image.
 
 5. **Enroll a machine.** On the Mac:
 
